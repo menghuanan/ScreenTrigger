@@ -6,7 +6,6 @@ mod desktop_windows;
 pub mod import;
 pub mod input;
 mod measurements;
-#[cfg(any(not(debug_assertions), test))]
 mod portable;
 pub mod ipc;
 pub mod selection;

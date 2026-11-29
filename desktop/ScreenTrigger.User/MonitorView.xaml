@@ -1,0 +1,74 @@
+<UserControl x:Class="ScreenTrigger.User.MonitorView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:local="using:ScreenTrigger.User"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Grid RowSpacing="12">
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <TextBlock Text="区域监控" Style="{StaticResource PageTitle}" AutomationProperties.AutomationId="MonitorTitle"/>
+        <ScrollViewer x:Name="Options" Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel Spacing="12">
+                <local:ScopeSelectorCard x:Name="ScopeCard"
+                    ScopeAutomationId="MonitorScope" RefreshAutomationId="MonitorRefreshWindows"
+                    PickAutomationId="PickMonitorRegion" BackgroundAutomationId="MonitorBackground"/>
+                <Border Style="{StaticResource Card}">
+                    <StackPanel Spacing="12">
+                        <ComboBox x:Name="MonitorTarget" Header="监控目标" PlaceholderText="请先在目标库创建目标" HorizontalAlignment="Stretch"
+                            SelectionChanged="OptionsChanged" AutomationProperties.AutomationId="MonitorTarget"/>
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <ComboBox x:Name="HitPolicy" Header="命中后" SelectedIndex="0" HorizontalAlignment="Stretch" SelectionChanged="PolicyChanged" AutomationProperties.AutomationId="MonitorHitPolicy">
+                                <ComboBoxItem Content="结束监控"/><ComboBoxItem Content="调用脚本"/>
+                            </ComboBox>
+                            <NumberBox x:Name="WaitTimeout" Grid.Column="1" Header="等待超时（ms，0 表示不限）" Minimum="0" Value="30000" SmallChange="1000" AutomationProperties.AutomationId="MonitorWaitTimeout"/>
+                        </Grid>
+                        <StackPanel x:Name="HitFields" Spacing="10" Visibility="Collapsed">
+                            <ComboBox x:Name="ActionScript" Header="命中动作脚本（须声明对象参数 match）" HorizontalAlignment="Stretch" SelectionChanged="OptionsChanged"/>
+                            <TextBox x:Name="ActionArgs" Header="附加动作参数（JSON 对象，match 由引擎提供）" Text="{}{}"/>
+                            <CheckBox x:Name="RepeatCheck" Content="动作结束后继续监控" Click="RepeatChanged"/>
+                            <Grid x:Name="RepeatFields" ColumnSpacing="12" Visibility="Collapsed">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                <ComboBox x:Name="TriggerMode" Header="再次触发策略" SelectedIndex="0" HorizontalAlignment="Stretch">
+                                    <ComboBoxItem Content="消失后重新出现"/><ComboBoxItem Content="冷却后每次命中"/>
+                                </ComboBox>
+                                <NumberBox x:Name="CooldownMs" Grid.Column="1" Header="动作冷却（ms）" Minimum="0" Value="1000" SmallChange="500"/>
+                            </Grid>
+                        </StackPanel>
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <ComboBox x:Name="TimeoutPolicy" Header="等待超时后" SelectedIndex="0" HorizontalAlignment="Stretch" SelectionChanged="PolicyChanged" AutomationProperties.AutomationId="MonitorTimeoutPolicy">
+                                <ComboBoxItem Content="停止并报告超时"/><ComboBoxItem Content="有限重试"/><ComboBoxItem Content="调用失败脚本并结束"/>
+                            </ComboBox>
+                            <NumberBox x:Name="FrequencyHz" Grid.Column="1" Header="采样频率（0.1–30 Hz）" Minimum="0.1" Maximum="30" Value="1" SmallChange="0.5"/>
+                        </Grid>
+                        <Grid x:Name="RetryFields" ColumnSpacing="12" Visibility="Collapsed">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <NumberBox x:Name="MaxRetries" Header="最大重试次数（1–100）" Minimum="1" Maximum="100" Value="1"/>
+                            <NumberBox x:Name="RetryDelayMs" Grid.Column="1" Header="重试等待（ms）" Minimum="0" Value="1000" SmallChange="500"/>
+                        </Grid>
+                        <StackPanel x:Name="FailureFields" Spacing="10" Visibility="Collapsed">
+                            <ComboBox x:Name="TimeoutScript" Header="超时处理脚本（须声明对象参数 failure）" HorizontalAlignment="Stretch" SelectionChanged="OptionsChanged"/>
+                            <TextBox x:Name="FailureArgs" Header="附加超时参数（JSON 对象，failure 由引擎提供）" Text="{}{}"/>
+                        </StackPanel>
+                        <local:TextOutputPickerBox x:Name="OutputBox"
+                            ModeAutomationId="MonitorOutputMode" PickAutomationId="PickMonitorOutput" PathAutomationId="MonitorOutputPath"/>
+                        <Expander Header="高级监控选项" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                            <StackPanel Spacing="10">
+                                <NumberBox x:Name="TotalTimeoutMs" Header="总运行超时（ms，0 表示不限）" Minimum="0" Value="0" SmallChange="1000"/>
+                                <CheckBox x:Name="AllowExitBox" Content="允许关联脚本在选区或窗口边界外操作"/>
+                            </StackPanel>
+                        </Expander>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+        <StackPanel Grid.Row="2" Spacing="8">
+            <TextBlock x:Name="MonitorStatus" TextWrapping="Wrap" HorizontalAlignment="Center" AutomationProperties.LiveSetting="Polite" AutomationProperties.AutomationId="MonitorStatus"/>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="8">
+                <Button x:Name="PauseButton" Content="暂停" Click="PauseOrResume" Visibility="Collapsed" AutomationProperties.AutomationId="PauseMonitor"/>
+                <Button x:Name="ResumeButton" Content="恢复" Click="PauseOrResume" Visibility="Collapsed"/>
+                <Button x:Name="StartButton" Content="开始监控" MinWidth="200" Height="40" Style="{StaticResource AccentButtonStyle}" Click="StartOrStop" AutomationProperties.AutomationId="StartMonitor"/>
+                <Button x:Name="StartParallelButton" Content="并行再监控" Visibility="Collapsed" Height="40" Click="StartParallel" AutomationProperties.AutomationId="StartMonitorParallel"/>
+            </StackPanel>
+        </StackPanel>
+    </Grid>
+</UserControl>

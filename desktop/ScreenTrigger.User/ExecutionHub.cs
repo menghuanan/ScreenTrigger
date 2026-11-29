@@ -1,0 +1,377 @@
+using System.Text.Json;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using ScreenTrigger.Host;
+using ScreenTrigger.Status;
+
+namespace ScreenTrigger.User;
+
+internal sealed class ActiveExecution
+{
+    public string Id { get; }
+    public string Kind { get; set; }
+    public string Title { get; set; }
+    public string? ScriptId { get; set; }
+    public string Status { get; set; } = "starting";
+    public string? Reason { get; set; }
+    public int Iteration { get; set; }
+    public int? CurrentLine { get; set; }
+    public long? SampleNo { get; set; }
+    public double? EffectiveHz { get; set; }
+    public bool Throttled { get; set; }
+    public string? MatchSummary { get; set; }
+    public string? ErrorCode { get; set; }
+    public string? ErrorMessage { get; set; }
+    public long? WrittenBytes { get; set; }
+    public bool IsTerminal => Status is "completed" or "cancelled" or "failed";
+    public string ShortId => Id[..Math.Min(8, Id.Length)];
+    public string DisplayTitle => string.IsNullOrWhiteSpace(Title) ? (Kind == "monitor" ? "区域监控" : "脚本") : Title;
+
+    public string CompactSummary
+    {
+        get
+        {
+            var statusText = Status == "debug_paused" ? "调试暂停" : ScriptRow.StatusText(Status);
+            var text = $"「{DisplayTitle}」{statusText}";
+            if (Iteration > 0) text += $" · 第 {Iteration} 次";
+            if (EffectiveHz is double hz) text += $" · {hz:0.##} Hz" + (Throttled ? "(节流)" : "");
+            if (!string.IsNullOrEmpty(MatchSummary)) text += $" · {MatchSummary}";
+            if (WrittenBytes is long bytes) text += $" · 已写 {bytes} B";
+            return text;
+        }
+    }
+
+    public ActiveExecution(string id, string kind, string title, string? scriptId = null)
+    {
+        Id = id;
+        Kind = kind;
+        Title = title;
+        ScriptId = scriptId;
+    }
+
+    public override string ToString() => $"{DisplayTitle} ({ShortId}) · {(Status == "debug_paused" ? "调试暂停" : ScriptRow.StatusText(Status))}";
+}
+
+internal sealed class ExecutionHub(UserSession session)
+{
+    internal const int MaxConcurrentRoots = 3;
+    private readonly Dictionary<string, ActiveExecution> active = [];
+    private readonly List<ActiveExecution> ordered = [];
+    private readonly HashSet<string> fetchingTerminal = [];
+
+    internal IReadOnlyList<ActiveExecution> Active => ordered;
+    internal string? SelectedId { get; private set; }
+    internal ActiveExecution? Selected => SelectedId != null ? active.GetValueOrDefault(SelectedId) : null;
+    internal ActiveExecution? LastTerminal { get; private set; }
+    internal event Action? Changed;
+    internal event Action<ActiveExecution>? StateUpdated;
+    internal event Action<string, long>? TextExported;
+    internal event Action<string, string>? LogMessageReceived;
+
+    internal async Task<ActiveExecution> TrackStartedAsync(string executionId, string kind, string title, string? scriptId = null)
+    {
+        var item = GetOrAdd(executionId, kind, title, scriptId);
+        SelectedId = executionId;
+        await SyncHostSelectionAsync(executionId);
+        try
+        {
+            var data = await session.Call("get_script_state", new { execution_id = executionId });
+            ApplyStatePayload(data.GetProperty("state"), titleOverride: title);
+        }
+        catch { /* Terminal or transient lookup will be delivered by event stream. */ }
+        Changed?.Invoke();
+        return item;
+    }
+
+    private ActiveExecution GetOrAdd(string id, string kind = "script", string? title = null, string? scriptId = null)
+    {
+        if (!active.TryGetValue(id, out var item))
+        {
+            item = new ActiveExecution(id, kind, title ?? (kind == "monitor" ? "区域监控" : "脚本"), scriptId);
+            active[id] = item;
+            ordered.Add(item);
+        }
+        else if (!string.IsNullOrWhiteSpace(title))
+        {
+            item.Title = title;
+        }
+        return item;
+    }
+
+    internal async Task SelectAsync(string? executionId)
+    {
+        SelectedId = executionId != null && active.ContainsKey(executionId) ? executionId : ordered.FirstOrDefault()?.Id;
+        await SyncHostSelectionAsync(SelectedId);
+        Changed?.Invoke();
+    }
+
+    private async Task SyncHostSelectionAsync(string? executionId)
+    {
+        if (session.Host?.Events.Session is string sid)
+        {
+            try { await session.Host.CallAsync(new { op = "select_execution", session_id = sid, execution_id = executionId }); }
+            catch { /* Ignore teardown/session-end selection sync error. */ }
+        }
+    }
+
+    internal void ApplyEvent(EngineEvent evt)
+    {
+        var payload = evt.Payload;
+        if (evt.Name == "log_message" && payload.TryGetProperty("log", out var logObj) &&
+            logObj.TryGetProperty("execution_id", out var logExec) && logExec.GetString() is string logExecId)
+        {
+            var msg = logObj.TryGetProperty("message", out var m) ? m.GetString() ?? "" : "";
+            LogMessageReceived?.Invoke(logExecId, msg);
+            return;
+        }
+        if (!payload.TryGetProperty("execution_id", out var idProp) || idProp.GetString() is not string id) return;
+        switch (evt.Name)
+        {
+            case "script_state_changed":
+            {
+                var status = payload.GetProperty("status").GetString() ?? "";
+                var reason = payload.TryGetProperty("reason", out var r) && r.ValueKind == JsonValueKind.String ? r.GetString() : null;
+                var kind = payload.TryGetProperty("kind", out var k) && k.ValueKind == JsonValueKind.String
+                    ? k.GetString()!
+                    : (active.GetValueOrDefault(id)?.Kind ?? "script");
+                var item = active.GetValueOrDefault(id) ?? (status is "completed" or "cancelled" or "failed" ? null : GetOrAdd(id, kind));
+                if (item == null) return;
+                item.Status = status;
+                item.Reason = reason;
+                if (item.IsTerminal)
+                {
+                    _ = FinalizeTerminalAsync(item);
+                }
+                else
+                {
+                    StateUpdated?.Invoke(item);
+                    Changed?.Invoke();
+                }
+                break;
+            }
+            case "script_iteration":
+            {
+                if (active.TryGetValue(id, out var item) && payload.TryGetProperty("iteration", out var it))
+                {
+                    item.Iteration = it.GetInt32();
+                    StateUpdated?.Invoke(item);
+                    Changed?.Invoke();
+                }
+                break;
+            }
+            case "recognition_stats":
+            {
+                if (active.TryGetValue(id, out var item))
+                {
+                    if (payload.TryGetProperty("effective_hz", out var hz) && hz.ValueKind == JsonValueKind.Number)
+                        item.EffectiveHz = hz.GetDouble();
+                    if (payload.TryGetProperty("throttled", out var th) && th.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        item.Throttled = th.GetBoolean();
+                    if (payload.TryGetProperty("last_found", out var found) && found.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        item.MatchSummary = found.GetBoolean() ? "已命中" : "未命中";
+                    StateUpdated?.Invoke(item);
+                    Changed?.Invoke();
+                }
+                break;
+            }
+            case "target_detected":
+            {
+                if (active.TryGetValue(id, out var item) && payload.TryGetProperty("result", out var result))
+                {
+                    if (result.TryGetProperty("sample_no", out var sno) && sno.ValueKind == JsonValueKind.Number)
+                        item.SampleNo = sno.GetInt64();
+                    item.MatchSummary = RunFeedback.Match(result);
+                    StateUpdated?.Invoke(item);
+                    Changed?.Invoke();
+                }
+                break;
+            }
+            case "text_exported":
+            {
+                if (payload.TryGetProperty("bytes_written", out var bytes) && bytes.ValueKind == JsonValueKind.Number)
+                {
+                    long count = bytes.GetInt64();
+                    if (active.TryGetValue(id, out var item)) item.WrittenBytes = count;
+                    TextExported?.Invoke(id, count);
+                    Changed?.Invoke();
+                }
+                break;
+            }
+        }
+    }
+
+    private async Task FinalizeTerminalAsync(ActiveExecution item)
+    {
+        if (!fetchingTerminal.Add(item.Id)) return;
+        try
+        {
+            if (session.Host?.Events.Session != null)
+            {
+                try
+                {
+                    var reply = await session.Call("get_script_state", new { execution_id = item.Id });
+                    ApplyStatePayload(reply.GetProperty("state"), allowTerminalAdd: true);
+                    return;
+                }
+                catch { /* Fall back to lightweight payload already captured. */ }
+            }
+            Retire(item);
+        }
+        finally
+        {
+            fetchingTerminal.Remove(item.Id);
+        }
+    }
+
+    internal void ApplyRecovery(RecoverySnapshot snapshot, Func<string, string?> scriptNameResolver)
+    {
+        active.Clear();
+        ordered.Clear();
+        foreach (var state in snapshot.Executions.Values)
+        {
+            string? scriptId = state.TryGetProperty("script_id", out var sid) && sid.ValueKind == JsonValueKind.String ? sid.GetString() : null;
+            string kind = state.TryGetProperty("kind", out var k) && k.ValueKind == JsonValueKind.String ? k.GetString()! : "script";
+            string title = kind == "monitor" ? "区域监控" : (scriptId != null ? scriptNameResolver(scriptId) ?? "脚本" : "脚本");
+            ApplyStatePayload(state, titleOverride: title);
+        }
+        if (SelectedId == null || !active.ContainsKey(SelectedId))
+            SelectedId = ordered.FirstOrDefault()?.Id;
+        _ = SyncHostSelectionAsync(SelectedId);
+        Changed?.Invoke();
+    }
+
+    internal void ApplyStatePayload(JsonElement state, string? titleOverride = null, bool allowTerminalAdd = false)
+    {
+        var id = state.GetProperty("execution_id").GetString()!;
+        var status = state.GetProperty("status").GetString()!;
+        var kind = state.GetProperty("kind").GetString()!;
+        bool terminal = status is "completed" or "cancelled" or "failed";
+        var item = active.GetValueOrDefault(id);
+        if (item == null)
+        {
+            if (terminal && !allowTerminalAdd) return;
+            item = GetOrAdd(id, kind, titleOverride);
+        }
+        if (!string.IsNullOrWhiteSpace(titleOverride)) item.Title = titleOverride;
+        item.Kind = kind;
+        item.Status = status;
+        item.Reason = state.TryGetProperty("reason", out var r) && r.ValueKind == JsonValueKind.String ? r.GetString() : null;
+        if (state.TryGetProperty("iteration", out var it) && it.ValueKind == JsonValueKind.Number) item.Iteration = it.GetInt32();
+        item.CurrentLine = state.TryGetProperty("current_line", out var line) && line.ValueKind == JsonValueKind.Number ? line.GetInt32() : null;
+        if (state.TryGetProperty("script_id", out var sid) && sid.ValueKind == JsonValueKind.String) item.ScriptId = sid.GetString();
+        if (state.TryGetProperty("effective_hz", out var hz) && hz.ValueKind == JsonValueKind.Number) item.EffectiveHz = hz.GetDouble();
+        if (state.TryGetProperty("throttled", out var th) && th.ValueKind is JsonValueKind.True or JsonValueKind.False) item.Throttled = th.GetBoolean();
+        if (state.TryGetProperty("error", out var err) && err.ValueKind == JsonValueKind.Object)
+        {
+            item.ErrorCode = err.GetProperty("code").GetString();
+            item.ErrorMessage = err.GetProperty("message").GetString();
+        }
+        else { item.ErrorCode = item.ErrorMessage = null; }
+        if (kind == "monitor" && state.TryGetProperty("result", out var res) && res.ValueKind == JsonValueKind.Object &&
+            res.TryGetProperty("last_match", out var lm) && lm.ValueKind == JsonValueKind.Object)
+        {
+            item.MatchSummary = RunFeedback.Match(lm);
+        }
+        if (terminal) Retire(item);
+        else { StateUpdated?.Invoke(item); Changed?.Invoke(); }
+    }
+
+    private void Retire(ActiveExecution item)
+    {
+        active.Remove(item.Id);
+        ordered.RemoveAll(x => x.Id == item.Id);
+        LastTerminal = item;
+        if (SelectedId == item.Id)
+        {
+            SelectedId = ordered.FirstOrDefault()?.Id;
+            _ = SyncHostSelectionAsync(SelectedId);
+        }
+        session.Log(FormatTerminalMessage(item));
+        StateUpdated?.Invoke(item);
+        Changed?.Invoke();
+    }
+
+    internal static string FormatTerminalMessage(ActiveExecution item)
+    {
+        string text = $"「{item.DisplayTitle}」{ScriptRow.StatusText(item.Status)}";
+        if (!string.IsNullOrEmpty(item.ErrorMessage))
+            text += $"　{item.ErrorMessage}";
+        else if (item.Status == "failed" && item.Reason == "MODEL_UNAVAILABLE")
+            text += "　请检查「设置」中的离线 OCR 模型及识别模型 ID。";
+        else if (!string.IsNullOrEmpty(item.Reason))
+        {
+            string reasonLabel = item.Reason switch
+            {
+                "target_detected" => "目标已命中",
+                "timeout" => "已超时",
+                "timeout_handled" => "已执行超时处理",
+                "user_requested" => "用户停止",
+                "hotkey" => "热键停止",
+                _ => item.Reason
+            };
+            text += $"　{reasonLabel}";
+        }
+        return text;
+    }
+
+    internal async Task ControlAsync(string id, string command)
+    {
+        await session.Call(command, new { execution_id = id });
+        if (command is "pause_script" or "resume_script")
+        {
+            var data = await session.Call("get_script_state", new { execution_id = id });
+            ApplyStatePayload(data.GetProperty("state"));
+        }
+    }
+
+    internal async Task StopAllAsync()
+    {
+        foreach (var id in ordered.Select(a => a.Id).ToArray())
+            await session.Call("stop_script", new { execution_id = id });
+    }
+
+    internal void Reset()
+    {
+        active.Clear();
+        ordered.Clear();
+        fetchingTerminal.Clear();
+        SelectedId = null;
+        LastTerminal = null;
+        Changed?.Invoke();
+    }
+
+    internal async Task<bool> EnsureOcrModelIfNeededAsync(XamlRoot xamlRoot, string source, bool alwaysCheck = false)
+    {
+        var usage = ScriptAssembly.OcrUsage(source);
+        if (!alwaysCheck && !usage.NeedsModel) return true;
+        var cfg = await session.Host!.GetConfigAsync();
+        if (cfg.Recognition.OcrModelId != null) return true;
+        return await ChooseOcrModelAsync(xamlRoot, cfg.Revision);
+    }
+
+    internal async Task<bool> ChooseOcrModelAsync(XamlRoot xamlRoot, long revision)
+    {
+        var models = (await session.Call("list_ocr_models", new { })).GetProperty("pipelines");
+        var choices = models.EnumerateArray()
+            .Where(row => row.GetProperty("state").GetString() is "installed" or "loading" or "ready")
+            .Select(row => new CatalogItem(row.GetProperty("model_id").GetString(),
+                $"{string.Join(" / ", row.GetProperty("languages").EnumerateArray())}　·　{row.GetProperty("model_id").GetString()}")).ToList();
+        if (choices.Count == 0) throw new InvalidOperationException("请先在「设置」的离线 OCR 模型库中导入模型。");
+        var picker = new ComboBox { Header = "默认识别模型", ItemsSource = choices, SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch };
+        var dialog = new ContentDialog { XamlRoot = xamlRoot, Title = "选择 OCR 模型", Content = picker,
+            PrimaryButtonText = "保存并继续", CloseButtonText = "取消" };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary || picker.SelectedItem is not CatalogItem model) return false;
+        await session.Host!.UpdateConfigAsync(revision, JsonSerializer.SerializeToElement(new { recognition = new { ocr_model_id = model.Id } }));
+        return true;
+    }
+
+    internal static JsonElement ParseJsonObject(string? raw, string label)
+    {
+        var text = string.IsNullOrWhiteSpace(raw) ? "{}" : raw;
+        JsonElement doc;
+        try { doc = JsonSerializer.Deserialize<JsonElement>(text); }
+        catch (JsonException ex) { throw new InvalidOperationException($"{label}格式不是有效的 JSON 对象：{ex.Message}"); }
+        if (doc.ValueKind != JsonValueKind.Object) throw new InvalidOperationException($"{label}需要是 JSON 对象。");
+        return doc;
+    }
+}

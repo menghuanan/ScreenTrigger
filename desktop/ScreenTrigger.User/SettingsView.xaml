@@ -75,6 +75,38 @@
                 </StackPanel>
             </Expander>
             <ContentControl x:Name="PreferencesHost" HorizontalContentAlignment="Stretch"/>
+            <Expander x:Name="DataMigrationPanel" Header="便携数据检查与旧数据迁移" HorizontalAlignment="Stretch"
+                      HorizontalContentAlignment="Stretch" AutomationProperties.AutomationId="DataMigrationPanel">
+                <StackPanel Spacing="10">
+                    <TextBlock x:Name="CurrentDataRootText" TextWrapping="Wrap" IsTextSelectionEnabled="True"
+                               Style="{StaticResource CaptionTextBlockStyle}"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                               AutomationProperties.AutomationId="CurrentDataRoot"/>
+                    <TextBlock x:Name="PendingMigrationBanner" Visibility="Collapsed" TextWrapping="Wrap"
+                               Foreground="{ThemeResource SystemFillColorCautionBrush}"
+                               AutomationProperties.AutomationId="PendingMigrationStatus"/>
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <TextBox x:Name="OldRootPathBox" TextChanged="OldPathChanged" PlaceholderText="输入或浏览选择旧版 ScreenTrigger 数据目录 (data)"
+                                 AutomationProperties.AutomationId="OldDataRootPath"/>
+                        <Button Grid.Column="1" x:Name="BrowseOldRootButton" Content="浏览…" Click="BrowseOldRoot" AutomationProperties.AutomationId="BrowseOldDataRoot"/>
+                        <Button Grid.Column="2" x:Name="InspectOldRootButton" Content="只读检查" Click="InspectOldRoot" AutomationProperties.AutomationId="InspectOldDataRoot"/>
+                    </Grid>
+                    <TextBlock x:Name="InspectResultText" TextWrapping="Wrap" IsTextSelectionEnabled="True"
+                               AutomationProperties.AutomationId="OldDataInspectResult" AutomationProperties.LiveSetting="Polite"/>
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button x:Name="ScheduleMigrationButton" Content="预约重启后迁移并覆盖当前数据" Click="ScheduleMigration"
+                                IsEnabled="False" Style="{StaticResource AccentButtonStyle}" AutomationProperties.AutomationId="ScheduleDataMigration"/>
+                        <Button x:Name="CancelMigrationButton" Content="取消待迁移计划" Click="CancelMigration"
+                                Visibility="Collapsed" AutomationProperties.AutomationId="CancelDataMigration"/>
+                        <Button x:Name="RestartToMigrateButton" Content="立即重启并执行迁移" Click="RestartToMigrate"
+                                Visibility="Collapsed" AutomationProperties.AutomationId="RestartToMigrate"/>
+                    </StackPanel>
+                    <TextBlock Text="说明：迁移由宿主在下次启动初始化数据目录前冷执行，全程做只读检查与全量哈希校验；若当前目录已有数据，会自动保留为同级备份目录。"
+                               TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                </StackPanel>
+            </Expander>
         </StackPanel>
     </ScrollViewer>
 </UserControl>

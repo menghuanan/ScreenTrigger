@@ -28,7 +28,7 @@ WinUI 客户端通过 P/Invoke 装入版本化的 x64 宿主 DLL。启动校验 
 
 已实现的 x64 C ABI v1 使用 cdecl。`st_host_abi_version()` 返回 1。`st_host_open(1, event_callback)` 返回进程内唯一宿主的句柄。版本不匹配、回调为空或已有宿主时返回空指针。`st_host_call(handle, utf8, length, response_callback)` 在调用线程上返回一次结果。两类回调均接收字节指针和字节数，C# 在回调内复制 JSON，事件随后进入 DispatcherQueue。合法响应包含 `success` 和 `data` 或 `error`。调用参数无效时函数返回负值。入参上限 2 MiB。
 
-ABI 消息的 `op` 可为 `start`、`stop`、`status`、`diagnostics`、`request` 或 `cancel`。`request` 传入 `id/command/params`，`cancel` 传入 `request_id`。桌面版本另支持内部窗口服务 attach，以及 pick_image、selection_region 和 select_execution 操作，均校验当前会话。pick_image 仅向界面交付一次性令牌。select_execution 记录多根并行时暂停/恢复热键所作用的根，停止热键立即关闭全部活动根的输入。引擎握手仍通过下方 NDJSON 协议。关闭前停止分配请求，调用 `st_host_begin_close` 退订并排空在途事件回调、关闭引擎。已有同步调用全部返回后调用一次 `st_host_close` 释放句柄与托管委托。实现与调用方分别见 `native/host/src/desktop_abi.rs`、`desktop/ScreenTrigger/Host/HostClient.cs`。
+ABI 消息的 `op` 可为 `start`、`stop`、`status`、`diagnostics`、`request` 或 `cancel`。`request` 传入 `id/command/params`，`cancel` 传入 `request_id`。桌面版本另支持内部窗口服务 attach，需要当前会话的 `pick_image`、`pick_text_output`、`pick_isolated_app`、`selection_region`、`select_execution`，以及无需会话的冷迁移检查/调度操作 `inspect_data_root`、`schedule_data_migration`、`consume_migration_notice`。`pick_image` 与 `pick_text_output` 仅向界面交付一次性令牌。`select_execution` 记录多根并行时暂停/恢复热键所作用的根，停止热键立即关闭全部活动根的输入（由宿主经内部通道通知引擎清理执行状态）。引擎握手仍通过下方 NDJSON 协议。关闭前停止分配请求，调用 `st_host_begin_close` 退订并排空在途事件回调、关闭引擎。已有同步调用全部返回后调用一次 `st_host_close` 释放句柄与托管委托。实现与调用方分别见 `native/host/src/desktop_abi.rs`、`desktop/ScreenTrigger/Host/HostClient.cs`（经 `ScreenTrigger.Client.csproj` 共用）。
 
 ## 消息封装
 
@@ -98,9 +98,9 @@ InputAction 为带 kind 的对象：move `{x,y,duration_ms}`；click `{x,y,butto
 | stop_selection_mode | {selection_id:string} | {ok:true} | 等价取消，恢复窗口 |
 | import_image | {import_token:string} | {image:ImageRef} | token 只由文件选择器生成 |
 | crop_image | {image_id:string,x:integer,y:integer,width:integer,height:integer} | {image:ImageRef} | 在已导入图或其裁剪副本的原尺寸像素中取半开矩形，左上角从零计。尺寸须为正且矩形完全在图内；越界报 INVALID_PARAMS。产生独立的 image_pixel 引用，保留源图。 |
-| capture_region | {region:Region} | {image:ImageRef,frame_id:string} | 当前 UI 会话；不改变运行区域 |
+| capture_region | {region:Region,window_mode?:string} | {image:ImageRef,frame_id:string} | 当前 UI 会话；不改变运行区域 |
 | capture_full_screen | {display_id:string} | {image:ImageRef,frame_id:string} | 单显示器 |
-| capture_window | {binding_id:string} | {image:ImageRef,frame_id:string} | 可见前台客户区 |
+| capture_window | {binding_id:string,window_mode?:string} | {image:ImageRef,frame_id:string} | 可见前台/后台客户区 |
 | release_image | {image_id:string} | {ok:true} | 幂等；所有权验证 |
 | get_image_preview | {image_id:string,max_edge?:integer=400} | {mime:string,base64:string} | max_edge 1–800；编码≤512KiB |
 | recognize_text | {image_id:string,model_id:string} | {job_id:string} | 最终 result={blocks:TextBlock[]} |
@@ -132,7 +132,7 @@ TargetDraft 为 `{name,group_id?,image_id,anchor_condition_id,conditions,storage
 | move_target_to_group | {target_id:string,group_id:string或null,expected_revision:int} | {target:Target} |
 | list_scripts | {offset?:int=0,limit?:int=100} | {items:Script[],total:int} |
 | load_script | {script_id:string} | {script:Script,source:string} |
-| save_script | {script_id?:string,expected_revision?:int,name:string,source:string,parameters:array,number_recording?:bool} | {script:Script} |
+| save_script | {script_id?:string,expected_revision?:int,name:string,source:string,parameters:array,action_policy?:object,number_recording?:bool} | {script:Script} |
 | set_script_hotkey | {script_id:string,expected_revision:int,hotkey:string或null} | {script:Script}。null 清除绑定，重复绑定返回原修订，同键占用返回 HOTKEY_CONFLICT。 |
 | delete_script | {script_id:string,expected_revision:int} | {ok:true} |
 | validate_script | {source:string} | {valid:boolean,diagnostics:array} |
@@ -197,7 +197,7 @@ Breakpoint=`{id,script_id,source_hash,line,enabled}`，line 为 ≥1 的可执�
 | preview_catalog_restore | {backup_id} | {job_id}；result 含 backup_id、generation、counts、expected_current、expected_backup、current_state |
 | restore_catalog_backup | {backup_id,expected_current,expected_backup} | {job_id}；result 含 generation、protection。成功后发送 catalog_changed |
 
-P3 新增上述四条备份命令，后续增加本地图像裁剪，当前公开路由共 69 条。长操作用 get_job 查询。用户在确认恢复前可以取消对话框。存储写作业开始后 cancel_job 返回 cancelled=false，终态按实际指针提交结果记录。预览后当前指针或备份指纹改变返回 CONFLICT，客户端重新预览。CLI 复用相同的数据根锁、预览指纹和恢复实现。
+P3 新增上述四条备份命令（当时公开目录 69 条），自动化扩展阶段后续补入图像裁剪、模型管理、录制控制等命令（详见 `native/host/src/ipc/types.rs` 静态路由表，共 86 条：含 19 条宿主命令与 67 条引擎命令；内部通道命令如 `stop_active_executions`、`binding_state_changed`、`register_host_frame` 不入公开 UI 路由表）。长操作用 get_job 查询。用户在确认恢复前可以取消对话框。存储写作业开始后 cancel_job 返回 cancelled=false，终态按实际指针提交结果记录。预览后当前指针或备份指纹改变返回 CONFLICT，客户端重新预览。CLI 复用相同的数据根锁、预览指纹和恢复实现。
 
 输入通过 host_request/input_action 处理；不向 WinUI 客户端提供绕过 execution_id/lease 的裸 move_mouse/click_mouse/type_text 入口。手动输入测试需专用一次性 RunConfig，同样受停止与区域约束。旧 set_region_limit/clear_region_limit 已合并入启动配置，运行中不能扩权。热键注册归配置事务管理，不给 UI 任意 unregister 停止热键的命令。
 

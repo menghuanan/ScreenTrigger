@@ -51,6 +51,15 @@ enum Call {
         session_id: Option<String>,
         request_id: String,
     },
+    InspectDataRoot {
+        source_path: String,
+    },
+    ScheduleDataMigration {
+        source_path: Option<String>,
+    },
+    ConsumeMigrationNotice {
+        consume: Option<bool>,
+    },
 }
 
 impl DesktopHost {
@@ -157,6 +166,21 @@ impl DesktopHost {
             } => run
                 .session_router(session_id.as_deref())?
                 .cancel(&request_id),
+            Call::InspectDataRoot { source_path } => {
+                let active = crate::sidecar::resolve_data_dir();
+                crate::portable::inspect_data_root_for_ui(&active, &source_path)
+                    .map_err(|err| IpcError::new(err.code, &err.message, err.retryable))
+            }
+            Call::ScheduleDataMigration { source_path } => {
+                let active = crate::sidecar::resolve_data_dir();
+                crate::portable::schedule_data_migration(&active, source_path.as_deref())
+                    .map_err(|err| IpcError::new(err.code, &err.message, err.retryable))
+            }
+            Call::ConsumeMigrationNotice { consume } => {
+                let active = crate::sidecar::resolve_data_dir();
+                crate::portable::consume_migration_notice(&active, consume.unwrap_or(true))
+                    .map_err(|err| IpcError::new(err.code, &err.message, err.retryable))
+            }
         }
     }
 }
@@ -220,18 +244,32 @@ pub extern "C" fn st_host_open(version: u32, event: Option<Receiver>) -> *mut De
     #[cfg(not(debug_assertions))]
     {
         let root = std::env::current_exe().map_err(|e| e.to_string())
-            .and_then(|exe| crate::portable::data_root(exe.parent().ok_or("无法定位应用目录")?));
+            .and_then(|exe| {
+                let exe_dir = exe.parent().ok_or("无法定位应用目录")?.to_path_buf();
+                let (dir, portable) = crate::portable::determine_root(&exe_dir)?;
+                let weights = exe_dir.join("resources").join("weights");
+                crate::portable::apply_pending_migration(&dir, portable, weights.is_dir().then_some(weights.as_path()));
+                if portable {
+                    crate::portable::ensure_portable_layout(&dir)?;
+                }
+                Ok((dir, portable))
+            });
         match root {
-            Ok((dir,portable)) => {
+            Ok((dir, portable)) => {
                 crate::sidecar::set_app_local_data_dir(dir);
                 if portable { crate::sidecar::enable_portable(); }
             }
             Err(message) => {
-                *OPEN_ERROR.lock().unwrap_or_else(|e|e.into_inner()) = message;
+                *OPEN_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = message;
                 OPEN.store(false, Ordering::Release);
                 return std::ptr::null_mut();
             }
         }
+    }
+    #[cfg(debug_assertions)]
+    {
+        let dir = crate::sidecar::resolve_data_dir();
+        crate::portable::apply_pending_migration(&dir, false, None);
     }
     let supervisor = SupervisorHandle::new();
     let event = Arc::new(RwLock::new(event));

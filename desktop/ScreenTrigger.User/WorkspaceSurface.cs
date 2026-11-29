@@ -19,6 +19,7 @@ internal sealed class WorkspaceSurface(Window owner, UserSession session)
     private string? pickedOutputPath;
     private int previewHz = 10;
 
+    internal nint OwnerHandle => WindowNative.GetWindowHandle(owner);
     internal void SetPreviewFrequency(int hz) { previewHz = hz; overlay?.SetPreviewFrequency(hz); }
 
     internal async Task<object?> Handle(JsonElement request, CancellationToken token)

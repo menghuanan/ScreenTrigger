@@ -6,19 +6,23 @@ namespace ScreenTrigger.User;
 
 public sealed partial class LogsView : UserControl
 {
-    private sealed record Run(string Id, string Label, bool Active) { public override string ToString() => Label; }
+    private sealed record Run(string Id, string Label, bool Active, string? ScriptId, JsonElement Document)
+    { public override string ToString() => Label; }
+
     private const int PageSize = 50;
     private readonly UserSession session;
     private readonly Func<string, string?> scriptName;
+    private readonly Func<string, Task>? openScript;
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(1) };
     private readonly Stack<int> previousOffsets = new();
     private bool watching, historyDirty, pageDirty, reading, filling, preferActive, followLatest;
     private int offset, nextOffset, version;
 
-    internal LogsView(UserSession session, Func<string, string?> scriptName)
+    internal LogsView(UserSession session, Func<string, string?> scriptName, Func<string, Task>? openScript = null)
     {
         this.session = session;
         this.scriptName = scriptName;
+        this.openScript = openScript;
         InitializeComponent();
         AppLog.ItemsSource = session.Messages;
         Loaded += (_, _) => StartWatching();
@@ -34,6 +38,7 @@ public sealed partial class LogsView : UserControl
         bool history = Category.SelectedIndex == 0;
         History.Visibility = history ? Visibility.Visible : Visibility.Collapsed;
         Runs.Visibility = History.Visibility;
+        ShowDetailsBox.Visibility = ClearLogsButton.Visibility = History.Visibility;
         AppLog.Visibility = history ? Visibility.Collapsed : Visibility.Visible;
         if (history && IsLoaded) StartWatching(); else StopWatching();
     }
@@ -64,17 +69,17 @@ public sealed partial class LogsView : UserControl
         var id = row.GetProperty("execution_id").GetString()!;
         var status = row.GetProperty("status").GetString();
         var started = row.GetProperty("started_at").GetDateTimeOffset().ToLocalTime();
+        var scriptId = row.TryGetProperty("script_id", out var sid) && sid.ValueKind == JsonValueKind.String ? sid.GetString() : null;
         var name = "监控";
         if (row.GetProperty("kind").GetString() != "monitor")
         {
-            var scriptId = row.GetProperty("script_id").GetString();
             if (row.TryGetProperty("script_name", out var saved) && saved.GetString() is { Length: > 0 } title)
                 name = title;
             else
                 name = scriptId == null ? "未知脚本" : scriptName(scriptId) ?? $"已删除的脚本（{scriptId}）";
         }
         return new(id, $"{started:MM-dd HH:mm:ss}　{name} · {ScriptRow.StatusText(status)}",
-            status is "starting" or "running" or "paused" or "debug_paused" or "stopping");
+            status is "starting" or "running" or "paused" or "debug_paused" or "stopping", scriptId, row);
     }
 
     private void ApplyHistory(List<JsonElement> history)
@@ -91,7 +96,45 @@ public sealed partial class LogsView : UserControl
             Runs.SelectedItem = selected;
         }
         finally { filling = false; }
+        UpdateSummary(selected);
         if (selected?.Id != previous?.Id) ResetPage(selected);
+    }
+
+    private void UpdateSummary(Run? run)
+    {
+        if (RunSummaryBar == null) return;
+        if (run == null)
+        {
+            RunSummaryBar.Visibility = Visibility.Collapsed;
+            ClearLogsButton.IsEnabled = false;
+            return;
+        }
+        var doc = run.Document;
+        var status = doc.GetProperty("status").GetString();
+        bool terminal = status is "completed" or "cancelled" or "failed";
+        ClearLogsButton.IsEnabled = terminal && session.Ready;
+
+        var parts = new List<string> { $"执行 ID：{run.Id[..Math.Min(8, run.Id.Length)]}", $"状态：{ScriptRow.StatusText(status)}" };
+        if (doc.TryGetProperty("reason", out var reason) && reason.ValueKind == JsonValueKind.String && reason.GetString() is { Length: > 0 } r)
+            parts.Add($"原因：{r}");
+        if (doc.TryGetProperty("error_code", out var err) && err.ValueKind == JsonValueKind.String && err.GetString() is { Length: > 0 } ec)
+            parts.Add($"错误码：{ec}");
+        if (doc.TryGetProperty("iteration", out var iter) && iter.ValueKind == JsonValueKind.Number && iter.GetInt32() > 0)
+            parts.Add($"循环 {iter.GetInt32()} 次");
+        if (doc.TryGetProperty("sample_no", out var sno) && sno.ValueKind == JsonValueKind.Number)
+            parts.Add($"命中样本 #{sno.GetInt64()}");
+        if (doc.TryGetProperty("effective_hz", out var hz) && hz.ValueKind == JsonValueKind.Number)
+        {
+            bool throttled = doc.TryGetProperty("throttled", out var th) && th.ValueKind == JsonValueKind.True;
+            parts.Add($"实测 {hz.GetDouble():0.##} Hz" + (throttled ? "（节流）" : ""));
+        }
+        if (doc.TryGetProperty("updated_at", out var upd))
+            parts.Add($"更新 {upd.GetDateTimeOffset().ToLocalTime():HH:mm:ss}");
+
+        RunSummaryText.Text = string.Join(" · ", parts);
+        OpenScriptButton.Visibility = openScript != null && run.ScriptId != null && scriptName(run.ScriptId) != null
+            ? Visibility.Visible : Visibility.Collapsed;
+        RunSummaryBar.Visibility = Visibility.Visible;
     }
 
     private void ResetPage(Run? run)
@@ -116,7 +159,6 @@ public sealed partial class LogsView : UserControl
         reading = true;
         try
         {
-            // Coalesce UI and timer requests. An old read must never replace a newly selected page.
             while (watching && pageDirty)
             {
                 pageDirty = false;
@@ -153,9 +195,18 @@ public sealed partial class LogsView : UserControl
             page = await Page(offset);
             if (ticket != version) return;
         }
+        bool includeDetails = ShowDetailsBox.IsChecked == true;
         var items = page.GetProperty("items");
         var text = string.Join("\n\n", items.EnumerateArray().Select(v =>
-            $"{v.GetProperty("timestamp").GetDateTimeOffset().ToLocalTime():HH:mm:ss}   {v.GetProperty("level")}   {v.GetProperty("message")}"));
+        {
+            var line = $"{v.GetProperty("timestamp").GetDateTimeOffset().ToLocalTime():HH:mm:ss}   {v.GetProperty("level")}   {v.GetProperty("message")}";
+            if (includeDetails && v.TryGetProperty("details", out var details) &&
+                details.ValueKind == JsonValueKind.Object && details.EnumerateObject().Any())
+            {
+                line += $"\n    详情: {details.GetRawText()}";
+            }
+            return line;
+        }));
         if (Entries.Text != text)
         {
             bool atEnd = LogScroll.ScrollableHeight - LogScroll.VerticalOffset < 2;
@@ -175,10 +226,61 @@ public sealed partial class LogsView : UserControl
     {
         if (filling || !watching) return;
         var run = Runs.SelectedItem as Run;
+        UpdateSummary(run);
         ResetPage(run);
         if (run?.Active == true) timer.Start();
         RequestPage();
     }
+
+    private void DetailsToggled(object sender, RoutedEventArgs e)
+    {
+        if (watching) RequestPage();
+    }
+
+    private async void ClearLogs(object sender, RoutedEventArgs e) => await session.Run(async () =>
+    {
+        if (Runs.SelectedItem is not Run run || run.Active) return;
+        var confirm = new ContentDialog
+        {
+            XamlRoot = XamlRoot,
+            Title = "清除这次执行的日志？",
+            Content = "将删除该次执行的详细日志分卷文件，但保留执行摘要记录。",
+            PrimaryButtonText = "清除日志",
+            CloseButtonText = "取消"
+        };
+        if (await confirm.ShowAsync() != ContentDialogResult.Primary) return;
+        await session.Call("clear_execution_logs", new { execution_id = run.Id });
+        ResetPage(run);
+        RequestPage();
+    });
+
+    private async void OpenRunScript(object sender, RoutedEventArgs e) => await session.Run(async () =>
+    {
+        if (openScript != null && Runs.SelectedItem is Run { ScriptId: string id })
+            await openScript(id);
+    });
+
+    private void ToggleQueryPanel(object sender, RoutedEventArgs e)
+    {
+        QueryPanel.Visibility = QueryToggle.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private async void QueryRequest(object sender, RoutedEventArgs e) => await session.Run(async () =>
+    {
+        var reqId = RequestIdBox.Text.Trim();
+        if (string.IsNullOrEmpty(reqId)) throw new InvalidOperationException("请先输入 request_id。");
+        var res = await session.Call("query_request", new { request_id = reqId });
+        var status = res.GetProperty("status").GetString();
+        var summary = status switch
+        {
+            "completed" => "状态：已完成 (completed) —— 可对照右侧响应或执行历史核实结果。",
+            "pending" => "状态：处理中 (pending) —— 引擎仍在处理该请求。",
+            _ => "状态：未知 (unknown) —— 当前会话台账未记录该 request_id（可能来自更早会话或尚未发出）。"
+        };
+        if (res.TryGetProperty("response", out var resp) && resp.ValueKind != JsonValueKind.Null)
+            summary += "\n响应载荷：" + resp.GetRawText();
+        QueryResultText.Text = summary;
+    });
 
     private void Refresh(object sender, RoutedEventArgs e) { HistoryChanged(); RequestPage(); }
     private void Prev(object sender, RoutedEventArgs e)

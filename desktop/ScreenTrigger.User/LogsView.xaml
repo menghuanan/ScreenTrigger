@@ -1,6 +1,6 @@
 <UserControl x:Class="ScreenTrigger.User.LogsView" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <Grid RowSpacing="12">
-        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
         <TextBlock Text="日志" Style="{StaticResource PageTitle}"/>
         <Grid Grid.Row="1" ColumnSpacing="10">
             <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -8,15 +8,39 @@
                 <ComboBoxItem Content="执行日志"/><ComboBoxItem Content="应用日志"/>
             </ComboBox>
             <ComboBox x:Name="Runs" Grid.Column="1" HorizontalAlignment="Left" MinWidth="176" MaxWidth="280" PlaceholderText="暂无执行记录" AutomationProperties.Name="执行记录" AutomationProperties.AutomationId="ExecutionRuns" SelectionChanged="RunChanged"/>
-            <Button Grid.Column="2" Content="刷新" Click="Refresh" AutomationProperties.AutomationId="RefreshLogs"/>
+            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <CheckBox x:Name="ShowDetailsBox" Content="含详情" MinWidth="0" VerticalAlignment="Center" Checked="DetailsToggled" Unchecked="DetailsToggled" AutomationProperties.AutomationId="LogShowDetails"/>
+                <Button x:Name="ClearLogsButton" Content="清除日志" Click="ClearLogs" IsEnabled="False" AutomationProperties.AutomationId="ClearExecutionLogs"/>
+                <ToggleButton x:Name="QueryToggle" Content="请求查询" Click="ToggleQueryPanel" AutomationProperties.AutomationId="ToggleQueryRequest"/>
+                <Button Content="刷新" Click="Refresh" AutomationProperties.AutomationId="RefreshLogs"/>
+            </StackPanel>
         </Grid>
-        <Border Grid.Row="2" Style="{StaticResource Card}">
+        <Border Grid.Row="2" x:Name="QueryPanel" Visibility="Collapsed" Style="{StaticResource Card}" Padding="14">
+            <StackPanel Spacing="8">
+                <Grid ColumnSpacing="8">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <TextBox x:Name="RequestIdBox" PlaceholderText="输入同会话请求 ID（request_id）以核对去重状态" AutomationProperties.AutomationId="QueryRequestId"/>
+                    <Button Grid.Column="1" Content="查询请求" Click="QueryRequest" AutomationProperties.AutomationId="RunQueryRequest"/>
+                </Grid>
+                <TextBlock x:Name="QueryResultText" TextWrapping="Wrap" IsTextSelectionEnabled="True"
+                    Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                    AutomationProperties.AutomationId="QueryRequestResult" AutomationProperties.LiveSetting="Polite"/>
+            </StackPanel>
+        </Border>
+        <Border Grid.Row="3" Style="{StaticResource Card}">
             <Grid>
                 <ListView x:Name="AppLog" Visibility="Collapsed" SelectionMode="None" AutomationProperties.Name="应用日志"/>
-                <Grid x:Name="History" RowSpacing="12">
-                    <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-                    <ScrollViewer x:Name="LogScroll"><TextBlock x:Name="Entries" IsTextSelectionEnabled="True" TextWrapping="Wrap" FontFamily="Consolas, Microsoft YaHei UI" FontSize="13" AutomationProperties.AutomationId="LogEntries"/></ScrollViewer>
-                    <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+                <Grid x:Name="History" RowSpacing="10">
+                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                    <Grid x:Name="RunSummaryBar" Visibility="Collapsed" ColumnSpacing="10">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <TextBlock x:Name="RunSummaryText" TextWrapping="Wrap" VerticalAlignment="Center" IsTextSelectionEnabled="True"
+                            Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                            AutomationProperties.AutomationId="ExecutionSummary"/>
+                        <Button Grid.Column="1" x:Name="OpenScriptButton" Content="打开脚本" Click="OpenRunScript" Visibility="Collapsed" AutomationProperties.AutomationId="OpenHistoryScript"/>
+                    </Grid>
+                    <ScrollViewer Grid.Row="1" x:Name="LogScroll"><TextBlock x:Name="Entries" IsTextSelectionEnabled="True" TextWrapping="Wrap" FontFamily="Consolas, Microsoft YaHei UI" FontSize="13" AutomationProperties.AutomationId="LogEntries"/></ScrollViewer>
+                    <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
                         <Button x:Name="Previous" Content="上一页" Click="Prev" IsEnabled="False"/><Button x:Name="Next" Content="下一页" Click="More" IsEnabled="False"/>
                     </StackPanel>
                 </Grid>

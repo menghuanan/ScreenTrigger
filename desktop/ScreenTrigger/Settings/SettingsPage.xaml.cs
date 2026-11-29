@@ -79,9 +79,10 @@ public sealed partial class SettingsPage : UserControl, IWorkspaceDraft
         object request = new { operation = "remove", model_id = model };
         if (import)
         {
-            var picker = new Windows.Storage.Pickers.FolderPicker();
-            picker.FileTypeFilter.Add("*");
-            WinRT.Interop.InitializeWithWindow.Initialize(picker, owner);
+            var picker = new Microsoft.Windows.Storage.Pickers.FolderPicker(Microsoft.UI.Win32Interop.GetWindowIdFromWindow(owner))
+            {
+                SuggestedStartLocation = Microsoft.Windows.Storage.Pickers.PickerLocationId.ComputerFolder
+            };
             var folder = await picker.PickSingleFolderAsync();
             if (folder is null) return;
             request = new { operation = "import", model_id = model, directory = folder.Path };

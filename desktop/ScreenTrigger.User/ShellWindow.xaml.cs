@@ -1,9 +1,15 @@
+using System.Diagnostics;
 using System.Text.Json;
+using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using ScreenTrigger.Host;
 using Windows.Graphics;
+using Windows.System;
+using Windows.UI.Core;
 using WinRT.Interop;
 
 namespace ScreenTrigger.User;
@@ -12,9 +18,12 @@ public sealed partial class ShellWindow : Window
 {
     private readonly UserSession session = new();
     private readonly WorkspaceSurface surface;
+    private readonly ExecutionHub hub;
     private readonly WorkView work;
+    private readonly MonitorView monitor;
     private readonly ScriptsView scripts;
     private readonly GroupsView groups;
+    private readonly RecognitionLabView recognition;
     private readonly LogsView logs;
     private readonly AboutView about;
     private readonly SettingsView settings;
@@ -23,7 +32,7 @@ public sealed partial class ShellWindow : Window
     private NavigationViewItem current;
     private int navigationRequest;
     private IDisposable? subscription;
-    private bool closing, drained, selecting;
+    private bool closing, drained, selecting, updatingRunsBar, restartOnExit, windowActive = true;
     private bool changingEngine, polling;
     private int engineGeneration;
     private string? workspaceSession;
@@ -34,25 +43,49 @@ public sealed partial class ShellWindow : Window
         InitializeComponent();
         ExtendsContentIntoTitleBar = AppWindowTitleBar.IsCustomizationSupported();
         if (ExtendsContentIntoTitleBar) SetTitleBar(TitleArea);
-        AppWindow.Resize(new SizeInt32(1060, 720));
+        AppWindow.Resize(new SizeInt32(1140, 760));
+
+        hub = new ExecutionHub(session);
         surface = new(this, session);
-        work = new(session, surface);
-        scripts = new(session, work);
-        groups = new(session, surface);
-        logs = new(session, scripts.NameForId);
+        work = new(session, surface, hub);
+        monitor = new(session, surface, hub);
+        scripts = new(session, work, hub);
+        work.SetScriptsRefresher(async () => { await scripts.Reload(); await work.Reload(scripts.Rows); await monitor.Reload(scripts.Rows); });
+        recognition = new(session, surface);
+        groups = new(session, surface, OpenDraftInRecognitionLab, OpenSavedTargetInRecognitionLab);
+        recognition.SetConditionReceiver(ReceiveConditionFromLabAsync);
+        logs = new(session, scripts.NameForId, OpenScriptFromLogsAsync);
         about = new();
         settings = new(session, ChangeEngine);
+        settings.BindMigrationHost(WindowNative.GetWindowHandle(this), hub, RequestRestart);
+
         current = WorkNav;
         Navigation.SelectedItem = current;
         PageHost.Content = work;
-        work.IsEnabled = scripts.IsEnabled = groups.IsEnabled = false;
-        session.BusyChanged += busy => work.IsEnabled = scripts.IsEnabled = groups.IsEnabled = session.Ready && !busy;
-        session.Failed += msg => { Notice.Message = msg; Notice.IsOpen = true; };
+        UpdateWorkspaceEnabled(false);
+
+        session.BusyChanged += busy => UpdateWorkspaceEnabled(session.Ready && !busy);
+        session.Failed += msg => { Notice.Severity = InfoBarSeverity.Error; Notice.Message = msg; Notice.IsOpen = true; };
+        hub.Changed += RefreshActiveRunsBar;
+        hub.StateUpdated += _ => RefreshActiveRunsBar();
+        Activated += (_, args) => windowActive = args.WindowActivationState != WindowActivationState.Deactivated;
+
         healthTimer = DispatcherQueue.CreateTimer();
         healthTimer.Interval = TimeSpan.FromSeconds(1);
         healthTimer.Tick += (_, _) => _ = RefreshHealth();
         AppWindow.Closing += OnClosing;
         connecting = Connect(opening);
+    }
+
+    private void UpdateWorkspaceEnabled(bool enabled)
+    {
+        work.IsEnabled = monitor.IsEnabled = scripts.IsEnabled = groups.IsEnabled = recognition.IsEnabled = enabled;
+    }
+
+    internal void RequestRestart()
+    {
+        restartOnExit = true;
+        Close();
     }
 
     private async Task Connect(Task<HostClient> opening)
@@ -69,6 +102,7 @@ public sealed partial class ShellWindow : Window
             healthTimer.Start();
             while (session.Busy && !closing) await session.WhenIdle;
             if (!closing) await ChangeEngine("start");
+            if (!closing) await ConsumeStartupMigrationNoticeAsync(host);
         }
         catch (Exception e)
         {
@@ -76,6 +110,34 @@ public sealed partial class ShellWindow : Window
             settings.HostUnavailable(e.Message);
             session.Error(e);
         }
+    }
+
+    private async Task ConsumeStartupMigrationNoticeAsync(HostClient host)
+    {
+        try
+        {
+            var res = await host.CallAsync(new { op = "consume_migration_notice", consume = true });
+            if (!res.TryGetProperty("notice", out var notice) || notice.ValueKind != JsonValueKind.Object) return;
+            if (notice.GetProperty("success").GetBoolean())
+            {
+                var files = notice.TryGetProperty("files_verified", out var fv) ? fv.ToString() : "0";
+                var targets = notice.TryGetProperty("targets", out var t) ? t.ToString() : "0";
+                var sc = notice.TryGetProperty("scripts", out var s) ? s.ToString() : "0";
+                var backup = notice.TryGetProperty("backup_path", out var bp) && bp.ValueKind == JsonValueKind.String ? bp.GetString() : null;
+                Notice.Severity = InfoBarSeverity.Success;
+                Notice.Message = $"已完成旧数据迁移（校验 {files} 个文件 · 目标 {targets} 个 · 脚本 {sc} 个）" +
+                    (string.IsNullOrEmpty(backup) ? "。" : $"，原 data 已备份至 {backup}。");
+                Notice.IsOpen = true;
+            }
+            else
+            {
+                var err = notice.TryGetProperty("error", out var e) ? e.GetString() : "未知原因";
+                Notice.Severity = InfoBarSeverity.Warning;
+                Notice.Message = $"启动前数据迁移未执行，已保留现有数据：{err}";
+                Notice.IsOpen = true;
+            }
+        }
+        catch { /* Non-fatal startup notice check. */ }
     }
 
     private Task ChangeEngine(string op) => session.Run(async () =>
@@ -121,8 +183,18 @@ public sealed partial class ShellWindow : Window
         var active = ready ? host.Events.Session : null;
         if (workspaceSession == active) return;
 
-        work.IsEnabled = scripts.IsEnabled = groups.IsEnabled = session.Ready = false;
-        if (workspaceSession != null) { surface.Reset(); scripts.EndEngineSession(); groups.EndEngineSession(); work.Reset(); }
+        session.Ready = false;
+        UpdateWorkspaceEnabled(false);
+        if (workspaceSession != null)
+        {
+            surface.Reset();
+            scripts.EndEngineSession();
+            groups.EndEngineSession();
+            recognition.EndEngineSession();
+            work.Reset();
+            monitor.Reset();
+            hub.Reset();
+        }
         workspaceSession = active;
         displayRevision = -1;
         settings.SetPreferences(null, ApplyDisplayConfig, WindowNative.GetWindowHandle(this));
@@ -141,6 +213,7 @@ public sealed partial class ShellWindow : Window
             ApplyDisplayConfig(data.GetProperty("config"));
             if (data.TryGetProperty("recovery", out var restored))
             {
+                Notice.Severity = InfoBarSeverity.Warning;
                 Notice.Message = $"配置损坏，已自动恢复备份修订 {restored.GetProperty("revision")}。";
                 Notice.IsOpen = true;
             }
@@ -151,13 +224,15 @@ public sealed partial class ShellWindow : Window
         {
             await scripts.Reload();
             if (Current() && current == WorkNav) await work.Reload(scripts.Rows);
+            if (Current() && current == MonitorNav) await monitor.Reload(scripts.Rows);
             if (Current() && current == GroupsNav) await groups.Reload();
+            if (Current() && current == RecognitionNav) await recognition.ReloadAsync();
         }
         catch (Exception e) { if (Current()) session.Error(e); }
         if (!Current()) return;
         settings.SetPreferences(host, ApplyDisplayConfig, WindowNative.GetWindowHandle(this));
         session.Ready = true;
-        work.IsEnabled = scripts.IsEnabled = groups.IsEnabled = !session.Busy;
+        UpdateWorkspaceEnabled(!session.Busy);
         session.Log("引擎已就绪");
         logs.HistoryChanged();
     }
@@ -186,16 +261,105 @@ public sealed partial class ShellWindow : Window
         surface.Receive(evt);
         if (closing) return;
         if (evt.Name == "system_ready") _ = RefreshHealth();
-        if (evt.Name == "script_state_changed") work.ApplyState(evt.Payload);
-        if (evt.Name is "script_state_changed" or "monitor_state_changed") logs.HistoryChanged();
+        hub.ApplyEvent(evt);
+        if (evt.Name == "script_state_changed") logs.HistoryChanged();
         if (evt.Name == "system_error" && evt.Payload.TryGetProperty("error", out var error))
             session.Error(new InvalidOperationException(error.GetProperty("message").GetString()));
     }
 
     private void Recover(RecoverySnapshot snapshot)
     {
-        foreach (var state in snapshot.Executions.Values) work.ApplyState(state);
+        hub.ApplyRecovery(snapshot, scripts.NameForId);
         logs.HistoryChanged();
+    }
+
+    // --- Active Multi-Root Bar (#15) ---
+    private void RefreshActiveRunsBar()
+    {
+        if (ActiveRunsBar == null) return;
+        int count = hub.Active.Count;
+        ActiveRunsBar.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (count == 0) return;
+
+        ActiveRunsCount.Text = $"运行中 {count}/{ExecutionHub.MaxConcurrentRoots}";
+        updatingRunsBar = true;
+        try
+        {
+            ActiveRunsSelector.ItemsSource = hub.Active.ToList();
+            ActiveRunsSelector.SelectedItem = hub.Selected;
+        }
+        finally { updatingRunsBar = false; }
+
+        var sel = hub.Selected;
+        ActiveRunDetail.Text = sel?.CompactSummary ?? "";
+        BarDebugButton.Visibility = sel is { Status: "debug_paused", ScriptId: not null } ? Visibility.Visible : Visibility.Collapsed;
+        bool canPauseResume = sel != null && sel.Status is "running" or "starting" or "paused";
+        BarPauseButton.Visibility = canPauseResume ? Visibility.Visible : Visibility.Collapsed;
+        BarPauseButton.Content = sel?.Status == "paused" ? "恢复" : "暂停";
+        BarStopButton.IsEnabled = sel != null && sel.Status != "stopping";
+        BarStopAllButton.Visibility = count > 1 ? Visibility.Visible : Visibility.Collapsed;
+        BarStopAllButton.Content = $"全部停止 ({count})";
+    }
+
+    private async void ActiveRunChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (updatingRunsBar) return;
+        if (ActiveRunsSelector.SelectedItem is ActiveExecution sel)
+            await hub.SelectAsync(sel.Id);
+    }
+
+    private async void BarPauseResume(object s, RoutedEventArgs e) => await session.Run(async () =>
+    {
+        if (hub.Selected is not { } sel) return;
+        await hub.ControlAsync(sel.Id, sel.Status == "paused" ? "resume_script" : "pause_script");
+    });
+
+    private async void BarStopSelected(object s, RoutedEventArgs e) => await session.Run(async () =>
+    {
+        if (hub.Selected is { } sel) await hub.ControlAsync(sel.Id, "stop_script");
+    });
+
+    private async void BarStopAll(object s, RoutedEventArgs e) => await session.Run(() => hub.StopAllAsync());
+
+    private async void OpenPausedDebug(object s, RoutedEventArgs e)
+    {
+        if (hub.Selected is not { ScriptId: string scriptId } sel) return;
+        await JumpToAsync(ScriptsNav, () => scripts.OpenScriptByIdAsync(scriptId, openDebugger: true, executionId: sel.Id));
+    }
+
+    // --- Cross-Page Jumps & Navigation ---
+    private void OpenDraftInRecognitionLab(string label, Dictionary<string, object?> payload)
+    {
+        recognition.AttachTargetDraft(label, payload);
+        _ = JumpToAsync(RecognitionNav, leaveGroups: false);
+    }
+
+    private void OpenSavedTargetInRecognitionLab(string targetId)
+    {
+        recognition.SelectSavedTarget(targetId);
+        _ = JumpToAsync(RecognitionNav, leaveGroups: true);
+    }
+
+    private Task ReceiveConditionFromLabAsync(string type, object paramsObj)
+        => JumpToAsync(GroupsNav, () => groups.ApplyExternalConditionAsync(type, paramsObj), leaveGroups: false);
+
+    private Task OpenScriptFromLogsAsync(string scriptId)
+        => JumpToAsync(ScriptsNav, () => scripts.OpenScriptByIdAsync(scriptId));
+
+    private async Task JumpToAsync(NavigationViewItem target, Func<Task>? afterSwitch = null, bool leaveGroups = true)
+    {
+        int request = ++navigationRequest;
+        while (session.Busy && !closing && request == navigationRequest) await session.WhenIdle;
+        if (closing || request != navigationRequest) return;
+        await session.Run(async () =>
+        {
+            if (current != target && (!await scripts.LeaveEditor() || (leaveGroups && current == GroupsNav && !await groups.Leave()) ||
+                (current == SettingsNav && !await ResolveSettingsDraft()) || request != navigationRequest || closing))
+                return;
+            await ApplyNavigationAsync(target);
+            if (afterSwitch != null) await afterSwitch();
+        });
+        SelectItem(current);
     }
 
     private void SelectItem(NavigationViewItem item)
@@ -211,24 +375,76 @@ public sealed partial class ShellWindow : Window
         int request = ++navigationRequest;
         if (next == current) return;
         SelectItem(current);
-        // A click can arrive while the host is acknowledging Start, Save, or another page load.
         while (session.Busy && !closing && request == navigationRequest) await session.WhenIdle;
         if (closing || request != navigationRequest) return;
         await session.Run(async () => {
             if (!await scripts.LeaveEditor() || (current == GroupsNav && !await groups.Leave()) || (current == SettingsNav && !await ResolveSettingsDraft()) ||
                 request != navigationRequest || closing) return;
-            current = next;
-            SelectItem(next);
-            Notice.IsOpen = false;
-            PageHost.Content = next.Tag switch {
-                "work" => work, "groups" => groups, "logs" => logs, "about" => about, "settings" => settings, _ => scripts
-            };
-            if (!session.Ready) return;
-            if (next == GroupsNav) await groups.Reload();
-            if (next == ScriptsNav) await scripts.Reload();
-            if (next == WorkNav) { await scripts.Reload(); await work.Reload(scripts.Rows); }
+            await ApplyNavigationAsync(next);
         });
         SelectItem(current);
+    }
+
+    private async Task ApplyNavigationAsync(NavigationViewItem next)
+    {
+        current = next;
+        SelectItem(next);
+        Notice.IsOpen = false;
+        PageHost.Content = next.Tag switch {
+            "work" => work,
+            "monitor" => monitor,
+            "scripts" => scripts,
+            "groups" => groups,
+            "recognition" => recognition,
+            "logs" => logs,
+            "about" => about,
+            "settings" => settings,
+            _ => work
+        };
+        if (!session.Ready) return;
+        if (next == GroupsNav) await groups.Reload();
+        if (next == RecognitionNav) await recognition.ReloadAsync();
+        if (next == ScriptsNav) await scripts.Reload();
+        if (next == WorkNav) { await scripts.Reload(); await work.Reload(scripts.Rows); }
+        if (next == MonitorNav) { await scripts.Reload(); await monitor.Reload(scripts.Rows); }
+    }
+
+    // --- In-Window Per-Script Hotkey Dispatch (Option A, #9) ---
+    private void OnRootPreviewKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (!windowActive || !session.Ready || session.Busy || closing) return;
+        if (IsModifierDown(VirtualKey.Control) || IsModifierDown(VirtualKey.Menu) ||
+            IsModifierDown(VirtualKey.LeftWindows) || IsModifierDown(VirtualKey.RightWindows))
+            return;
+
+        string? keyName = e.Key switch
+        {
+            >= VirtualKey.A and <= VirtualKey.Z => ((char)('A' + (e.Key - VirtualKey.A))).ToString(),
+            >= VirtualKey.F1 and <= VirtualKey.F12 => $"F{1 + (e.Key - VirtualKey.F1)}",
+            _ => null
+        };
+        if (keyName == null) return;
+        if (IsTextInputFocused(FocusManager.GetFocusedElement(Root.XamlRoot) as DependencyObject)) return;
+
+        var matched = scripts.Rows.FirstOrDefault(s => string.Equals(s.Hotkey, keyName, StringComparison.OrdinalIgnoreCase));
+        if (matched == null) return;
+
+        e.Handled = true;
+        _ = work.TriggerByHotkeyAsync(matched);
+    }
+
+    private static bool IsModifierDown(VirtualKey key) =>
+        (InputKeyboardSource.GetKeyStateForCurrentThread(key) & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down;
+
+    private static bool IsTextInputFocused(DependencyObject? focused)
+    {
+        for (int i = 0; i < 6 && focused != null; i++)
+        {
+            if (focused is TextBox or RichEditBox or PasswordBox or AutoSuggestBox or NumberBox)
+                return true;
+            focused = VisualTreeHelper.GetParent(focused);
+        }
+        return false;
     }
 
     private async void OnClosing(AppWindow sender, AppWindowClosingEventArgs args)
@@ -241,7 +457,7 @@ public sealed partial class ShellWindow : Window
         {
             await surface.CancelForClose();
             await session.WhenIdle;
-            if (!await scripts.LeaveEditor() || !await groups.Leave() || !await ResolveSettingsDraft()) { closing = false; return; }
+            if (!await scripts.LeaveEditor() || !await groups.Leave() || !await ResolveSettingsDraft()) { closing = false; restartOnExit = false; return; }
             healthTimer.Stop();
             settings.Attach(null);
             logs.StopWatching();
@@ -254,9 +470,21 @@ public sealed partial class ShellWindow : Window
                 host.RecoveryFailed -= session.Error;
                 await host.DisposeAsync();
             }
+            if (restartOnExit && Environment.ProcessPath is string exe && File.Exists(exe))
+            {
+                try
+                {
+                    Process.Start(new ProcessStartInfo(exe)
+                    {
+                        UseShellExecute = false,
+                        WorkingDirectory = Path.GetDirectoryName(exe) ?? Environment.CurrentDirectory
+                    });
+                }
+                catch (Exception ex) { restartOnExit = false; closing = false; session.Error(ex); return; }
+            }
             drained = true;
             Close();
         }
-        catch (Exception e) { closing = false; session.Error(e); }
+        catch (Exception e) { closing = false; restartOnExit = false; session.Error(e); }
     }
 }

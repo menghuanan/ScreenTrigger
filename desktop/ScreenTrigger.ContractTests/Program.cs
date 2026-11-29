@@ -100,6 +100,31 @@ internal static class Program
             Require(ScriptAssembly.OcrUsage("ocr(nil,nil,'chosen-model',true)") == (false,true), "Explicit model prompted for a default");
             return Task.FromResult<object?>(new { matches = 4 });
         });
+        await Check("assembly/action-with-policy", () => {
+            var click = ScriptAssembly.Actions.First(a => a.First == "click_at");
+            var clickPolicy = new ActionPolicySpec(
+                PolicyMode.Custom, 30, 90,
+                PolicyMode.Custom, -10, 15, 20, -25,
+                PolicyMode.Custom, -3, 3, -4, 4);
+            var wrapped = click.Create(["120", "240", "left", "1"], policy: clickPolicy);
+            Require(wrapped.Source.Contains("action_with_policy(") && wrapped.Policy == clickPolicy, wrapped.Source);
+            var parsed = ScriptAssembly.Read(wrapped.Source).Single();
+            Require(parsed.Action == click && parsed.Policy == clickPolicy && parsed.Values.SequenceEqual(["120", "240", "left", "1"]), "Policy click_at roundtrip");
+
+            var unwrapped = click.Create(["120", "240", "left", "1"], parsed, new ActionPolicySpec());
+            Require(!unwrapped.Source.Contains("action_with_policy") && unwrapped.Policy == null, unwrapped.Source);
+
+            const string wrappedAnchor = "action_with_policy({version=1,delay_ms={10,40},offset=false},\"click_anchor\",{version=1,scope=\"window\",strategy=\"relative\",reference_width=800,reference_height=600,x=50,y=60},\"left\",1,0)";
+            var anchorStep = ScriptAssembly.Read(wrappedAnchor).Single();
+            Require(anchorStep.Action?.First == "click_anchor" && anchorStep.Policy?.DelayMode == PolicyMode.Custom && anchorStep.Policy.OffsetMode == PolicyMode.Disabled, "Anchor policy roundtrip");
+
+            var keyAction = ScriptAssembly.Actions.First(a => a.First == "press_key");
+            bool rejected = false;
+            try { new ActionPolicySpec(CurveMode: PolicyMode.Custom).Validate(false, false); }
+            catch (FormatException) { rejected = true; }
+            Require(rejected && keyAction.Create(["enter"], policy: new ActionPolicySpec(DelayMode: PolicyMode.Custom, DelayMin: 5, DelayMax: 10)).Source.Contains("action_with_policy("), "Key policy applicability");
+            return Task.FromResult<object?>(new { wrapped.Source });
+        });
     }
 
     private sealed class ReleaseFeed(string[] tags, System.Net.HttpStatusCode status, string? atom = null) : HttpMessageHandler

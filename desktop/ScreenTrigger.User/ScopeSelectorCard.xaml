@@ -1,0 +1,24 @@
+<UserControl x:Class="ScreenTrigger.User.ScopeSelectorCard"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Border Style="{StaticResource Card}">
+        <StackPanel Spacing="10">
+            <ComboBox x:Name="Scope" Header="选择操作区域" PlaceholderText="选择显示器或窗口" HorizontalAlignment="Stretch"
+                SelectionChanged="ScopeChanged"/>
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <Button x:Name="RefreshButton" Content="刷新窗口" Click="RefreshWindows"/>
+                <Button x:Name="PickButton" Content="框选区域" Click="PickRegion"/>
+                <CheckBox x:Name="BackgroundMode" Content="后台运行" IsEnabled="False" ToolTipService.ToolTip="选择窗口后可启用后台运行"/>
+                <Button x:Name="CheckBackgroundButton" Content="检测后台能力" IsEnabled="False" Click="CheckBackgroundCapabilities"
+                    ToolTipService.ToolTip="检验所选窗口是否支持后台取像与五项后台键鼠动作"/>
+            </StackPanel>
+            <StackPanel x:Name="RegionDetails" Orientation="Horizontal" Spacing="8" Visibility="Collapsed">
+                <TextBlock x:Name="RegionText" VerticalAlignment="Center"/>
+                <Button Content="清除选区" Click="ClearRegion"/>
+            </StackPanel>
+            <TextBlock x:Name="BackgroundStatus" Visibility="Collapsed" TextWrapping="Wrap"
+                Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                IsTextSelectionEnabled="True"/>
+        </StackPanel>
+    </Border>
+</UserControl>

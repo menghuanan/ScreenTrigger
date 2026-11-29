@@ -105,16 +105,31 @@ internal sealed class AssemblyAction
         Name = name; Category = category; this.template = template; Fields = fields; pattern = LuaSyntax.Lex(template);
     }
 
-    internal ScriptStep Create(string[] values, ScriptStep? prior = null)
+    internal ScriptStep Create(string[] values, ScriptStep? prior = null, ActionPolicySpec? policy = null)
     {
         if (First is "click_anchor" or "scroll_anchor") RecordingPoint.Parse(string.Join(" ", values.Take(6)));
         var literals = Fields.Select((f, i) => f.Literal(values[i])).ToArray();
-        if (prior?.Slots is { } spans)
+        var effectivePolicy = policy ?? prior?.Policy;
+        if (effectivePolicy is { IsAllInherit: false } pol && ActionPolicyCodec.Supports(First, out bool hasCurve, out bool hasOffset))
+        {
+            var normalized = pol.NormalizeFor(hasCurve, hasOffset);
+            normalized.Validate(hasCurve, hasOffset);
+            if (!normalized.IsAllInherit)
+            {
+                string inner = Slot.Replace(template, m => literals[int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture)]);
+                string argText = First == "type_text" && !inner.StartsWith("type_text(", StringComparison.Ordinal)
+                    ? literals[0]
+                    : inner[(First.Length + 1)..^1];
+                string suffix = string.IsNullOrWhiteSpace(argText) ? "" : ", " + argText;
+                return new(this, values, $"action_with_policy({normalized.ToLuaTable()}, \"{First}\"{suffix})") { Policy = normalized };
+            }
+        }
+        if (prior?.Slots is { } spans && prior.Policy is null or { IsAllInherit: true })
         {
             var edited = new StringBuilder(prior.Source);
             for (int i = spans.Length - 1; i >= 0; i--)
                 if (values[i] != prior.Values[i]) edited.Remove(spans[i].Start, spans[i].Length).Insert(spans[i].Start, literals[i]);
-            return prior with { Values = values, Source = edited.ToString() };
+            return prior with { Values = values, Source = edited.ToString(), Policy = null };
         }
         return new(this, values, Slot.Replace(template, m => literals[int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture)]));
     }
@@ -163,6 +178,7 @@ internal sealed record ScriptStep(AssemblyAction? Action, string[] Values, strin
     internal string Label { get; init; } = "Lua 代码";
     internal int Depth { get; init; }
     internal bool Boundary { get; init; }
+    internal ActionPolicySpec? Policy { get; init; }
     internal (int Start,int Length)[]? Slots { get; init; }
     public string Title => Action?.Name ?? Label;
     internal string Summary(Func<string, string?> targetName)
@@ -170,7 +186,7 @@ internal sealed record ScriptStep(AssemblyAction? Action, string[] Values, strin
         if (Action == null) return Source.Split(['\r','\n'],2)[0];
         if (Action.Name == "OCR 识别") return "将识别文字写入运行日志";
         if (Action.Name == "OCR 导出") return "将识别文字写入所选 TXT 文件";
-        return string.Join(" · ", Action.Fields.Select((field, i) => field.Kind switch {
+        string summary = string.Join(" · ", Action.Fields.Select((field, i) => field.Kind switch {
             FieldKind.Target => targetName(Values[i]) ?? $"目标 {Values[i]}",
             FieldKind.Button => Values[i] switch { "left" => "左键", "right" => "右键", _ => "中键" },
             FieldKind.Path => $"{Values[i].Count(c => c == '\n') + 1} 个轨迹点",
@@ -180,6 +196,7 @@ internal sealed record ScriptStep(AssemblyAction? Action, string[] Values, strin
             FieldKind.Milliseconds => Values[i] + " ms",
             FieldKind.Integer => $"{field.Label} {Values[i]}", _ => Values[i].ReplaceLineEndings(" ")
         }));
+        return Policy is { IsAllInherit: false } ? $"{summary} · 策略({Policy.SummaryTag})" : summary;
     }
 }
 
@@ -237,7 +254,9 @@ internal static class ScriptAssembly
         void Visit(LuaStatement node, int depth)
         {
             string first = doc.Tokens[node.First].Text;
-            var step = Matchers[first].Select(a => a.Read(doc,node)).FirstOrDefault(s => s != null);
+            var step = first == "action_with_policy"
+                ? TryReadWithPolicy(doc, node)
+                : Matchers[first].Select(a => a.Read(doc,node)).FirstOrDefault(s => s != null);
             if (step == null && node.Parts != null)
             {
                 foreach (var part in node.Parts) Visit(part, depth + (part.Boundary ? 0 : 1));
@@ -257,6 +276,39 @@ internal static class ScriptAssembly
 
     internal static string Write(IReadOnlyList<ScriptStep> steps, string trailing)
         => string.Concat(steps.Select(s => s.Prefix + s.Source)) + trailing;
+
+    private static ScriptStep? TryReadWithPolicy(LuaSyntax doc, LuaStatement node)
+    {
+        var tokens = doc.Tokens;
+        int first = node.First, after = node.After;
+        if (after - first < 6 || tokens[first].Text != "action_with_policy" || tokens[first + 1].Text != "(") return null;
+        if (tokens[after - 1].Text != ")") return null;
+        if (!ActionPolicyCodec.TryParseLuaTable(tokens, first + 2, after - 1, out int afterTable, out var policy) || policy == null) return null;
+        if (afterTable + 2 > after - 1 || tokens[afterTable].Text != ",") return null;
+        string apiToken = tokens[afterTable + 1].Text;
+        if (!LuaSyntax.IsString(apiToken)) return null;
+        string apiName;
+        try { apiName = StepField.Unquote(apiToken); }
+        catch (FormatException) { return null; }
+        if (!ActionPolicyCodec.Supports(apiName, out bool hasCurve, out bool hasOffset)) return null;
+        try { policy.Validate(hasCurve, hasOffset); }
+        catch (FormatException) { return null; }
+
+        int argCursor = afterTable + 2;
+        string argsText = "";
+        if (argCursor < after - 1)
+        {
+            if (tokens[argCursor].Text != ",") return null;
+            if (argCursor + 1 < after - 1)
+                argsText = doc.Source[tokens[argCursor + 1].Start..tokens[after - 2].End];
+        }
+        var innerDoc = new LuaSyntax($"{apiName}({argsText})");
+        var stmts = innerDoc.Statements();
+        if (stmts.Count != 1) return null;
+        var inner = Matchers[apiName].Select(a => a.Read(innerDoc, stmts[0])).FirstOrDefault(s => s != null);
+        if (inner == null) return null;
+        return inner with { Policy = policy, Source = doc.Source[tokens[first].Start..tokens[after - 1].End], Slots = null };
+    }
 
     internal static (bool NeedsModel, bool Export) OcrUsage(string source)
     {

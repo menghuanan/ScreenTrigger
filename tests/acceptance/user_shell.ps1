@@ -1,4 +1,4 @@
-# Run against a fresh, disposable extraction or an isolated Debug data root.
+﻿# Run against a fresh, disposable extraction or an isolated Debug data root.
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$Output, [switch]$WorkspaceOnly)
 $ErrorActionPreference = 'Stop'
@@ -250,6 +250,7 @@ function Test-RegionRecording($dataRoot,$scriptId) {
         $null = Wait-For { Find-Control "已选区域　($x, $y)　$width × $height px" -ByName } 'window-client rectangle matches the physical overlay'
         (Control 'WorkBackground').GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle()
         Select-Option 'WorkMode' '单次'
+        $null = Control 'WorkScriptHotkeyButton'
         Screenshot 'work-region'
         $history = Join-Path $dataRoot 'history'
         $priorRuns = @(Get-ChildItem $history -Filter '*.json' -Recurse | ForEach-Object FullName)
@@ -355,7 +356,12 @@ try {
     Screenshot 'work-empty'
     if ((Control 'StartWork').Current.IsEnabled) { throw 'Empty library permits starting work' }
     Navigate-To 'NavScripts'
-    foreach ($id in 'NavWork','NavScripts','NavGroups','NavLogs','NavAbout','NavSettings') { $null = Control $id }
+    foreach ($id in 'NavWork','NavMonitor','NavScripts','NavGroups','NavRecognition','NavLogs','NavAbout','NavSettings') { $null = Control $id }
+    Navigate-To 'NavMonitor'
+    $null = Control 'MonitorTitle'
+    Navigate-To 'NavRecognition'
+    $null = Control 'RecognitionLabTitle'
+    Navigate-To 'NavScripts'
     $left = (Control 'NewScript').Current.BoundingRectangle.Left
     $record.content_left = $left - $root.Current.BoundingRectangle.Left
     $scale = $record.dpi / 96

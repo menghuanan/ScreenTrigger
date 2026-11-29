@@ -11,6 +11,7 @@
     <Compile Include="../ScreenTrigger.User/ReleaseChecker.cs" Link="ReleaseChecker.cs" />
     <Compile Include="../ScreenTrigger.User/RecordingFields.cs" Link="RecordingFields.cs" />
     <Compile Include="../ScreenTrigger.User/LuaSyntax.cs" Link="LuaSyntax.cs" />
+    <Compile Include="../ScreenTrigger.User/ActionPolicyCodec.cs" Link="ActionPolicyCodec.cs" />
     <Compile Include="../ScreenTrigger.User/ScriptAssembly.cs" Link="ScriptAssembly.cs" />
   </ItemGroup>
   <Import Project="..\NativeHost.targets" />

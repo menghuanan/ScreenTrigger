@@ -211,10 +211,27 @@ public sealed partial class AssemblyView : UserControl
             if (action.First is "drag" or "drag_anchor") { AddPick("取起点", "StepPickStart", 0); AddPick("取终点", "StepPickEnd", 2, true); }
         }
         if (buttons.Children.Count > 0) panel.Children.Add(buttons);
+        Func<ActionPolicySpec>? readPolicy = null;
+        if (ActionPolicyCodec.Supports(action.First, out bool hasCurve, out bool hasOffset))
+        {
+            var (policyPanel, reader) = ActionPolicyEditor.BuildEditorPanel(hasCurve, hasOffset, prior?.Policy, "继承脚本/全局策略");
+            readPolicy = reader;
+            panel.Children.Add(new Expander
+            {
+                Header = "单步拟人策略（高级）",
+                Content = policyPanel,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                IsExpanded = prior?.Policy is { IsAllInherit: false }
+            });
+        }
         panel.Children.Add(error);
         ScriptStep? result = null;
         dialog.PrimaryButtonClick += (_, args) => {
-            try { result = action.Create(values.Select(read => read()).ToArray(), prior); }
+            try
+            {
+                var policy = readPolicy != null ? readPolicy() : new ActionPolicySpec();
+                result = action.Create(values.Select(read => read()).ToArray(), prior, policy);
+            }
             catch (FormatException ex) { args.Cancel = true; error.Text = ex.Message; }
         };
         return await dialog.ShowAsync() == ContentDialogResult.Primary ? result : null;

@@ -12,8 +12,9 @@
                 <Button x:Name="RecordButton" Content="录制脚本" Click="StartRecording" AutomationProperties.AutomationId="RecordScript"/>
             </StackPanel>
             <Border Grid.Row="2" x:Name="RecordingPanel" Visibility="Collapsed" Style="{StaticResource Card}">
-                <StackPanel Orientation="Horizontal" Spacing="12">
+                <StackPanel Orientation="Horizontal" Spacing="10">
                     <TextBlock x:Name="RecordingStatus" VerticalAlignment="Center" Text="正在录制" AutomationProperties.LiveSetting="Polite"/>
+                    <Button x:Name="PauseRecording" Content="暂停录制" Click="PauseRecordingClick" Visibility="Collapsed" AutomationProperties.AutomationId="PauseRecording"/>
                     <Button x:Name="ContinueRecording" Content="恢复录制" Click="ResumeRecording" Visibility="Collapsed"/>
                     <Button Content="结束并编辑" Click="FinishRecording" AutomationProperties.AutomationId="FinishRecording"/>
                     <Button Content="取消录制" Click="CancelRecording" AutomationProperties.AutomationId="CancelRecording"/>
@@ -52,6 +53,7 @@
                     <TextBlock Text="目标库" VerticalAlignment="Center"/><ComboBox x:Name="GroupFilter" Width="124" AutomationProperties.Name="可选目标分组" AutomationProperties.AutomationId="EditorTargetGroup"/>
                 </StackPanel>
                 <StackPanel x:Name="EditorActions" Grid.Column="3" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                    <Button x:Name="PropertiesButton" Content="脚本属性" Click="EditProperties" AutomationProperties.AutomationId="ScriptProperties"/>
                     <Button Content="保存" Style="{StaticResource AccentButtonStyle}" Click="Save" AutomationProperties.AutomationId="SaveScript"/>
                     <Button Content="取消" Click="Back" AutomationProperties.AutomationId="BackScripts"/>
                 </StackPanel>
@@ -59,14 +61,66 @@
             <local:AssemblyView x:Name="Assembly" Grid.Row="2"/>
             <Grid Grid.Row="2" x:Name="LuaPanel" Visibility="Collapsed" RowSpacing="8">
                 <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-                <StackPanel Orientation="Horizontal" Spacing="8">
-                    <Button Content="检查语法" Click="CheckSyntax" AutomationProperties.AutomationId="CheckLua"/>
-                    <DropDownButton Content="插入目标引用"><DropDownButton.Flyout><MenuFlyout Opening="ListLuaTargets"/></DropDownButton.Flyout></DropDownButton>
-                    <TextBlock x:Name="SyntaxResult" VerticalAlignment="Center" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
-                </StackPanel>
-                <TextBox Grid.Row="1" x:Name="Source" TextChanged="SourceChanged" AcceptsReturn="True" TextWrapping="Wrap" Padding="14"
-                    FontFamily="Consolas" FontSize="14" VerticalContentAlignment="Top" IsSpellCheckEnabled="False"
-                    IsTextPredictionEnabled="False" ScrollViewer.VerticalScrollBarVisibility="Auto" AutomationProperties.Name="Lua 脚本内容" AutomationProperties.AutomationId="ScriptSource"/>
+                <Grid ColumnSpacing="8">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button Content="检查语法" Click="CheckSyntax" AutomationProperties.AutomationId="CheckLua"/>
+                        <DropDownButton Content="插入目标引用"><DropDownButton.Flyout><MenuFlyout Opening="ListLuaTargets"/></DropDownButton.Flyout></DropDownButton>
+                        <TextBlock x:Name="SyntaxResult" VerticalAlignment="Center" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+                    </StackPanel>
+                    <ToggleButton Grid.Column="1" x:Name="DebugToggle" Content="调试器" Click="ToggleDebug" AutomationProperties.AutomationId="DebugToggle"/>
+                </Grid>
+                <Grid Grid.Row="1" ColumnSpacing="12">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <TextBox x:Name="Source" TextChanged="SourceChanged" AcceptsReturn="True" TextWrapping="Wrap" Padding="14"
+                        FontFamily="Consolas" FontSize="14" VerticalContentAlignment="Top" IsSpellCheckEnabled="False"
+                        IsTextPredictionEnabled="False" ScrollViewer.VerticalScrollBarVisibility="Auto" AutomationProperties.Name="Lua 脚本内容" AutomationProperties.AutomationId="ScriptSource"/>
+                    <Border Grid.Column="1" x:Name="DebugDrawer" Visibility="Collapsed" Width="340" Style="{StaticResource Card}" Padding="14">
+                        <ScrollViewer>
+                            <StackPanel Spacing="10">
+                                <TextBlock Text="Lua 调试器" Style="{StaticResource SubtitleTextBlockStyle}"/>
+                                <TextBox x:Name="DebugArgs" Header="调试参数 (JSON)" AcceptsReturn="True" MaxHeight="72" FontFamily="Consolas" Text="{}{}"/>
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button x:Name="StartDebugButton" Content="调试运行" Style="{StaticResource AccentButtonStyle}" Click="StartDebug" AutomationProperties.AutomationId="StartDebug"/>
+                                    <Button x:Name="StopDebugButton" Content="停止" Click="StopDebug" Visibility="Collapsed" AutomationProperties.AutomationId="StopDebug"/>
+                                </StackPanel>
+                                <TextBlock x:Name="DebugFeedback" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" AutomationProperties.LiveSetting="Polite"/>
+
+                                <StackPanel x:Name="DebugStepPanel" Visibility="Collapsed" Orientation="Horizontal" Spacing="6">
+                                    <Button Content="继续" Tag="continue_execution" Click="DebugStep"/>
+                                    <Button Content="单步跳过" Tag="step_over" Click="DebugStep"/>
+                                    <Button Content="进入" Tag="step_into" Click="DebugStep"/>
+                                    <Button Content="跳出" Tag="step_out" Click="DebugStep"/>
+                                </StackPanel>
+
+                                <StackPanel x:Name="DebugInspectPanel" Visibility="Collapsed" Spacing="8">
+                                    <ComboBox x:Name="DebugFrames" Header="调用栈" HorizontalAlignment="Stretch" SelectionChanged="SelectDebugFrame"/>
+                                    <TextBlock x:Name="DebugCodeLines" FontFamily="Consolas" FontSize="12" TextWrapping="Wrap"/>
+                                    <Grid ColumnSpacing="6">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                        <TextBlock Text="作用域变量" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                        <Button Grid.Column="1" x:Name="PrevVars" Content="上一页" Tag="-1" Click="PageVariables" IsEnabled="False"/>
+                                        <Button Grid.Column="2" x:Name="NextVars" Content="下一页" Tag="1" Click="PageVariables" IsEnabled="False"/>
+                                    </Grid>
+                                    <TextBlock x:Name="DebugVariables" FontFamily="Consolas" FontSize="12" TextWrapping="Wrap" IsTextSelectionEnabled="True"/>
+                                    <TextBlock Text="调试输出日志" FontWeight="SemiBold"/>
+                                    <ScrollViewer MaxHeight="130">
+                                        <TextBlock x:Name="DebugLogs" FontFamily="Consolas" FontSize="12" TextWrapping="Wrap" IsTextSelectionEnabled="True"/>
+                                    </ScrollViewer>
+                                </StackPanel>
+
+                                <TextBlock Text="断点管理" FontWeight="SemiBold" Margin="0,4,0,0"/>
+                                <Grid ColumnSpacing="6">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                    <NumberBox x:Name="BreakpointLine" Value="1" Minimum="1" SpinButtonPlacementMode="Compact"/>
+                                    <Button Grid.Column="1" Content="添加" Click="AddBreakpoint" AutomationProperties.AutomationId="AddBreakpoint"/>
+                                    <Button Grid.Column="2" Content="移除" Click="RemoveBreakpoint" AutomationProperties.AutomationId="RemoveBreakpoint"/>
+                                </Grid>
+                                <ListView x:Name="BreakpointList" MaxHeight="120" SelectionChanged="BreakpointSelected"/>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </Border>
+                </Grid>
             </Grid>
             <Grid Grid.Row="3" x:Name="ExportOptions" Visibility="Collapsed" ColumnSpacing="10">
                 <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>

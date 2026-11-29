@@ -1,6 +1,8 @@
 using System.Text.Json;
+using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.Windows.Storage.Pickers;
 using ScreenTrigger.Host;
 using ScreenTrigger.Settings;
 
@@ -11,9 +13,13 @@ public sealed partial class SettingsView : UserControl
     private readonly UserSession session;
     private readonly Func<string, Task> changeEngine;
     private HostClient? host;
+    private nint ownerHwnd;
+    private ExecutionHub? hub;
+    private Action? requestRestart;
     private string state = "";
     private string capabilitySnapshot = "";
-    private bool ocrAvailable, readingModels;
+    private string? verifiedOldPath;
+    private bool ocrAvailable, readingModels, busyMigration;
     private int engineVersion, diagnosticsVersion;
 
     internal SettingsView(UserSession session, Func<string, Task> changeEngine)
@@ -26,8 +32,16 @@ public sealed partial class SettingsView : UserControl
 
     internal IWorkspaceDraft? Draft => PreferencesHost.Content as IWorkspaceDraft;
 
+    internal void BindMigrationHost(nint hwnd, ExecutionHub executionHub, Action onRestartRequested)
+    {
+        ownerHwnd = hwnd;
+        hub = executionHub;
+        requestRestart = onRestartRequested;
+    }
+
     internal void SetPreferences(HostClient? readyHost, Action<JsonElement> applyConfig, nint owner)
     {
+        ownerHwnd = owner;
         PreferencesHost.Content = readyHost == null ? null : new SettingsPage(readyHost, applyConfig, owner);
     }
 
@@ -37,6 +51,7 @@ public sealed partial class SettingsView : UserControl
         engineVersion++;
         diagnosticsVersion++;
         UpdateButtons();
+        if (host != null) _ = RefreshMigrationOverviewAsync();
     }
 
     internal void HostUnavailable(string message)
@@ -97,7 +112,153 @@ public sealed partial class SettingsView : UserControl
         StopButton.IsEnabled = host != null && !session.Busy && state == "ready";
         DiagnosticsButton.IsEnabled = host != null;
         ModelsButton.IsEnabled = host != null && ocrAvailable && !readingModels;
+        bool migrationHostReady = host != null && !busyMigration;
+        BrowseOldRootButton.IsEnabled = migrationHostReady && ownerHwnd != 0;
+        InspectOldRootButton.IsEnabled = migrationHostReady && !string.IsNullOrWhiteSpace(OldRootPathBox.Text);
+        ScheduleMigrationButton.IsEnabled = migrationHostReady && verifiedOldPath != null &&
+            string.Equals(verifiedOldPath, OldRootPathBox.Text.Trim(), StringComparison.OrdinalIgnoreCase);
+        CancelMigrationButton.IsEnabled = migrationHostReady;
+        RestartToMigrateButton.IsEnabled = migrationHostReady;
     }
+
+    private async Task RefreshMigrationOverviewAsync()
+    {
+        if (host is not { } client) return;
+        try
+        {
+            var info = await client.CallAsync(new { op = "consume_migration_notice", consume = false });
+            var cur = info.TryGetProperty("current_data_root", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : "";
+            CurrentDataRootText.Text = string.IsNullOrWhiteSpace(cur) ? "" : $"当前数据根目录：{cur}";
+            var pending = info.TryGetProperty("pending_source", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
+            ApplyPendingState(pending);
+        }
+        catch { /* Non-fatal peek failure. */ }
+    }
+
+    private void ApplyPendingState(string? pendingSource)
+    {
+        bool hasPending = !string.IsNullOrWhiteSpace(pendingSource);
+        PendingMigrationBanner.Text = hasPending ? $"已预约重启后冷迁移，源目录：{pendingSource}" : "";
+        PendingMigrationBanner.Visibility = hasPending ? Visibility.Visible : Visibility.Collapsed;
+        CancelMigrationButton.Visibility = hasPending ? Visibility.Visible : Visibility.Collapsed;
+        RestartToMigrateButton.Visibility = hasPending ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void OldPathChanged(object sender, TextChangedEventArgs e)
+    {
+        if (!string.Equals(verifiedOldPath, OldRootPathBox.Text.Trim(), StringComparison.OrdinalIgnoreCase))
+            verifiedOldPath = null;
+        UpdateButtons();
+    }
+
+    private async void BrowseOldRoot(object sender, RoutedEventArgs e)
+    {
+        if (ownerHwnd == 0) return;
+        try
+        {
+            var picker = new FolderPicker(Win32Interop.GetWindowIdFromWindow(ownerHwnd))
+            {
+                SuggestedStartLocation = PickerLocationId.ComputerFolder
+            };
+            var folder = (await picker.PickSingleFolderAsync())?.Path;
+            if (folder != null)
+            {
+                OldRootPathBox.Text = folder;
+                await RunInspectAsync(folder);
+            }
+        }
+        catch (Exception ex) { InspectResultText.Text = ex.Message; }
+    }
+
+    private async void InspectOldRoot(object sender, RoutedEventArgs e) => await RunInspectAsync(OldRootPathBox.Text.Trim());
+
+    private async Task RunInspectAsync(string candidate)
+    {
+        if (host is not { } client || string.IsNullOrWhiteSpace(candidate) || busyMigration) return;
+        busyMigration = true;
+        verifiedOldPath = null;
+        InspectResultText.Text = "正在只读检查数据目录…";
+        UpdateButtons();
+        try
+        {
+            var res = await client.CallAsync(new { op = "inspect_data_root", source_path = candidate });
+            var src = res.GetProperty("source");
+            var cur = res.GetProperty("current");
+            string srcPath = src.GetProperty("path").GetString() ?? candidate;
+            OldRootPathBox.Text = srcPath;
+
+            static string Summarize(JsonElement node, string label)
+            {
+                if (node.TryGetProperty("error", out var err) && err.ValueKind == JsonValueKind.String)
+                    return $"{label}：无法读取（{err.GetString()}）";
+                bool exists = node.GetProperty("existing").GetBoolean();
+                if (!exists) return $"{label}：空目录或尚未初始化";
+                var gen = node.TryGetProperty("generation", out var g)
+                    && g.ValueKind is JsonValueKind.String or JsonValueKind.Number
+                    && !string.IsNullOrWhiteSpace(g.ToString())
+                    ? $"世代 {g}"
+                    : "仅有配置";
+                var extras = new List<string>();
+                if (node.TryGetProperty("has_config", out var hc) && hc.ValueKind == JsonValueKind.True) extras.Add("配置");
+                if (node.TryGetProperty("has_models", out var hm) && hm.ValueKind == JsonValueKind.True) extras.Add("模型记录");
+                if (node.TryGetProperty("has_backups", out var hb) && hb.ValueKind == JsonValueKind.True) extras.Add("备份");
+                if (node.TryGetProperty("has_history", out var hh) && hh.ValueKind == JsonValueKind.True) extras.Add("执行历史");
+                string ext = extras.Count == 0 ? "" : $" · 含 {string.Join("/", extras)}";
+                return $"{label}：{gen}，目标 {node.GetProperty("targets")} 个，脚本 {node.GetProperty("scripts")} 个{ext}";
+            }
+
+            bool canMigrate = res.GetProperty("can_migrate").GetBoolean();
+            string? blocker = res.TryGetProperty("blocker", out var b) && b.ValueKind == JsonValueKind.String ? b.GetString() : null;
+            verifiedOldPath = canMigrate ? srcPath : null;
+            InspectResultText.Text = $"{Summarize(src, "旧数据目录")}\n{Summarize(cur, "当前目录")}\n" +
+                (canMigrate ? "校验通过：目录完整且无路径重叠，可预约迁移。" : $"不可迁移：{blocker ?? "未通过检查"}");
+        }
+        catch (Exception ex) { InspectResultText.Text = $"检查失败：{ex.Message}"; }
+        finally { busyMigration = false; UpdateButtons(); }
+    }
+
+    private async void ScheduleMigration(object sender, RoutedEventArgs e)
+    {
+        if (host is not { } client || verifiedOldPath is not string src || busyMigration) return;
+        string runningNote = hub?.Active.Count > 0 ? $"\n\n注意：当前有 {hub.Active.Count} 个活动任务，重启迁移前需要先停止并退出应用。" : "";
+        var confirm = new ContentDialog
+        {
+            XamlRoot = XamlRoot,
+            Title = "预约冷迁移旧数据？",
+            Content = $"将在下次启动宿主时，从以下只读校验通过的目录全量迁移数据并替换当前目录：\n{src}\n\n当前已有数据目录会自动重命名为同级 .migrated-backup 备份，原目录保持只读不被改动。{runningNote}",
+            PrimaryButtonText = "确认预约迁移",
+            CloseButtonText = "取消"
+        };
+        if (await confirm.ShowAsync() != ContentDialogResult.Primary) return;
+
+        busyMigration = true;
+        UpdateButtons();
+        try
+        {
+            var res = await client.CallAsync(new { op = "schedule_data_migration", source_path = src });
+            ApplyPendingState(res.GetProperty("pending_source").GetString());
+            InspectResultText.Text += "\n已写入待迁移计划；请点击「立即重启并执行迁移」生效。";
+        }
+        catch (Exception ex) { InspectResultText.Text = $"预约迁移失败：{ex.Message}"; }
+        finally { busyMigration = false; UpdateButtons(); }
+    }
+
+    private async void CancelMigration(object sender, RoutedEventArgs e)
+    {
+        if (host is not { } client || busyMigration) return;
+        busyMigration = true;
+        UpdateButtons();
+        try
+        {
+            await client.CallAsync(new { op = "schedule_data_migration", source_path = (string?)null });
+            ApplyPendingState(null);
+            session.Log("已取消待迁移计划");
+        }
+        catch (Exception ex) { InspectResultText.Text = $"取消失败：{ex.Message}"; }
+        finally { busyMigration = false; UpdateButtons(); }
+    }
+
+    private void RestartToMigrate(object sender, RoutedEventArgs e) => requestRestart?.Invoke();
 
     private async void StartEngine(object sender, RoutedEventArgs args) => await changeEngine("start");
     private async void StopEngine(object sender, RoutedEventArgs args) => await changeEngine("stop");

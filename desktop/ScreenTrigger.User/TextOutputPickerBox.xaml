@@ -1,0 +1,16 @@
+<UserControl x:Class="ScreenTrigger.User.TextOutputPickerBox"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <StackPanel Spacing="6">
+        <TextBlock Text="TXT 输出" FontWeight="SemiBold"/>
+        <StackPanel Orientation="Horizontal" Spacing="8">
+            <ComboBox x:Name="OutputMode" SelectedIndex="0" SelectionChanged="ModeChanged" AutomationProperties.Name="TXT 输出方式">
+                <ComboBoxItem Content="按脚本需要"/><ComboBoxItem Content="追加到 TXT"/><ComboBoxItem Content="覆盖 TXT"/>
+            </ComboBox>
+            <Button x:Name="PickOutputButton" Content="选择保存位置…" Click="PickOutputLocation"/>
+            <Button x:Name="ClearOutputButton" Content="清除" Click="ClearOutputLocation" Visibility="Collapsed" AutomationProperties.Name="清除 TXT 保存位置"/>
+        </StackPanel>
+        <TextBlock x:Name="OutputPath" Text="尚未选择文件" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+            IsTextSelectionEnabled="True" AutomationProperties.LiveSetting="Polite"/>
+    </StackPanel>
+</UserControl>

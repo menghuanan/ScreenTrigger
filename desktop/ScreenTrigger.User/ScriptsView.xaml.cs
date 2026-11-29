@@ -1,33 +1,57 @@
+using System.Globalization;
 using System.Text.Json;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using ScreenTrigger.Host;
 
 namespace ScreenTrigger.User;
 
 public sealed partial class ScriptsView : UserControl
 {
+    private sealed class ParamDraft
+    {
+        public string Name { get; set; } = "";
+        public string Type { get; set; } = "string";
+        public bool Required { get; set; }
+        public string DefaultText { get; set; } = "";
+        public string Description { get; set; } = "";
+    }
+
+    private static readonly string[] ParamTypes = ["string", "number", "boolean", "object", "array"];
+
     private readonly UserSession session;
     private readonly WorkView work;
+    private readonly ExecutionHub? hub;
     private ScriptRow? editing;
     private List<CatalogItem> targets = [];
     private string originalName = "", originalSource = "", luaSource = "", displayedLua = "";
-    private bool loading, recordingDraft;
-    private string? recording;
+    private string? originalHotkey, draftHotkey;
+    private List<ParamDraft> draftParams = [];
+    private ActionPolicySpec draftPolicy = new();
+    private bool loading, recordingDraft, hadExistingPolicy, policyTouched, paramsTouched;
+    private string? recording, debugRunId;
     private string outputDraft = "";
     private readonly DispatcherTimer recordingTimer = new() { Interval = TimeSpan.FromSeconds(1) };
-    private bool pollingRecording;
+    private bool pollingRecording, updatingFrames;
+    private int debugRevision, variablePage;
+    private JsonElement variableData;
     internal IReadOnlyList<ScriptRow> Rows { get; private set; } = [];
 
-    internal ScriptsView(UserSession session, WorkView work)
+    internal ScriptsView(UserSession session, WorkView work, ExecutionHub? hub = null)
     {
         InitializeComponent();
-        this.session = session; this.work = work;
+        this.session = session; this.work = work; this.hub = hub;
         recordingTimer.Tick += PollRecording;
         Assembly.Run = session.Run;
         Assembly.Filter = () => (GroupFilter.SelectedItem as CatalogItem)?.Id;
         Assembly.PickPoint = work.PickPoint;
         Assembly.Changed += RefreshExport;
+        if (this.hub != null)
+        {
+            this.hub.StateUpdated += OnHubStateUpdated;
+            this.hub.LogMessageReceived += OnHubLogReceived;
+        }
     }
 
     internal async Task Reload()
@@ -37,6 +61,25 @@ public sealed partial class ScriptsView : UserControl
         EmptyLibrary.Visibility = Rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
     internal string? NameForId(string id) => Rows.FirstOrDefault(s => s.Id == id)?.Name;
+
+    internal async Task OpenScriptByIdAsync(string scriptId, bool openDebugger = false, string? executionId = null)
+    {
+        if (!await LeaveEditor()) return;
+        var loaded = await session.Call("load_script", new { script_id = scriptId });
+        await OpenEditor(new(loaded.GetProperty("script")), loaded.GetProperty("source").GetString()!);
+        if (openDebugger)
+        {
+            ModeSwitch.IsOn = true;
+            DebugToggle.IsChecked = true;
+            DebugDrawer.Visibility = Visibility.Visible;
+            if (!string.IsNullOrEmpty(executionId))
+            {
+                debugRunId = executionId;
+                await RefreshDebugStateAsync();
+            }
+            await RefreshBreakpointsAsync();
+        }
+    }
 
     private async Task OpenEditor(ScriptRow? row, string text, bool recorded = false, string? suggestedName = null)
     {
@@ -56,15 +99,74 @@ public sealed partial class ScriptsView : UserControl
             ScriptName.Text = originalName = row?.Name ?? suggestedName ?? "";
             ScriptName.PlaceholderText = recorded && suggestedName == null ? "编号 01–99 已用完，请输入名称" : "脚本名称";
             originalSource = text;
+            InitMetadataState(row);
             Assembly.LoadSource(text, targets);
             SetLua(text);
             ModeSwitch.IsOn = !recorded && Assembly.OnlyCustomLua;
+            DebugToggle.IsChecked = false;
+            DebugDrawer.Visibility = Visibility.Collapsed;
+            ResetDebugUi();
             ShowMode();
             EditorTitle.Text = row == null ? "新建脚本" : "编辑脚本";
             Library.Visibility = Visibility.Collapsed; Editor.Visibility = Visibility.Visible;
         }
         finally { loading = false; }
         DispatcherQueue.TryEnqueue(() => ScriptName.Focus(FocusState.Programmatic));
+    }
+
+    private void InitMetadataState(ScriptRow? row)
+    {
+        originalHotkey = draftHotkey = row?.Hotkey;
+        hadExistingPolicy = row != null && row.Document.TryGetProperty("action_policy", out var ap) && ap.ValueKind == JsonValueKind.Object;
+        draftPolicy = row != null ? ActionPolicyCodec.FromJson(row.Document) : new ActionPolicySpec();
+        policyTouched = paramsTouched = false;
+        draftParams = [];
+        if (row != null && row.Document.TryGetProperty("parameters", out var parms) && parms.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var p in parms.EnumerateArray())
+            {
+                var def = p.GetProperty("default");
+                string defText = def.ValueKind switch
+                {
+                    JsonValueKind.Null => "",
+                    JsonValueKind.String => def.GetString() ?? "",
+                    _ => def.GetRawText()
+                };
+                draftParams.Add(new ParamDraft
+                {
+                    Name = p.GetProperty("name").GetString() ?? "",
+                    Type = p.GetProperty("type").GetString() ?? "string",
+                    Required = p.GetProperty("required").GetBoolean(),
+                    DefaultText = defText,
+                    Description = p.TryGetProperty("description", out var d) ? d.GetString() ?? "" : ""
+                });
+            }
+        }
+        PrefillDebugArgs();
+        UpdatePropertiesButtonText();
+    }
+
+    private void PrefillDebugArgs()
+    {
+        if (DebugArgs == null) return;
+        var defaults = new Dictionary<string, object?>();
+        foreach (var p in draftParams)
+        {
+            if (p.Required || string.IsNullOrWhiteSpace(p.DefaultText)) continue;
+            if (TryParseDefault(p.Type, p.DefaultText, out var parsed) && parsed != null)
+                defaults[p.Name] = parsed;
+        }
+        DebugArgs.Text = defaults.Count == 0 ? "{}" : JsonSerializer.Serialize(defaults, new JsonSerializerOptions { WriteIndented = true });
+    }
+
+    private void UpdatePropertiesButtonText()
+    {
+        if (PropertiesButton == null) return;
+        var extra = new List<string>();
+        if (draftParams.Count > 0) extra.Add($"{draftParams.Count}参");
+        if (!draftPolicy.IsAllInherit) extra.Add("策略");
+        if (draftHotkey != null) extra.Add(draftHotkey);
+        PropertiesButton.Content = extra.Count == 0 ? "脚本属性" : $"脚本属性 ({string.Join("·", extra)})";
     }
 
     private void EditorSized(object sender, SizeChangedEventArgs e)
@@ -105,12 +207,35 @@ public sealed partial class ScriptsView : UserControl
         await work.ChooseOutput(outputDraft);
         RefreshExport();
     });
+
     private async void CheckSyntax(object s, RoutedEventArgs e) => await session.Run(async () => {
         var result = await session.Call("validate_script", new { source = LuaText });
         var diagnostics = result.GetProperty("diagnostics").EnumerateArray().ToList();
         SyntaxResult.Text = diagnostics.Count == 0 ? "语法检查通过" : string.Join("\n",
             diagnostics.Select(d => $"第 {d.GetProperty("line")} 行 · {d.GetProperty("message")}"));
+        if (diagnostics.Count > 0 && diagnostics[0].TryGetProperty("line", out var lineProp) && lineProp.ValueKind == JsonValueKind.Number)
+            SelectSourceLine(lineProp.GetInt32());
     });
+
+    private void SelectSourceLine(int lineOneBased)
+    {
+        var text = Source.Text ?? "";
+        int line = 1, start = 0;
+        while (line < lineOneBased && start < text.Length)
+        {
+            if (text[start++] == '\r')
+            {
+                if (start < text.Length && text[start] == '\n') start++;
+                line++;
+            }
+            else if (text[start - 1] == '\n') line++;
+        }
+        int end = start;
+        while (end < text.Length && text[end] is not ('\r' or '\n')) end++;
+        Source.Focus(FocusState.Programmatic);
+        Source.Select(start, Math.Max(0, end - start));
+    }
+
     private void ListLuaTargets(object sender, object e)
     {
         var menu = (MenuFlyout)sender;
@@ -127,8 +252,11 @@ public sealed partial class ScriptsView : UserControl
         }
         if (menu.Items.Count == 0) menu.Items.Add(new MenuFlyoutItem { Text = "所选分组暂无目标", IsEnabled = false });
     }
-    private void SourceChanged(object s, TextChangedEventArgs e) { if (SyntaxResult != null) SyntaxResult.Text = "";
-        if (!loading && ModeSwitch?.IsOn == true) RefreshExport(); }
+    private void SourceChanged(object s, TextChangedEventArgs e)
+    {
+        if (SyntaxResult != null) SyntaxResult.Text = "";
+        if (!loading && ModeSwitch?.IsOn == true) RefreshExport();
+    }
     private async void NewScript(object s, RoutedEventArgs e) => await session.Run(() => OpenEditor(null, ""));
     private async void EditScript(object s, RoutedEventArgs e)
     {
@@ -139,28 +267,212 @@ public sealed partial class ScriptsView : UserControl
         });
     }
 
+    private static bool TryParseDefault(string type, string raw, out object? parsed)
+    {
+        parsed = null;
+        if (string.IsNullOrWhiteSpace(raw)) return true;
+        var text = raw.Trim();
+        switch (type)
+        {
+            case "string": parsed = raw; return true;
+            case "number":
+                if (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double num) && double.IsFinite(num))
+                { parsed = num; return true; }
+                return false;
+            case "boolean":
+                if (bool.TryParse(text.ToLowerInvariant(), out bool b)) { parsed = b; return true; }
+                return false;
+            case "object":
+            case "array":
+                try
+                {
+                    var elem = JsonSerializer.Deserialize<JsonElement>(text);
+                    if (type == "object" && elem.ValueKind != JsonValueKind.Object) return false;
+                    if (type == "array" && elem.ValueKind != JsonValueKind.Array) return false;
+                    parsed = elem;
+                    return true;
+                }
+                catch { return false; }
+            default: return false;
+        }
+    }
+
+    private async void EditProperties(object s, RoutedEventArgs e) => await session.Run(async () =>
+    {
+        var panel = new StackPanel { Spacing = 12, MinWidth = 420 };
+
+        // 1. Hotkey
+        var hotkeyChoices = new List<CatalogItem> { new(null, "未绑定") };
+        hotkeyChoices.AddRange(ScriptRow.Hotkeys.Select(k => new CatalogItem(k, k)));
+        var hotkeyBox = new ComboBox
+        {
+            Header = "窗口内运行快捷键（仅限窗口激活且焦点不在输入框时）",
+            ItemsSource = hotkeyChoices,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            SelectedItem = hotkeyChoices.FirstOrDefault(h => h.Id == draftHotkey) ?? hotkeyChoices[0]
+        };
+        panel.Children.Add(hotkeyBox);
+
+        // 2. Parameters
+        var paramRowsHost = new StackPanel { Spacing = 8 };
+        var workingParams = draftParams.Select(p => new ParamDraft
+        { Name = p.Name, Type = p.Type, Required = p.Required, DefaultText = p.DefaultText, Description = p.Description }).ToList();
+
+        void RebuildParamRows()
+        {
+            paramRowsHost.Children.Clear();
+            foreach (var p in workingParams)
+            {
+                var card = new Border { Style = (Style)Application.Current.Resources["Card"], Padding = new Thickness(10) };
+                var stack = new StackPanel { Spacing = 6 };
+                var top = new Grid { ColumnSpacing = 6 };
+                top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(108) });
+                top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                var nameBox = new TextBox { PlaceholderText = "参数名", Text = p.Name };
+                nameBox.TextChanged += (_, _) => p.Name = nameBox.Text;
+                var typeBox = new ComboBox { ItemsSource = ParamTypes, SelectedItem = ParamTypes.Contains(p.Type) ? p.Type : "string", HorizontalAlignment = HorizontalAlignment.Stretch };
+                var delBtn = new Button { Content = "删除" };
+                delBtn.Click += (_, _) => { workingParams.Remove(p); RebuildParamRows(); };
+                Grid.SetColumn(nameBox, 0); Grid.SetColumn(typeBox, 1); Grid.SetColumn(delBtn, 2);
+                top.Children.Add(nameBox); top.Children.Add(typeBox); top.Children.Add(delBtn);
+
+                var bottom = new Grid { ColumnSpacing = 8 };
+                bottom.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                bottom.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                var reqBox = new CheckBox { Content = "必填", IsChecked = p.Required, VerticalAlignment = VerticalAlignment.Center };
+                var defBox = new TextBox { PlaceholderText = p.Required ? "必填项无默认值 (null)" : "默认值（留空=null）", Text = p.Required ? "" : p.DefaultText, IsEnabled = !p.Required };
+                defBox.TextChanged += (_, _) => p.DefaultText = defBox.Text;
+                reqBox.Checked += (_, _) => { p.Required = true; p.DefaultText = ""; defBox.Text = ""; defBox.IsEnabled = false; defBox.PlaceholderText = "必填项无默认值 (null)"; };
+                reqBox.Unchecked += (_, _) => { p.Required = false; defBox.IsEnabled = true; defBox.PlaceholderText = "默认值（留空=null）"; };
+                typeBox.SelectionChanged += (_, _) => p.Type = typeBox.SelectedItem as string ?? "string";
+                Grid.SetColumn(reqBox, 0); Grid.SetColumn(defBox, 1);
+                bottom.Children.Add(reqBox); bottom.Children.Add(defBox);
+
+                var descBox = new TextBox { PlaceholderText = "参数说明（可选）", Text = p.Description };
+                descBox.TextChanged += (_, _) => p.Description = descBox.Text;
+
+                stack.Children.Add(top);
+                stack.Children.Add(bottom);
+                stack.Children.Add(descBox);
+                card.Child = stack;
+                paramRowsHost.Children.Add(card);
+            }
+            if (workingParams.Count == 0)
+            {
+                paramRowsHost.Children.Add(new TextBlock { Text = "尚未声明参数。",
+                    Style = (Style)Application.Current.Resources["CaptionTextBlockStyle"],
+                    Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["TextFillColorSecondaryBrush"] });
+            }
+        }
+        RebuildParamRows();
+        var addParam = new Button { Content = "+ 添加声明参数" };
+        addParam.Click += (_, _) => { workingParams.Add(new ParamDraft { Name = $"arg{workingParams.Count + 1}" }); RebuildParamRows(); };
+        var paramSection = new StackPanel { Spacing = 8 };
+        paramSection.Children.Add(paramRowsHost);
+        paramSection.Children.Add(addParam);
+        panel.Children.Add(new Expander { Header = "声明运行参数 (Script.parameters)", Content = paramSection, HorizontalAlignment = HorizontalAlignment.Stretch, IsExpanded = workingParams.Count > 0 });
+
+        // 3. Action Policy
+        var (policyPanel, readPolicy) = ActionPolicyEditor.BuildEditorPanel(true, true, draftPolicy, "继承全局设置");
+        panel.Children.Add(new Expander { Header = "脚本级默认拟人策略 (action_policy)", Content = policyPanel, HorizontalAlignment = HorizontalAlignment.Stretch, IsExpanded = !draftPolicy.IsAllInherit });
+
+        var error = new TextBlock { TextWrapping = TextWrapping.Wrap,
+            Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["SystemFillColorCriticalBrush"] };
+        panel.Children.Add(error);
+
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot, Title = "脚本属性与元数据",
+            Content = new ScrollViewer { Content = panel, MaxHeight = 520 },
+            PrimaryButtonText = "应用", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Primary
+        };
+        ActionPolicySpec? nextPolicy = null;
+        dialog.PrimaryButtonClick += (dlgSender, args) =>
+        {
+            try
+            {
+                var names = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var p in workingParams)
+                {
+                    var name = p.Name.Trim();
+                    if (string.IsNullOrEmpty(name)) throw new FormatException("参数名不能为空。");
+                    if (!names.Add(name)) throw new FormatException($"参数名「{name}」重复。");
+                    if (!p.Required && !string.IsNullOrWhiteSpace(p.DefaultText) && !TryParseDefault(p.Type, p.DefaultText, out _))
+                        throw new FormatException($"参数「{name}」的默认值不符合类型 {p.Type}。");
+                }
+                nextPolicy = readPolicy();
+            }
+            catch (FormatException ex) { args.Cancel = true; error.Text = ex.Message; }
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary || nextPolicy == null) return;
+
+        draftHotkey = (hotkeyBox.SelectedItem as CatalogItem)?.Id;
+        draftParams = workingParams;
+        draftPolicy = nextPolicy;
+        paramsTouched = true;
+        policyTouched = true;
+        PrefillDebugArgs();
+        UpdatePropertiesButtonText();
+    });
+
+    private List<object> SerializeDraftParameters() => draftParams.Select(p =>
+    {
+        object? defVal = null;
+        if (!p.Required && !string.IsNullOrWhiteSpace(p.DefaultText))
+            TryParseDefault(p.Type, p.DefaultText, out defVal);
+        return (object)new { name = p.Name.Trim(), type = p.Type, required = p.Required, @default = defVal, description = p.Description.Trim() };
+    }).ToList();
+
     private void ShowLibrary()
     {
-        editing = null; recordingDraft = false;
+        editing = null; recordingDraft = false; debugRunId = null;
+        ResetDebugUi();
         Editor.Visibility = Visibility.Collapsed; Library.Visibility = Visibility.Visible;
         DispatcherQueue.TryEnqueue(() => { if (IsLoaded && Library.Visibility == Visibility.Visible) NewButton.Focus(FocusState.Programmatic); });
     }
+
+    private bool IsEditorDirty() =>
+        recordingDraft || originalName != ScriptName.Text || originalSource != Draft || paramsTouched || policyTouched || originalHotkey != draftHotkey;
 
     private async Task SaveDraft()
     {
         if (string.IsNullOrWhiteSpace(ScriptName.Text)) throw new InvalidOperationException("请填写脚本名称。");
         string source = Draft;
-        var draft = new Dictionary<string, object?> { ["name"] = ScriptName.Text.Trim(), ["source"] = source,
-            ["parameters"] = editing == null ? Array.Empty<object>() : editing.Document.GetProperty("parameters") };
+        var draft = new Dictionary<string, object?>
+        {
+            ["name"] = ScriptName.Text.Trim(),
+            ["source"] = source,
+            ["parameters"] = paramsTouched || editing == null
+                ? SerializeDraftParameters()
+                : editing.Document.GetProperty("parameters")
+        };
+        if (!draftPolicy.IsAllInherit || (policyTouched && hadExistingPolicy))
+            draft["action_policy"] = draftPolicy.ToJsonObject(clearAllWhenInherit: hadExistingPolicy);
         if (editing != null) { draft["script_id"] = editing.Id; draft["expected_revision"] = editing.Revision; }
         else if (recordingDraft && originalName == ScriptName.Text) draft["number_recording"] = true;
         var result = await session.Call("save_script", draft);
-        editing = new(result.GetProperty("script")); originalName = ScriptName.Text; originalSource = source;
-        recordingDraft = false;
+        editing = new ScriptRow(result.GetProperty("script"));
+        originalName = ScriptName.Text; originalSource = source;
+        recordingDraft = paramsTouched = policyTouched = false;
+        hadExistingPolicy = editing.Document.TryGetProperty("action_policy", out var ap) && ap.ValueKind == JsonValueKind.Object;
+        UpdatePropertiesButtonText();
+
         if (ScriptAssembly.OcrUsage(source).Export) await work.AssignOutput(outputDraft, editing.Id);
         else { await work.DiscardOutput(outputDraft); await work.DiscardOutput(editing.Id); }
         session.Log($"已保存脚本「{editing.Name}」");
         await Reload();
+
+        if (draftHotkey != originalHotkey)
+        {
+            var hotkeyRes = await session.Call("set_script_hotkey", new { script_id = editing.Id, expected_revision = editing.Revision, hotkey = draftHotkey });
+            editing = new ScriptRow(hotkeyRes.GetProperty("script"));
+            await Reload();
+        }
+        originalHotkey = draftHotkey = editing.Hotkey;
+
+        if (DebugDrawer.Visibility == Visibility.Visible) await RefreshBreakpointsAsync();
     }
     private async void Save(object s, RoutedEventArgs e) => await session.Run(async () => { await SaveDraft(); ShowLibrary(); });
     private async void Back(object s, RoutedEventArgs e) => await session.Run(async () => { await LeaveEditor(); });
@@ -174,7 +486,7 @@ public sealed partial class ScriptsView : UserControl
             await DiscardRecording();
         }
         if (Editor.Visibility != Visibility.Visible) return true;
-        if (recordingDraft || originalName != ScriptName.Text || originalSource != Draft)
+        if (IsEditorDirty())
         {
             var dialog = new ContentDialog { XamlRoot = XamlRoot, Title = "是否保存并退出？", Content = "脚本有尚未保存的修改。",
                 PrimaryButtonText = "保存并退出", SecondaryButtonText = "放弃修改", CloseButtonText = "继续编辑", DefaultButton = ContentDialogButton.Primary };
@@ -196,10 +508,229 @@ public sealed partial class ScriptsView : UserControl
         });
     }
 
+    // --- Debugger ---
+    private void ResetDebugUi()
+    {
+        debugRevision++;
+        if (DebugStepPanel == null) return;
+        StartDebugButton.IsEnabled = true;
+        StopDebugButton.Visibility = Visibility.Collapsed;
+        DebugStepPanel.Visibility = Visibility.Collapsed;
+        DebugInspectPanel.Visibility = Visibility.Collapsed;
+        DebugFeedback.Text = "";
+        DebugCodeLines.Text = DebugVariables.Text = DebugLogs.Text = "";
+        BreakpointList.ItemsSource = null;
+    }
+
+    private async void ToggleDebug(object s, RoutedEventArgs e) => await session.Run(async () =>
+    {
+        bool open = DebugToggle.IsChecked == true;
+        DebugDrawer.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+        if (!open) return;
+        if (editing == null)
+        {
+            DebugFeedback.Text = "保存脚本后可添加断点并运行调试。";
+            BreakpointList.ItemsSource = null;
+            return;
+        }
+        await RefreshBreakpointsAsync();
+        if (debugRunId != null) await RefreshDebugStateAsync();
+    });
+
+    private async Task RefreshBreakpointsAsync()
+    {
+        if (editing == null) { BreakpointList.ItemsSource = null; return; }
+        var data = await session.Call("list_breakpoints", new { script_id = editing.Id });
+        BreakpointList.ItemsSource = data.GetProperty("items").EnumerateArray().Select(p => new CatalogItem(
+            p.GetProperty("id").GetString(),
+            $"第 {p.GetProperty("line")} 行" + (p.GetProperty("enabled").GetBoolean() ? "" : " · 源码已改变"), p)).ToList();
+    }
+
+    private async void AddBreakpoint(object s, RoutedEventArgs e) => await session.Run(async () =>
+    {
+        if (editing == null || IsEditorDirty()) await SaveDraft();
+        if (editing == null) return;
+        int line = double.IsFinite(BreakpointLine.Value) && BreakpointLine.Value >= 1 ? (int)BreakpointLine.Value : 1;
+        await session.Call("add_breakpoint", new
+        {
+            script_id = editing.Id,
+            source_hash = editing.Document.GetProperty("source_sha256").GetString(),
+            line
+        });
+        await RefreshBreakpointsAsync();
+    });
+
+    private async void RemoveBreakpoint(object s, RoutedEventArgs e) => await session.Run(async () =>
+    {
+        if (BreakpointList.SelectedItem is not CatalogItem bp) return;
+        await session.Call("remove_breakpoint", new { breakpoint_id = bp.Id });
+        await RefreshBreakpointsAsync();
+    });
+
+    private void BreakpointSelected(object sender, SelectionChangedEventArgs e)
+    {
+        if (BreakpointList.SelectedItem is CatalogItem bp && bp.Document.TryGetProperty("line", out var l) && l.ValueKind == JsonValueKind.Number)
+            SelectSourceLine(l.GetInt32());
+    }
+
+    private async void StartDebug(object s, RoutedEventArgs e) => await session.Run(async () =>
+    {
+        if (hub != null && hub.Active.Count >= ExecutionHub.MaxConcurrentRoots)
+            throw new InvalidOperationException("已有 3 个任务在运行，请先停止其中一个再启动调试。");
+        if (editing == null || IsEditorDirty()) await SaveDraft();
+        if (editing == null) return;
+        string source = LuaText;
+        if (hub != null && !await hub.EnsureOcrModelIfNeededAsync(XamlRoot, source))
+        {
+            DebugFeedback.Text = "已取消选择 OCR 模型。";
+            return;
+        }
+        var (proceed, token) = await work.AcquireDebugOutputTokenAsync(editing.Id, source);
+        if (!proceed) { DebugFeedback.Text = "已取消选择 TXT 文件。"; return; }
+
+        var args = ExecutionHub.ParseJsonObject(DebugArgs.Text, "调试参数");
+        var req = await work.BuildDebugContextAsync();
+        req["script_id"] = editing.Id;
+        req["args"] = args;
+        req["debug"] = true;
+        req["client_run_id"] = Guid.NewGuid().ToString();
+        if (token != null) req["output_token"] = token;
+
+        try
+        {
+            var reply = await session.Call("execute_script", req);
+            debugRunId = reply.GetProperty("execution_id").GetString()!;
+            if (hub != null) await hub.TrackStartedAsync(debugRunId, "script", editing.Name, editing.Id);
+            await RefreshDebugStateAsync();
+        }
+        catch (HostException ex) when (ex.Error.Code != "INTERNAL_ERROR")
+        {
+            if (token != null && session.Host?.Events.Session is string sid)
+                await session.Host.CallAsync(new { op = "discard_text_output", session_id = sid, output_token = token });
+            throw;
+        }
+    });
+
+    private async void StopDebug(object s, RoutedEventArgs e) => await session.Run(async () =>
+    {
+        if (debugRunId == null) return;
+        if (hub != null) await hub.ControlAsync(debugRunId, "stop_script");
+        else await session.Call("stop_script", new { execution_id = debugRunId });
+    });
+
+    private async void DebugStep(object s, RoutedEventArgs e) => await session.Run(async () =>
+    {
+        if (debugRunId == null || ((Button)s).Tag is not string cmd) return;
+        await session.Call(cmd, new { execution_id = debugRunId });
+        await RefreshDebugStateAsync();
+    });
+
+    private void OnHubStateUpdated(ActiveExecution item)
+    {
+        if (item.Id == debugRunId && Editor.Visibility == Visibility.Visible && DebugDrawer.Visibility == Visibility.Visible)
+            _ = RefreshDebugStateAsync();
+    }
+
+    private void OnHubLogReceived(string executionId, string message)
+    {
+        if (executionId == debugRunId && DebugInspectPanel?.Visibility == Visibility.Visible)
+            DebugLogs.Text = (DebugLogs.Text + "\n" + message).TrimStart();
+    }
+
+    private async Task RefreshDebugStateAsync()
+    {
+        if (debugRunId is not string id || !session.Ready) return;
+        int ticket = ++debugRevision;
+        try
+        {
+            var state = (await session.Call("get_script_state", new { execution_id = id })).GetProperty("state");
+            if (ticket != debugRevision || id != debugRunId) return;
+            var status = state.GetProperty("status").GetString() ?? "";
+            bool terminal = status is "completed" or "cancelled" or "failed";
+            bool paused = status == "debug_paused";
+
+            DebugFeedback.Text = Status.RunFeedback.State(state);
+            StartDebugButton.IsEnabled = terminal;
+            StopDebugButton.Visibility = terminal ? Visibility.Collapsed : Visibility.Visible;
+            DebugStepPanel.Visibility = paused ? Visibility.Visible : Visibility.Collapsed;
+            DebugInspectPanel.Visibility = paused ? Visibility.Visible : Visibility.Collapsed;
+            if (!paused) { DebugCodeLines.Text = DebugVariables.Text = ""; return; }
+
+            var stack = (await session.Call("get_stack", new { execution_id = id })).GetProperty("frames");
+            if (ticket != debugRevision) return;
+            var frames = stack.EnumerateArray().Select(f =>
+            {
+                var sid = f.GetProperty("script_id").GetString() ?? "";
+                var title = NameForId(sid) ?? sid;
+                return new CatalogItem(f.GetProperty("frame_id").GetString(), $"{title} · 第 {f.GetProperty("line")} 行", f);
+            }).ToList();
+            updatingFrames = true;
+            DebugFrames.ItemsSource = frames;
+            DebugFrames.SelectedIndex = frames.Count > 0 ? 0 : -1;
+            updatingFrames = false;
+            await ReadDebugVariablesAsync(ticket);
+            var logs = await session.Call("get_execution_logs", new { execution_id = id, limit = 100 });
+            if (ticket == debugRevision)
+                DebugLogs.Text = string.Join("\n", logs.GetProperty("items").EnumerateArray().Select(l => l.GetProperty("message").GetString()));
+        }
+        catch (Exception ex) { if (ticket == debugRevision) DebugFeedback.Text = ex.Message; }
+    }
+
+    private async void SelectDebugFrame(object sender, SelectionChangedEventArgs e)
+    {
+        if (updatingFrames || DebugInspectPanel.Visibility != Visibility.Visible) return;
+        try { await ReadDebugVariablesAsync(debugRevision); }
+        catch (Exception ex) { DebugFeedback.Text = ex.Message; }
+    }
+
+    private async Task ReadDebugVariablesAsync(int ticket)
+    {
+        if (DebugFrames.SelectedItem is not CatalogItem frame || debugRunId == null) return;
+        var data = await session.Call("get_variables", new { execution_id = debugRunId, frame_id = frame.Id });
+        if (ticket != debugRevision || !Equals(DebugFrames.SelectedItem, frame)) return;
+        variableData = data; variablePage = 0; ShowDebugVariables();
+
+        string frameScriptId = frame.Document.GetProperty("script_id").GetString()!;
+        var loaded = await session.Call("load_script", new { script_id = frameScriptId });
+        if (ticket != debugRevision || !Equals(DebugFrames.SelectedItem, frame)) return;
+        int line = frame.Document.GetProperty("line").GetInt32();
+        if (editing != null && frameScriptId == editing.Id && !IsEditorDirty()) SelectSourceLine(line);
+
+        var script = loaded.GetProperty("script");
+        if (script.GetProperty("source_sha256").GetString() != frame.Document.GetProperty("source_hash").GetString())
+        {
+            DebugCodeLines.Text = "已保存的源码已改变，当前调用帧运行在启动时版本。";
+            return;
+        }
+        string[] lines = loaded.GetProperty("source").GetString()!.ReplaceLineEndings("\n").Split('\n');
+        DebugCodeLines.Text = string.Join("\n", lines
+            .Select((value, index) => (value, number: index + 1))
+            .Where(row => Math.Abs(row.number - line) <= 2)
+            .Select(row => $"{(row.number == line ? "▶" : " ")} {row.number,4}  {row.value}"));
+    }
+
+    private void PageVariables(object sender, RoutedEventArgs e)
+    {
+        variablePage += int.Parse((string)((Button)sender).Tag, CultureInfo.InvariantCulture);
+        ShowDebugVariables();
+    }
+
+    private void ShowDebugVariables()
+    {
+        var items = variableData.GetProperty("variables");
+        DebugVariables.Text = string.Join("\n", items.EnumerateArray().Skip(variablePage * 10).Take(10)
+            .Select(v => $"{v.GetProperty("name")} ({v.GetProperty("type")}) = {v.GetProperty("value")}")) +
+            (variableData.GetProperty("truncated").GetBoolean() ? "\n已达快照预算，部分变量已截断。" : "");
+        PrevVars.IsEnabled = variablePage > 0;
+        NextVars.IsEnabled = (variablePage + 1) * 10 < items.GetArrayLength();
+    }
+
+    // --- Recording ---
     private void ShowRecording(bool active)
     {
         RecordButton.IsEnabled = NewButton.IsEnabled = ScriptList.IsEnabled = !active;
         RecordingPanel.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+        PauseRecording.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
         ContinueRecording.Visibility = Visibility.Collapsed;
         if (active) recordingTimer.Start(); else recordingTimer.Stop();
     }
@@ -212,6 +743,7 @@ public sealed partial class ScriptsView : UserControl
             var state = await session.Call("get_recording_state", new { recording_id = id });
             if (recording != id || session.Busy) return;
             var status = state.GetProperty("status").GetString();
+            PauseRecording.Visibility = status == "recording" ? Visibility.Visible : Visibility.Collapsed;
             ContinueRecording.Visibility = status == "paused" ? Visibility.Visible : Visibility.Collapsed;
             var label = status switch { "paused" => "已暂停", "finished" => "录制已结束", _ => "正在录制" };
             RecordingStatus.Text = $"{label} · {state.GetProperty("action_count")} 个动作";
@@ -223,17 +755,22 @@ public sealed partial class ScriptsView : UserControl
         catch (Exception e) { if (recording == id) RecordingStatus.Text = e.Message; }
         finally { pollingRecording = false; }
     }
+    private async void PauseRecordingClick(object s, RoutedEventArgs e) => await session.Run(async () => {
+        if (recording != null) await session.Call("pause_recording", new { recording_id = recording });
+    });
     private async void ResumeRecording(object s, RoutedEventArgs e) => await session.Run(async () => {
         if (recording != null) await session.Call("resume_recording", new { recording_id = recording });
     });
     private async void StartRecording(object s, RoutedEventArgs e) => await session.Run(async () => {
-        var context = await work.RecordingContext(XamlRoot);
-        if (context == null) return;
+        var picked = await work.RecordingContext(XamlRoot);
+        if (picked == null) return;
         recording = Guid.NewGuid().ToString();
         try
         {
-            await session.Call("start_recording", new { recording_id = recording, context });
-            RecordingStatus.Text = "正在录制";
+            var payload = new Dictionary<string, object?> { ["recording_id"] = recording, ["context"] = picked.Value.Context };
+            if (picked.Value.IsolatedApp != null) payload["isolated_app"] = picked.Value.IsolatedApp;
+            await session.Call("start_recording", payload);
+            RecordingStatus.Text = picked.Value.IsolatedApp != null ? "正在隔离桌面录制" : "正在录制";
         }
         catch (HostException ex) when (ex.Error.Code == "INTERNAL_ERROR")
         { RecordingStatus.Text = "启动结果待核对，请结束或取消本次录制。"; }
@@ -245,7 +782,9 @@ public sealed partial class ScriptsView : UserControl
         var draft = await session.Call("finish_recording", new { recording_id = id });
         var compiled = await session.Call("compile_recording", new { scope = draft.GetProperty("scope"), actions = draft.GetProperty("actions"),
             interrupted = draft.GetProperty("interrupted"), suggest_name = true });
-        int count = compiled.GetProperty("action_count").GetInt32(), omitted = compiled.GetProperty("omitted").GetArrayLength();
+        int count = compiled.GetProperty("action_count").GetInt32();
+        var omittedList = compiled.GetProperty("omitted");
+        int omitted = omittedList.GetArrayLength();
         if (count == 0)
         {
             await ReleaseRecording(id);
@@ -253,8 +792,11 @@ public sealed partial class ScriptsView : UserControl
         }
         if (omitted > 0)
         {
+            var reasons = string.Join("\n", omittedList.EnumerateArray().Take(6).Select(o =>
+                $"• 第 {o.GetProperty("after")} 步后 · {o.GetProperty("reason").GetString()}"));
             var dialog = new ContentDialog { XamlRoot = XamlRoot, Title = "录制包含中止的动作",
-                Content = $"已录到 {count} 个完整动作，有 {omitted} 处中止。", PrimaryButtonText = "编辑完整动作", CloseButtonText = "放弃录制" };
+                Content = $"已录到 {count} 个完整动作，另有 {omitted} 处中止：\n{reasons}",
+                PrimaryButtonText = "编辑完整动作", CloseButtonText = "放弃录制" };
             if (await dialog.ShowAsync() != ContentDialogResult.Primary) { await ReleaseRecording(id); return; }
         }
         await OpenEditor(null, compiled.GetProperty("source").GetString()!, recorded: true,
@@ -275,5 +817,5 @@ public sealed partial class ScriptsView : UserControl
         await session.Call("release_recording_draft", new { recording_id = id });
         recording = null; ShowRecording(false);
     }
-    internal void EndEngineSession() { recording = null; ShowRecording(false); }
+    internal void EndEngineSession() { recording = null; debugRunId = null; ResetDebugUi(); ShowRecording(false); }
 }

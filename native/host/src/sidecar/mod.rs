@@ -1495,6 +1495,50 @@ fn localappdata_root() -> PathBuf {
 ///
 /// 返回（程序路径，参数数组——`--session-id` 与 `--data-dir`（TASK-006 §2.5，
 /// Python 侧必填）已注入）。
+pub(crate) fn python_runtime_paths() -> Result<(PathBuf, PathBuf, Option<PathBuf>), String> {
+    #[cfg(any(debug_assertions, test))]
+    {
+        let repo_root = sidecar_working_dir();
+        let python = dev_python_path(&repo_root, std::env::var_os("SIDECAR_PYTHON").map(PathBuf::from))?;
+        let weights = repo_root.join("models");
+        Ok((python, repo_root, weights.is_dir().then_some(weights)))
+    }
+    #[cfg(not(any(debug_assertions, test)))]
+    {
+        let exe_dir = std::env::current_exe()
+            .map_err(|e| format!("无法定位当前可执行目录: {e}"))?
+            .parent()
+            .ok_or("无法定位当前可执行目录")?
+            .to_path_buf();
+        let resources = exe_dir.join("resources");
+        let sidecar = resources.join("python/python.exe");
+        if !sidecar.is_file() {
+            return Err(format!("安装文件缺失，请修复安装：{}", sidecar.display()));
+        }
+        let weights = resources.join("weights");
+        Ok((sidecar, resources, weights.is_dir().then_some(weights)))
+    }
+}
+
+pub(crate) fn python_tool_command(program: &std::path::Path) -> Command {
+    #[cfg(all(windows, debug_assertions))]
+    let mut cmd = development_venv_command(program).unwrap_or_else(|| Command::new(program));
+    #[cfg(not(all(windows, debug_assertions)))]
+    let mut cmd = Command::new(program);
+    #[cfg(not(debug_assertions))]
+    {
+        cmd.env_remove("PYTHONPATH")
+            .env_remove("PYTHONHOME")
+            .env_remove("__PYVENV_LAUNCHER__");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
 pub fn resolve_sidecar_command(session_id: &str) -> Result<(PathBuf, Vec<String>), String> {
     let data_dir = resolve_data_dir();
     #[cfg(debug_assertions)]
