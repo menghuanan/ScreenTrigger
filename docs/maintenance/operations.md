@@ -1,5 +1,7 @@
 # 维护手册
 
+维护测试沿用[脚本执行与人工复核](../agent/脚本执行与人工复核.md)。故障复现、实际输入、安装恢复、长稳及发布测试均由人启动。下文是脚本准备和现场诊断参考。Agent 从返回结果核对环境、行为和原始记录，整理证据。确需额外人工操作时，提前说明原因和最少步骤，交用户决定。
+
 ## 从问题现场开始
 
 先从主窗查看引擎状态、诊断和 OCR 能力，在设置中记下实际数据目录。记录 Windows build、显示缩放、应用版本或候选 SHA-256、出现问题的步骤、预期和实际结果。用临时数据根复现，保留原始数据。涉及脚本或监控时，记下 execution_id、终态和历史。只在专用前台测试窗口验证实际输入。
@@ -28,6 +30,8 @@ $backupId = Read-Host '输入列表中的备份 ID'
 
 ## 候选包与发布
 
+以下为正式候选流程。日常修改按影响交付用例，不要求每次打包。人启动脚本后，脚本负责安装、操作和采集，人核实结果并发回。Agent 按回执审计，发布签核仍由负责人完成。
+
 1. 按[用户端 Offline 发布配置](../../desktop/ScreenTrigger.User/Properties/PublishProfiles/Offline.pubxml)发布 x64 应用，用[介质脚本](../../tools/packaging/build_offline.py)指定发布输出、精确版本 CRT 及本地依赖。每批使用新 ZIP 文件名。脚本逐项校验发布清单的哈希，再补齐引擎、模型和运行时。
 2. 在本机用同一介质、隔离的安装根/数据根/快捷方式目录走安装、启动、升级和卸载。对已有数据逐项比较目标编号、脚本、资产和设置，用一次性副本验证明确删除路径。核对安装后的入口、模块与进程树、包内 Python、模型、许可、外连观察及缺模型降级。平台结论写明实际系统 build 和显示配置。[安装程序](../../tools/packaging/Install.ps1) · [正式测试矩阵](../agent/验收与测试.md)
 3. 将确认过的真实产物登记在本地账本 `release_artifact`。用包内 Python 运行 [installed_regression](../../tests/acceptance/installed_regression.py) 等安装态用例，另收集真实 UI、安全输入、模型质量、备份恢复、性能与两小时长稳证据。记录机器、数据集、模型、源码与候选哈希、省略场景、复核人。相同样本换包后需要重新验证。
@@ -36,7 +40,6 @@ $backupId = Read-Host '输入列表中的备份 ID'
 ```powershell
 $py = '.\.venv\Scripts\python.exe'
 & $py tools/check_docs.py
-& $py -m unittest discover -s tools/tests -v
 & $py tools/run_acceptance.py catalog
 & $py tools/run_acceptance.py audit --scope baseline
 foreach ($phase in 'P0','P1','P2','P3','release') {
@@ -51,7 +54,8 @@ foreach ($phase in 'P0','P1','P2','P3','release') {
 
 以 `result.json` 的 errors、issues 和 retired_receipts 为起点，按 run_id 和 SHA-256 对照原路径、备份及历史运行目录。2026-11-26 用户授权将清单中缺少 19 个源码版本的 43 份回执登记作废。原件已追回的按哈希验证；作废回执仍保留原件、原用例、关联回归和各次尝试。审计检查原用例及关联回归在当前候选上的新回执。其他缺件仍需逐份追回或另行裁定。
 
-问题修复须重跑原用例及受影响用例，提交当前基线的原始输出和审查意见。规则、账本字段、文档快照以及变更后的失效处理见[检查与闭环](../agent/检查与闭环.md)。
+问题修复后，Agent 将原失败用例及受影响用例交人启动复验，收到结果后核实并提交当前基线的原始输出和审查意见。规则、账本字段、文档快照以及变更后的失效处理见[检查与闭环](../agent/检查与闭环.md)。
+
 ## 自动化扩展便携包
 
 使用仓库 CPython 3.13.14 x64 和现有离线工具链运行以下命令。输出名须为新候选。构建器先按工作区基线逐文件复制并校验源码，再从该副本发布 WinUI、Rust 宿主和 Python 引擎。默认选取目录内的两套 OCR 管线，ORB 使用包内 OpenCV。需要检查某个出厂选择时可重复传入 `--pipeline` 和可信的识别模型 ID。
@@ -62,7 +66,7 @@ $candidate = 'dist/automation-v2/ScreenTrigger-automation-v2-' + (Get-Date -Form
 & .\.venv\Scripts\python.exe tools/packaging/build_portable.py --crt $crt --out $candidate
 ```
 
-完整解压后运行根目录的 `ScreenTrigger.exe`。首次启动检查核心清单，将数据保存在同目录的 `data`。退出后整体移动或复制。旧安装数据和便携版升级的选择、核验及恢复步骤见随包的[便携版使用说明](../../tools/packaging/便携版使用说明.txt)。
+人启动测试脚本后，由脚本完整解压并运行根目录的 `ScreenTrigger.exe`。首次启动检查核心清单，将数据保存在同目录的 `data`。退出后整体移动或复制。旧安装数据和便携版升级的选择、核验及恢复步骤见随包的[便携版使用说明](../../tools/packaging/便携版使用说明.txt)。
 
 标准便携包顶层只交付启动程序、`resources` 和使用说明。入口内嵌 WinUI 激活清单，在同一进程加载 `resources/ui` 中的 .NET、WinUI 和 Rust 宿主。出厂模型放在 `resources/weights`，Python 引擎在 `resources/python`。便携标记与核心哈希清单位于 `resources/manifest`。检验旧包和迁移数据时仍支持原有的平铺布局。
 
@@ -70,4 +74,4 @@ $candidate = 'dist/automation-v2/ScreenTrigger-automation-v2-' + (Get-Date -Form
 
 普通 Win32 编辑框的录制从运行页的“选择应用并在隔离桌面录制”进入。停止窗显示目标线程的输入布局。验英文按键时应同时核对英文布局、IME 状态和控件收到的按下及抬起。普通控件的键状态来自新启动应用的获焦线程；一次按下及抬起若全部落在两次采样之间，草稿可能漏掉这一键。无法判断多个边沿先后时，草稿会显示该动作中止。接入录制协议的控件可以逐条报告物理键消息。
 
-隔离录制启动前，宿主会与同目录的 `recording-desktop-return.exe` 完成握手。宿主异常退出时，这个进程只在本次录制桌面仍可见时恢复原桌面。复核此路径可使用 `tests/acceptance/recording_desktop_exit.py --fault host`，同时核对原桌面自动恢复、目标终止和观察器未实施救援。
+隔离录制启动前，宿主会与同目录的 `recording-desktop-return.exe` 完成握手。宿主异常退出时，这个进程只在本次录制桌面仍可见时恢复原桌面。交人启动的复验脚本可调用 `tests/acceptance/recording_desktop_exit.py --fault host`，同时核对原桌面自动恢复、目标终止和观察器未实施救援。

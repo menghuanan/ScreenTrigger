@@ -18,7 +18,7 @@ internal static class Program
     public static async Task<int> Main(string[] args)
     {
         if (args.Length > 1 && Path.GetFileName(args[0]) == "main.py") return FaultPeer.Run(args);
-        if (args.Length != 2 || args[0] is not ("types" or "config" or "protocol" or "faults" or "points" or "updates" or "assembly")) return 2;
+        if (args.Length != 2 || args[0] is not ("types" or "config" or "protocol" or "faults" or "points" or "updates" or "assembly" or "execution")) return 2;
         output = Path.GetFullPath(args[1]);
         if (Directory.Exists(output)) throw new IOException("证据目录已存在。");
         Directory.CreateDirectory(output);
@@ -26,6 +26,12 @@ internal static class Program
         cases = source.RootElement.GetProperty("cases");
         if (args[0] == "types") await TypeCases();
         if (args[0] == "updates") await ReleaseCases();
+        if (args[0] == "execution")
+        {
+            await Check("051/stop-selected-and-all", ExecutionCases.Stop);
+            foreach (var kind in new[] { "script", "monitor" })
+                await Check($"053/{kind}/late-response", () => ExecutionCases.Late(kind));
+        }
         if (args[0] == "assembly") await AssemblyCases();
         if (args[0] == "points")
         {

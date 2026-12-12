@@ -5,6 +5,7 @@
 | 当下的问题 | 入口 |
 |---|---|
 | 项目离交付还差什么，如何修、如何测、约需多久？ | [实现审查与剩余工期](maintenance/implementation-review.md) |
+| 开发后由谁启动测试，怎样返回结果？ | [脚本执行与人工复核](agent/脚本执行与人工复核.md) · [整改路线图](maintenance/roadmap.md) |
 | 在哪里增加功能、怎样用当前面板验证？ | [开发规范与本机命令](maintenance/development.md) |
 | 一个 UI 操作如何走到 Rust、Python、Lua 和磁盘？ | [技术架构与模块所有权](maintenance/architecture.md) |
 | 怎样诊断现场问题、恢复备份、构造候选和判定发布？ | [维护手册](maintenance/operations.md) |

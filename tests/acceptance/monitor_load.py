@@ -43,8 +43,12 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("output", type=Path)
     p.add_argument("--soak-seconds", type=int, default=7200)
-    p.add_argument("--smoke", action="store_true")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--smoke", action="store_true")
+    mode.add_argument("--rates-only", action="store_true", help="Four rates only, no long-term RSS claim")
     args = p.parse_args()
+    if args.soak_seconds <= 0:
+        p.error("Use --rates-only to omit the soak phase")
     args.output.mkdir(exist_ok=False)
     installed = resources()
     os.environ.update(ST_OCR_MODELS_DIR=str(installed / "weights"), PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK="True",
@@ -77,7 +81,9 @@ def main():
         evaluator_factory=lambda reg:ConditionTreeEvaluator(registry=reg,target_image_resolver=resolver))
     capture = CaptureService(port,port,None,store)
     proc = psutil.Process()
-    runs = [(5,3)] if args.smoke else [(1,600),(5,20),(10,20),(30,20),(1,args.soak_seconds)]
+    runs = [(5,3)] if args.smoke else [(1,600),(5,20),(10,20),(30,20)]
+    if not (args.smoke or args.rates_only):
+        runs.append((1,args.soak_seconds))
     failed = threading.Event()
     totals = {"ticks":0,"actions":0,"heap":0,"failures":0}
     original_close = LuaVm.close

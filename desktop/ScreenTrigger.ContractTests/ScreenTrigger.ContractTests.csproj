@@ -12,6 +12,9 @@
     <Compile Include="../ScreenTrigger.User/RecordingFields.cs" Link="RecordingFields.cs" />
     <Compile Include="../ScreenTrigger.User/LuaSyntax.cs" Link="LuaSyntax.cs" />
     <Compile Include="../ScreenTrigger.User/ActionPolicyCodec.cs" Link="ActionPolicyCodec.cs" />
+    <Compile Include="../ScreenTrigger.User/ExecutionHub.cs" Link="ExecutionHub.cs" />
+    <Compile Include="../ScreenTrigger.User/ScriptRow.cs" Link="ScriptRow.cs" />
+    <Compile Include="../ScreenTrigger/Status/RunFeedback.cs" Link="RunFeedback.cs" />
     <Compile Include="../ScreenTrigger.User/ScriptAssembly.cs" Link="ScriptAssembly.cs" />
   </ItemGroup>
   <Import Project="..\NativeHost.targets" />
