@@ -1,9 +1,7 @@
 using System.Text.Json;
-using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Controls;
 using ScreenTrigger.Contracts;
 using ScreenTrigger.Host;
-using ScreenTrigger.Status;
+using ScreenTrigger.User.Status;
 
 namespace ScreenTrigger.User;
 
@@ -528,31 +526,6 @@ internal sealed class ExecutionHub(UserSession session)
         SelectedId = null;
         LastTerminal = null;
         Changed?.Invoke();
-    }
-
-    internal async Task<bool> EnsureOcrModelIfNeededAsync(XamlRoot xamlRoot, string source, bool alwaysCheck = false)
-    {
-        var usage = ScriptAssembly.OcrUsage(source);
-        if (!alwaysCheck && !usage.NeedsModel) return true;
-        var cfg = await session.Host!.GetConfigAsync();
-        if (cfg.Recognition.OcrModelId != null) return true;
-        return await ChooseOcrModelAsync(xamlRoot, cfg.Revision);
-    }
-
-    internal async Task<bool> ChooseOcrModelAsync(XamlRoot xamlRoot, long revision)
-    {
-        var models = (await session.Call("list_ocr_models", new { })).GetProperty("pipelines");
-        var choices = models.EnumerateArray()
-            .Where(row => row.GetProperty("state").GetString() is "installed" or "loading" or "ready")
-            .Select(row => new CatalogItem(row.GetProperty("model_id").GetString(),
-                $"{string.Join(" / ", row.GetProperty("languages").EnumerateArray())}　·　{row.GetProperty("model_id").GetString()}")).ToList();
-        if (choices.Count == 0) throw new InvalidOperationException("请先在「设置」的离线 OCR 模型库中导入模型。");
-        var picker = new ComboBox { Header = "默认识别模型", ItemsSource = choices, SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch };
-        var dialog = new ContentDialog { XamlRoot = xamlRoot, Title = "选择 OCR 模型", Content = picker,
-            PrimaryButtonText = "保存并继续", CloseButtonText = "取消" };
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary || picker.SelectedItem is not CatalogItem model) return false;
-        await session.Host!.UpdateConfigAsync(revision, JsonSerializer.SerializeToElement(new { recognition = new { ocr_model_id = model.Id } }));
-        return true;
     }
 
     internal static JsonElement ParseJsonObject(string? raw, string label)

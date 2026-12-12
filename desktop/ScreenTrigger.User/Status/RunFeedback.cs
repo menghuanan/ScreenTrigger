@@ -1,6 +1,6 @@
 using System.Text.Json;
 
-namespace ScreenTrigger.Status;
+namespace ScreenTrigger.User.Status;
 
 internal static class RunFeedback
 {

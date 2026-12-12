@@ -65,7 +65,7 @@ JOBS = {
     "models": Job("便携包模型组合、损坏及恢复", "可能超过 10 分钟，预留 90 分钟", 5400, False, AUTOMATION),
     "load": Job("安装态四档资源采样", "至少 11 分钟", 1500, False, FIRST),
     "soak": Job("安装态四档采样及两小时引擎长稳", "至少 131 分钟", 9000, False, FIRST),
-    "desktop-soak": Job("安装态桌面长稳", "至少 120 分钟", 8400, True, FIRST),
+    "desktop-soak": Job("便携用户端桌面长稳", "至少 120 分钟", 8400, True, AUTOMATION),
     "ocr": Job("安装态四语及补充 OCR 样本", "可能超过 10 分钟，预留 1 小时", 4200, False, FIRST),
     "reuse": Job("真实 HWND 复用及失效拒绝", "约 10 分钟", 900, True, FIRST),
 }
@@ -164,9 +164,13 @@ def commands(name, out, work, archive=None, installed=None, display=None, items=
     elif name in ("quick-rates", "rates"):
         yield [*PY, "tools/probes/windows/p2/monitor_rates.py", out / "rates",
                *(["--short"] if name == "quick-rates" else [])]
-    elif name == "portable-shell":
+    elif name in ("portable-shell", "desktop-soak"):
         app = work / "app"
         yield [*PY, SUITE / "portable_media.py", "extract", archive, app, "--report", out / "media.json"]
+        if name == "desktop-soak":
+            yield [*PS, SUITE / "desktop_soak.ps1", "-Executable", app / "ScreenTrigger.exe",
+                   "-OutputDirectory", out / "desktop", "-Seconds", "7200"]
+            return
         yield [*PS, SUITE / "user_shell.ps1", "-Exe", app / "ScreenTrigger.exe", "-Output", out / "window",
                "-PortableReview"]
     elif name == "user-shell":
@@ -204,9 +208,6 @@ def commands(name, out, work, archive=None, installed=None, display=None, items=
             yield [*PY, SUITE / "installed_host.py", installed, fixture]
             yield [fixture / "window-fixture.exe", "-I", "-B", "-X", "utf8",
                    SUITE / "window_handle_reuse.py", out / "reuse"]
-        elif name == "desktop-soak":
-            yield [*PS, SUITE / "desktop_soak.ps1", "-Executable", installed / "ScreenTrigger.exe",
-                   "-OutputDirectory", out / "desktop", "-Seconds", "7200"]
         else:
             if name == "ocr":
                 yield [installed / "resources/python/python.exe", "-I", "-B", "-X", "utf8",
@@ -334,7 +335,7 @@ class Batch:
                 raise Blocked("需要 Windows 解锁且位于默认桌面")
             try:
                 self.invoke(command, out, max(1, deadline - time.monotonic()), env)
-                if name == "portable-shell" and index == 0:
+                if name in ("portable-shell", "desktop-soak") and index == 0:
                     media = gate.load(out / "media.json")
                     if media["zip_sha256"] != self.report["artifacts"][AUTOMATION]["sha256"]:
                         raise Blocked("解压介质与账本哈希不符，未启动应用")

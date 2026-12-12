@@ -1,6 +1,6 @@
 using System.Runtime.InteropServices;
 
-namespace ScreenTrigger.Import;
+namespace ScreenTrigger.User.Import;
 
 internal static class TextOutputPicker
 {

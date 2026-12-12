@@ -8,12 +8,12 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using System.Diagnostics;
 using System.Runtime.InteropServices.WindowsRuntime;
 using ScreenTrigger.Host;
-using ScreenTrigger.Import;
+using ScreenTrigger.User.Import;
 using Windows.Foundation;
 using Windows.Graphics;
 using WinRT.Interop;
 
-namespace ScreenTrigger.Selection;
+namespace ScreenTrigger.User.Selection;
 
 public sealed partial class OverlayWindow : Window
 {

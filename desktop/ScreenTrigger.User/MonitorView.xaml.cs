@@ -150,7 +150,7 @@ public sealed partial class MonitorView : UserControl
         if (OutputBox.ExplicitModeSelected || OutputBox.PathFor("monitor") != null)
         {
             bool needsOcrModel = target.Document.TryGetProperty("conditions", out var conds) && ContainsOcrCondition(conds);
-            if (needsOcrModel && !await hub.EnsureOcrModelIfNeededAsync(XamlRoot, "", alwaysCheck: true))
+            if (needsOcrModel && !await OcrModelDialog.EnsureAsync(session, XamlRoot))
             {
                 MonitorStatus.Text = "已取消选择 OCR 模型。";
                 return null;

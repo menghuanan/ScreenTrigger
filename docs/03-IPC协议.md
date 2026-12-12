@@ -157,7 +157,7 @@ OCR|state=<..>|code=<..|->|models=<csv|->|verified=<csv|->|unverified=<csv|->|mo
 - `models_dir`/`library`：数据根模型目录与权重库根**绝对路径**（可审计的装配来源）；空值占位 `-`；
 - `detail`：人类可读说明（如"未安装 paddleocr（须在探针 venv 运行）"）；字段值内的 `|` 替换为 `/` 以保证可解析。
 
-WinUI 能力面板按此展示真实覆盖；解析失败时必须**回退原样文本**，不得虚构可用（`available` 的功能才可显示可用）。该约定**不引入结构化字段**，仅约束 `reason` 字符串内容。
+「设置」页的引擎能力列表按此展示真实覆盖；解析失败时必须**回退原样文本**，不得虚构可用（`available` 的功能才可显示可用）。该约定**不引入结构化字段**，仅约束 `reason` 字符串内容。
 
 ### 运行与调试
 
@@ -225,13 +225,13 @@ P3 新增上述四条备份命令（当时公开目录 69 条），自动化扩�
 
 ## 已移除的原稿歧义
 
-不保留无 ID 同步请求、EVENT 前缀、路径调用脚本、`normal` 与 `run_once` 双枚举、可写 evaluate_expression、裸 UI 输入命令或三份错误码表。前端迁移沿用现有协议、数据版本和 Lua 脚本契约。升级测试应从既有数据根加载目标、脚本、图片与配置。
+不保留无 ID 同步请求、EVENT 前缀、路径调用脚本、`normal` 与 `run_once` 双枚举、可写 evaluate_expression、裸 UI 输入命令或三份错误码表。用户端沿用现有协议、数据版本和 Lua 脚本契约。升级测试应从既有数据根加载目标、脚本、图片与配置。
 
 ## P0 原生客户端
 
-每个 WinUI 应用共用一个 HostClient。BeginRequest 返回会话、请求 ID 和完成任务，查询及取消沿用原会话。原生 ABI 在同一把锁内检查会话并取得对应路由。普通请求最多 32 个在途，控制请求和停止命令各有独立容量。Rust 的单写线程可在命名管道上等待，停止输入与关闭进程树可同时执行。
+用户端各页面共用一个 HostClient。BeginRequest 返回会话、请求 ID 和完成任务，查询及取消沿用原会话。原生 ABI 在同一把锁内检查会话并取得对应路由。普通请求最多 32 个在途，控制请求和停止命令各有独立容量。Rust 的单写线程可在命名管道上等待，停止输入与关闭进程树可同时执行。
 
-两个窗口通过同一 DispatcherQueue 收取事件。关闭副窗会退订并丢弃仍在等待的界面更新。遇到序号缺口，客户端重读配置、分页目标列表及已知在运行的执行状态。结束的执行不会因迟来的状态通知重新出现。GetConfigAsync、UpdateConfigAsync、ResetConfigAsync 返回已解包的 ConfigDocument。更新和重置传原修订号，错误保留 code、message、details、retryable。
+主窗通过 DispatcherQueue 收取宿主事件，页面解绑后丢弃迟到的界面更新。关闭框选覆盖层时恢复主窗并保留宿主会话。遇到序号缺口，客户端重读配置、分页目标列表及已知在运行的执行状态。结束的执行不会因迟来的状态通知重新出现。GetConfigAsync、UpdateConfigAsync、ResetConfigAsync 返回已解包的 ConfigDocument。更新和重置传原修订号，错误保留 code、message、details、retryable。
 
 P2 扩展两个历史命令，公开目录共 64 条。get_execution_logs 可读取保留执行的日志分卷；当前会话内仍可查询内存摘要。日志页遇到消息字节上限时附 truncated=true 和 next_offset。清除活动执行的日志返回 INVALID_STATE。日志盘写入失败通过 system_error 披露，普通日志仍由用户主动查询。
 

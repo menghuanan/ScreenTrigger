@@ -1,20 +1,21 @@
-param([Parameter(Mandatory)][string]$Executable,[Parameter(Mandatory)][string]$OutputDirectory,
+﻿param([Parameter(Mandatory)][string]$Executable,[Parameter(Mandatory)][string]$OutputDirectory,
     [int]$Seconds=7200)
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 $folder=(New-Item -ItemType Directory -Path $OutputDirectory -ErrorAction Stop).FullName
-$env:SIDECAR_DATA_DIR=Join-Path $folder 'data'
 $exe=(Resolve-Path -LiteralPath $Executable).Path
+$dataRoot=Join-Path (Split-Path $exe -Parent) 'data'
+if (Test-Path -LiteralPath $dataRoot) {throw 'A freshly extracted portable folder is required'}
 $python=Join-Path (Split-Path $exe -Parent) 'resources/python/python.exe'
 $seed=@'
 import sys
 from backend.main import SidecarArgs,build_catalog_services
 from backend.image.store import SessionImageStore
-repo,targets,scripts=build_catalog_services(SidecarArgs("soak-seed",data_dir=sys.argv[1]),SessionImageStore("soak-seed"))
-scripts.save_script("Windows 长稳","local n=0\nwhile true do\n local t={}\n for i=1,128 do t[i]=string.rep('r',256) end\n n=n+#t\n wait(0.25)\nend",[])
+repo,targets,scripts=build_catalog_services(SidecarArgs('soak-seed',data_dir=sys.argv[1]),SessionImageStore('soak-seed'))
+scripts.save_script('Windows 长稳','local n=0\nwhile true do\n local t={}\n for i=1,128 do t[i]=string.rep(\'r\',256) end\n n=n+#t\n wait(0.25)\nend',[])
 repo.close()
 '@
-& $python -I -B -X utf8 -c $seed $env:SIDECAR_DATA_DIR
+& $python -I -B -X utf8 -c $seed $dataRoot
 if ($LASTEXITCODE) {throw 'Cannot seed isolated catalog'}
 Add-Type -TypeDefinition @'
 using System;
@@ -52,14 +53,17 @@ $app=Start-Process -FilePath $exe -WindowStyle Hidden -PassThru -RedirectStandar
 try {
     $handle=Await {$app.Refresh(); if ($app.MainWindowHandle -ne [IntPtr]::Zero) {$app.MainWindowHandle}} 'main window'
     $main=$ae::FromHandle($handle)
-    $null=Await { $c=Find-Own StopEngine; if ($c.Current.IsEnabled) {$c} } 'engine'
-    $nav=Find-Own NavRun
-    if (!$nav -or $nav.Current.IsOffscreen) { Invoke-Own TopNavOverflowButton; $nav=Find-Own NavRun }
-    $select=$null
-    if ($nav.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern,[ref]$select)) {$select.Select()}
-    else {$nav.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()}
-    Invoke-Own ExecuteScript
-    $status=Await {$t=(Find-Own RunStatus).Current.Name; if ($t -match '运行中') {$t}} 'active Lua script'
+    $null=Await {
+        $picker=Find-Own WorkScript
+        if (!$picker -or !(Find-Own StartWork).Current.IsEnabled) {return}
+        $selected=$picker.GetCurrentPattern([Windows.Automation.SelectionPattern]::Pattern).Current.GetSelection()
+        $selected.Count -eq 1 -and $selected[0].Current.Name -eq 'Windows 长稳'
+    } 'isolated work script'
+    Invoke-Own StartWork
+    $status=Await {
+        $t=(Find-Own WorkStatus).Current.Name
+        if ($t -match '运行中' -and (Find-Own StartWork).Current.Name -eq '停止') {$t}
+    } 'active Lua script'
     [SoakWindow]::ShowWindow($handle,6) | Out-Null
     $writer=[IO.StreamWriter]::new((Join-Path $folder 'processes.jsonl'),$false,[Text.UTF8Encoding]::new($false))
     $watch=[Diagnostics.Stopwatch]::StartNew()
@@ -81,15 +85,16 @@ try {
         }
     } finally {$writer.Dispose()}
     [SoakWindow]::ShowWindow($handle,9) | Out-Null
-    $before=(Find-Own RunStatus).Current.Name
+    $before=(Find-Own WorkStatus).Current.Name
     if ($before -notmatch '运行中') {throw "Unexpected terminal before stop: $before"}
-    Invoke-Own StopExecution
-    $terminal=Await {$t=(Find-Own RunStatus).Current.Name;if ($t -match '已取消') {$t}} 'cancelled'
+    if ((Find-Own StartWork).Current.Name -ne '停止') {throw 'Stop is unavailable'}
+    Invoke-Own StartWork
+    $terminal=Await {$t=(Find-Own WorkStatus).Current.Name;if ($t -match '已停止') {$t}} 'cancelled'
     $main.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close()
     if (!$app.WaitForExit(15000) -or $app.ExitCode) {throw 'Unclean WinUI exit'}
     $measure=@(Get-Content -Encoding UTF8 -LiteralPath (Join-Path $folder 'processes.jsonl') | ForEach-Object {$_|ConvertFrom-Json})
     $result=[ordered]@{requested_s=$Seconds;observed_s=$watch.Elapsed.TotalSeconds;samples=$measure.Count;status=$status;beforeStop=$before;terminal=$terminal;exit=$app.ExitCode}
-    $histories=@(Get-ChildItem -LiteralPath (Join-Path $env:SIDECAR_DATA_DIR 'history') -File -Filter '*.json')
+    $histories=@(Get-ChildItem -LiteralPath (Join-Path $dataRoot 'history') -File -Filter '*.json')
     if ($histories.Count -ne 1) {throw 'Expected exactly one root execution in isolated history'}
     $history=Get-Content -Encoding utf8 -Raw -LiteralPath $histories[0].FullName | ConvertFrom-Json
     $events=@(Get-Content -Encoding utf8 -LiteralPath ([IO.Path]::ChangeExtension($histories[0].FullName,'jsonl')) |

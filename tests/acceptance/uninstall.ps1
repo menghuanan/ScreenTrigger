@@ -13,7 +13,7 @@ $env:LOCALAPPDATA=$work
 $program=Join-Path $work 'program'
 $menu=Join-Path $work 'menu'
 $data=Join-Path $work 'ScreenTrigger'
-& .venv/Scripts/python.exe -X utf8 (Join-Path $repo 'tools/probes/windows/p2/seed.py') $data
+& (Join-Path $repo '.venv/Scripts/python.exe') -B -X utf8 (Join-Path $PSScriptRoot 'uninstall_catalog.py') $data
 if ($LASTEXITCODE) { throw 'Create isolated fixture failed' }
 $before=@(Get-ChildItem -File -Recurse -LiteralPath $data | Get-FileHash | Select-Object Path,Hash)
 $results=[ordered]@{}

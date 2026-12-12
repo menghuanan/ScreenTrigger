@@ -18,9 +18,8 @@ from PIL import Image, ImageGrab, ImageWin
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/probes/windows"))
 import common
-from input_probe import unicode_char_events
+from input_probe import INPUT, unicode_char_events
 from verify_p1_runtime import Fault, Host, wait
-from verify_selection import send
 
 user = common.user32
 X, Y, W, H = 210, 190, 300, 160
@@ -202,7 +201,9 @@ def exercise(out,dll):
         def fg_key(char):
             assert user.GetForegroundWindow()==front and rpc("front","view")["focus"]==front_edit
             assert not any(user.GetAsyncKeyState(k)&0x8000 for k in (0x10,0x11,0x12,ord(char.upper())))
-            send(unicode_char_events(char))
+            events = unicode_char_events(char)
+            if user.SendInput(len(events), (INPUT * len(events))(*events), ct.sizeof(INPUT)) != len(events):
+                raise RuntimeError("Incomplete foreground key input")
         def shot(label):
             assert user.GetForegroundWindow()==front
             image=host.request("capture_window",**scope)

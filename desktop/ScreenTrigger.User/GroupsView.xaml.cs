@@ -2,7 +2,7 @@ using System.Text.Json;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media.Imaging;
-using ScreenTrigger.Import;
+using ScreenTrigger.User.Import;
 
 namespace ScreenTrigger.User;
 

@@ -99,7 +99,7 @@ def build(root):
     add("TASK-030", "CATALOG", "显式选版得到本表的任务、测试及硬依赖，账本、候选包和报告各自归属对应版本；验证首版默认命令。")
     add("TASK-030", "ISOLATION", "缺本卡证据、引用旧包回执及沿用旧问题处置或豁免均不能通过新版单卡；保留负向实测。")
     add("TASK-030", "FIXTURES", "生成可溯源的 RC16 旧 Lua、旧配置、安装版数据副本和可运行的专窗测试入口。")
-    add("TASK-030", "RC16", "对保留的原源码与原包重新执行旧版 release 审计，核对 RC16 源码基线、包 SHA-256 和全部 29 卡签核。")
+    add("TASK-030", "RC16", "核验 RC16 源码基线、包 SHA-256 和全部 29 卡签核的原始凭证，缺件时保持阻塞。")
     add("TASK-030", "HANDOFF", "开发手册给出可运行的新版 baseline、单卡、测试组、release 命令。核对文档检查、工具回归、基线既有问题和原始记录。")
     for tid, item in tasks.items():
         if tid == "TASK-030":

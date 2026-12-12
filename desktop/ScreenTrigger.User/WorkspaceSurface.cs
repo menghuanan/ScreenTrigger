@@ -1,8 +1,8 @@
 using System.Text.Json;
 using Microsoft.UI.Xaml;
 using ScreenTrigger.Host;
-using ScreenTrigger.Import;
-using ScreenTrigger.Selection;
+using ScreenTrigger.User.Import;
+using ScreenTrigger.User.Selection;
 using Windows.Graphics;
 using WinRT.Interop;
 

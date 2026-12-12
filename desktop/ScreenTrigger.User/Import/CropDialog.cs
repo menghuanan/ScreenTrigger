@@ -8,7 +8,7 @@ using Microsoft.UI.Xaml.Shapes;
 using ScreenTrigger.Contracts;
 using Windows.Foundation;
 
-namespace ScreenTrigger.Import;
+namespace ScreenTrigger.User.Import;
 
 internal sealed class CropDialog : ContentDialog
 {

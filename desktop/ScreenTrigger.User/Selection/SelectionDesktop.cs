@@ -2,7 +2,7 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using Windows.Graphics;
 
-namespace ScreenTrigger.Selection;
+namespace ScreenTrigger.User.Selection;
 
 internal static class SelectionDesktop
 {

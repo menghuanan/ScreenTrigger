@@ -16,4 +16,4 @@ ScreenTrigger 是 Windows x64 上的本地视觉自动化工具。用户通过�
 
 源码开发和便携发行使用同一个 WinUI 3 用户端。便携构建从[用户端工程](desktop/ScreenTrigger.User/ScreenTrigger.User.csproj)的发布清单取文件。[打包命令](docs/maintenance/operations.md)
 
-按主题查找[完整文档目录](docs/README.md)。早期设计、迁移计划和原始稿集中在[历史归档](docs/archive/README.md)。
+按主题查找[完整文档目录](docs/README.md)。早期设计、阶段排期和原始稿集中在[历史归档](docs/archive/README.md)。

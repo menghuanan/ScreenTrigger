@@ -18,8 +18,6 @@ from run_acceptance import spec_hash
 
 
 VERSION = "automation-v2"
-RC16 = ROOT / "dist/p3/ScreenTrigger-x64-rc16.zip"
-RC16_SHA256 = "2654243c6cb4d0f9c89b1fd609d1e7e6d94829259dda932abd4ca99c71ad0a10"
 
 
 def read(path):
@@ -189,16 +187,14 @@ class AutomationVersionTests(unittest.TestCase):
         self.assertEqual(result["checks"][new_check]["status"], "PASS")
         self.assertNotEqual(result["tasks"]["TASK-030"]["acceptance"], "VERIFIED")
 
-    @unittest.skipUnless(RC16.is_file(), "Requires the original local RC16 distribution.")
-    def test_renamed_original_package_rejected_by_contents(self):
-        # The old file is read-only input. Copy it to a legal *new* name to test
-        # content ownership independently of the normal filename rejection.
+    def test_original_digest_rejected_even_with_new_name(self):
+        from acceptance_version import AUTOMATION, RC16_SHA256, candidate_ref
+
         path = self.root / "dist" / VERSION / "ScreenTrigger-automation-v2-run01.zip"
         path.parent.mkdir(parents=True)
-        shutil.copyfile(RC16, path)
-        with path.open("rb") as stream:
-            file_hash = hashlib.file_digest(stream, "sha256").hexdigest()
-        self.assertEqual(file_hash, RC16_SHA256)
+        file_hash = RC16_SHA256
+        self.assertFalse(candidate_ref(self.root, AUTOMATION,
+                                       {"path": path.relative_to(self.root).as_posix(), "sha256": file_hash}))
         ledger = read(self.ledger)
         ref = {"path": path.relative_to(self.root).as_posix(), "sha256": file_hash}
         ledger["release_artifact"] = ref

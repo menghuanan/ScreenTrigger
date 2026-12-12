@@ -5,11 +5,11 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Automation;
 using ScreenTrigger.Host;
 
-namespace ScreenTrigger.Settings;
+namespace ScreenTrigger.User.Settings;
 
-public sealed partial class SettingsPage : UserControl, IWorkspaceDraft
+public sealed partial class SettingsPage : UserControl
 {
-    private readonly WorkspaceCommands commands;
+    private readonly SettingsCommands commands;
     private readonly Action<JsonElement> applyDisplayConfig;
     private readonly JsonElement definitions;
     private readonly List<(string[] Path, Func<JsonNode?> Read, JsonNode? Default)> fields = [];
@@ -215,12 +215,11 @@ public sealed partial class SettingsPage : UserControl, IWorkspaceDraft
     }
 
     private JsonNode? Original(string[] path) => path.Aggregate((JsonNode?)config,(node,key)=>node?[key]);
-    private bool HasChanges => config != null && fields.Any(f => !JsonNode.DeepEquals(Original(f.Path), f.Read()));
-    bool IWorkspaceDraft.HasChanges => HasChanges;
-    Task IWorkspaceDraft.WhenIdle => commands.WhenIdle;
-    Task<bool> IWorkspaceDraft.ResolveChanges() => commands.Guard(CanReplace);
+    internal bool HasChanges => config != null && fields.Any(f => !JsonNode.DeepEquals(Original(f.Path), f.Read()));
+    internal Task WhenIdle => commands.WhenIdle;
+    internal Task<bool> ResolveChanges() => commands.Guard(CanReplace);
     private Task<bool> CanReplace() => HasChanges
-        ? commands.ResolveDraft("设置", SaveDraft, RestoreDraft) : Task.FromResult(true);
+        ? commands.ResolveDraft(SaveDraft, RestoreDraft) : Task.FromResult(true);
     private void RestoreDraft()
     {
         if (config != null) Display(JsonSerializer.SerializeToElement(config));

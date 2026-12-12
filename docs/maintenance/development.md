@@ -40,9 +40,7 @@ $py = '.\.venv\Scripts\python.exe'
 
 Agent 读取结果，可用 `template --version automation-v2 --check TASK-030.CATALOG` 准备草稿，按[证据和问题闭环约定](../agent/检查与闭环.md)核对预期、实际、环境、哈希与审查，再用 `submit --version automation-v2 <草稿路径>` 提交。以上入口均为 `tools/run_acceptance.py`。回执进入同版本的 `evidence/`，审计保存在 `audits/<运行号>/`。正式验收前将受影响项及失效的前置卡列给人复验，保留历次尝试。
 
-将新版候选归档为 `dist/automation-v2/ScreenTrigger-automation-v2-<候选号>.zip`。逐包计算 SHA-256，将根目录相对路径与哈希填入新版账本的 `release_artifact`，包级回执使用同一引用。变更候选后复验。用 RC16 原审计的源码清单、原回执及原包在隔离目录复演首版 release，保存此次复演的原始输出作为 TASK-030 的兼容性对照。
-
-保有原签核材料时，由人启动 `& $py tools/replay_rc16.py`，按源码哈希恢复 RC16，在副本内调用原审计器。终端打印本次复演目录，其中 `replay.json` 给出签核差异，`fixtures.json` 列出旧数据文件、Lua、配置及专窗探针的运行命令。
+将新版候选归档为 `dist/automation-v2/ScreenTrigger-automation-v2-<候选号>.zip`。逐包计算 SHA-256，将根目录相对路径与哈希填入新版账本的 `release_artifact`，包级回执使用同一引用。变更候选后复验。历史签核材料缺失时，TASK-030 的签核核对保持阻塞。数据兼容性使用独立的 Lua、配置和安装数据样本验证，单独记录来源和哈希。
 
 ## 便携包启动性能复验
 

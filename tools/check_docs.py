@@ -102,8 +102,9 @@ def validate(root=ROOT, version=FIRST):
     manifest = root / "docs/archive/v1/manifest.json"
     try:
         archived = json.loads(manifest.read_text(encoding="utf-8-sig"))
-        if len(archived) != 11:
-            errors.append("Archive manifest must preserve all 11 original documents")
+        if len(archived) != 2 or {item["path"] for item in archived} != {
+                "docs/04-Lua脚本API.md", "docs/06-边界条件与约束.md"}:
+            errors.append("Archive manifest must preserve the Lua API and boundary specifications")
         for entry in archived:
             p = (manifest.parent / entry["path"]).resolve()
             if not p.is_relative_to(manifest.parent.resolve()) or not p.is_file() or digest(p) != entry["sha256"].lower():

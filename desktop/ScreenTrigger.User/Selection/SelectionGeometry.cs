@@ -2,7 +2,7 @@ using Windows.Foundation;
 using Windows.Graphics;
 using Microsoft.UI.Windowing;
 
-namespace ScreenTrigger.Selection;
+namespace ScreenTrigger.User.Selection;
 
 internal static class SelectionGeometry
 {

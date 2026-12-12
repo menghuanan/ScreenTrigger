@@ -25,7 +25,7 @@ SKIP = {"reports", ".git", ".venv", "node_modules", "__pycache__", ".pytest_cach
 RESULTS = {"PASS", "FAIL", "BLOCKED", "NOT_RUN", "N/A"}
 ARCHIVED_DESIGNS = {
     "00-项目概览.md", "01-模块拆分.md", "05-功能流程图.md", "07-实现细节清单.md",
-    "开发指南.md", "winui3-migration.md", "agent/阶段任务.md", "agent/deferred-testing.md",
+    "开发指南.md", "agent/阶段任务.md", "agent/deferred-testing.md",
 }
 
 
@@ -132,7 +132,7 @@ def verify_run_evidence(root, ref, source_files, archived_files=None):
         return False
     # Both the historical manifest and receipt must independently identify the same file.
     if (archived_files and isinstance(name, str) and archived_files.get(name) == sha
-            and name.startswith(("src/", "src-tauri/", "backend/", "desktop/", "native/", "models/",
+            and name.startswith(("backend/", "desktop/", "native/", "models/",
                                  "manifest/", "tools/", "schema/", "tests/", "docs/"))
             and not name.startswith("docs/archive/") and name != STATE):
         if verify_file(root, {"path": f"reports/raw/history-source-sha256/{sha}", "sha256": sha}):
@@ -277,7 +277,7 @@ def matches_retired_receipt(root, path, record, item, sources, archived):
     refs = record.get("evidence", [])
     # Raw output, archives, user authorizations and package files must still verify.
     if not allowed <= {(r["path"], r["sha256"]) for r in refs} or any(
-            not name.startswith(("backend/", "docs/", "schema/", "src/", "src-tauri/")) or
+            not name.startswith(("backend/", "docs/", "schema/")) or
             name.startswith("docs/archive/") or name == STATE for name, _ in allowed):
         return False
     return all((r["path"], r["sha256"]) in allowed or verify_run_evidence(root, r, sources, archived)

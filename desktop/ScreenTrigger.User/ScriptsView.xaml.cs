@@ -730,7 +730,7 @@ public sealed partial class ScriptsView : UserControl
         if (editing == null || IsEditorDirty()) await SaveDraft();
         if (editing == null) return;
         string source = LuaText;
-        if (hub != null && !await hub.EnsureOcrModelIfNeededAsync(XamlRoot, source))
+        if (hub != null && !await OcrModelDialog.EnsureAsync(session, XamlRoot, source))
         {
             DebugFeedback.Text = "已取消选择 OCR 模型。";
             return;

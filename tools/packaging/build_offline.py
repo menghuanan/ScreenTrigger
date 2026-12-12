@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-from portable_layout import CORE, MARKER, METADATA, UI
+from portable_layout import CORE, MARKER, METADATA, UI, check_ui_file, verify_user_app
 from portable_payload import prune_wheels, stage_ui, unused_cpython
 from portable_pri import makepri_tool
 
@@ -45,15 +45,18 @@ def user_publish_files(ui):
         if path.suffix.lower() == ".pdb":
             continue
         key = path.as_posix().lower()
-        if ("devpanel" in key or "contracttests" in key or "selectionprobe" in key or
-                (path.suffix.lower() == ".xbf" and key not in allowed_pages)):
-            raise ValueError(f"Development UI in user publish: {relative}")
+        check_ui_file(path, publish=True)
+        if key in selected or (path.suffix.lower() == ".xbf" and key not in allowed_pages):
+            raise ValueError(f"Duplicate or unexpected user publish file: {relative}")
         if digest(ui / path) != sha.lower():
             raise ValueError(f"User publish file changed: {relative}")
         selected[key] = path
     # The Release XAML compiler embeds the pages in ScreenTrigger.pri.
-    if not {"screentrigger.exe", "screentrigger.dll", "screentrigger.client.dll", "screentrigger.pri"} <= selected.keys():
+    required = {"screentrigger.exe", "screentrigger.dll", "screentrigger.client.dll", "screentrigger.pri",
+                "screentrigger.deps.json", "screentrigger.runtimeconfig.json"}
+    if not required <= selected.keys():
         raise ValueError("Incomplete ScreenTrigger.User publish")
+    verify_user_app(ui)
     return selected.values()
 
 
@@ -168,7 +171,7 @@ def prepare_engine(stage, args, pipelines=None):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--ui", type=Path, default=ROOT / "dist/p3/ui")
+    p.add_argument("--ui", type=Path, default=ROOT / "dist/user-ui/publish")
     p.add_argument("--cpython", type=Path, default=TOOLCHAIN / "python.3.13.14.nupkg")
     p.add_argument("--wheels", type=Path, default=TOOLCHAIN / "wheels")
     p.add_argument("--models", type=Path, default=TOOLCHAIN / "models")

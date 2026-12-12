@@ -124,38 +124,5 @@ namespace ScreenTrigger.User
             var status = !Stops.Contains(id) ? "running" : id == "ended" ? "completed" : "cancelled";
             return Json(new { state = new { execution_id = id, status, kind } });
         }
-
-        internal Task<ConfigDocument> GetConfigAsync() => throw new NotSupportedException();
-        internal Task UpdateConfigAsync(long revision, JsonElement changes) => throw new NotSupportedException();
-    }
-
-    internal record CatalogItem(string? Id, string Label);
-}
-
-// Compile the unused model chooser on the headless contract target. It must never show UI here.
-namespace Microsoft.UI.Xaml
-{
-    internal class XamlRoot { }
-    internal enum HorizontalAlignment { Stretch }
-}
-namespace Microsoft.UI.Xaml.Controls
-{
-    internal class ComboBox
-    {
-        public string? Header { get; set; }
-        public object? ItemsSource { get; set; }
-        public int SelectedIndex { get; set; }
-        public object? SelectedItem { get; set; }
-        public HorizontalAlignment HorizontalAlignment { get; set; }
-    }
-    internal enum ContentDialogResult { Primary }
-    internal class ContentDialog
-    {
-        public XamlRoot? XamlRoot { get; set; }
-        public string? Title { get; set; }
-        public object? Content { get; set; }
-        public string? PrimaryButtonText { get; set; }
-        public string? CloseButtonText { get; set; }
-        public Task<ContentDialogResult> ShowAsync() => throw new NotSupportedException();
     }
 }

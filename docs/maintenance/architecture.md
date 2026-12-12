@@ -13,10 +13,14 @@
 | Lua、监控、调试 | [Lua VM](../../backend/script/lua_vm.py)、[Host API](../../backend/script/hostapi.py)、[调度器](../../backend/monitor/scheduler.py)、[调试服务](../../backend/debug/service.py) | 纯脚本可在 OCR 缺失时运行。监控区分命中、等待超时、故障及取消。恢复调试时重新核对输入条件。 |
 | 输入、快捷键与窗口身份 | [输入闸门](../../native/host/src/input/gate.rs)、[输入派发](../../native/host/src/input/dispatch.rs)、[快捷键](../../native/host/src/hotkey/mod.rs)、[窗口绑定](../../native/host/src/window/mod.rs) | Rust 在派发前核验租约、区域、窗口和停止状态。停止后释放本执行持有的键。UI 和识别 Provider 都通过宿主走受控路径。 |
 
+## 用户端开发边界
+
+应用窗口、编辑器、覆盖层、预览、错误提示和对话框使用 WinUI 3。系统文件选择器和窗口句柄通过原生接口使用。主窗与覆盖层共用宿主会话和事件订阅，控件更新切回 `DispatcherQueue`。共享客户端只负责通信与契约，界面通过宿主命令读写业务数据。改动后按[用户端验收清单](../agent/验收与测试.md#用户端验收清单)核对受影响路径。
+
 ## 用两条操作链定位问题
 
 **测试识别。** 用户端可在「[目标库](../../desktop/ScreenTrigger.User/GroupsView.xaml.cs)」准备草稿或已保存目标并跳转「[识别测试](../../desktop/ScreenTrigger.User/RecognitionLabView.xaml.cs)」。页面调用 `test_recognition` 或 `evaluate_target_conditions`，引擎返回匹配框、编号与条件证据。定位框偏移时分别记录输入帧原点、候选框和 UI 绘制坐标。定位误识别时同时保留原帧、阈值、模型及逐条件结果。
 
-**脚本输入。** 运行页通过宿主提交执行；Lua 调用受限 API，Python 输入代理把与执行关联的动作交给 Rust。归因漏执行或重复执行时，先按会话、execution_id、action_id 对齐请求、闸门和实际窗口事件，再核对 UI 收到的终态。热键停止和引擎异常退出必须覆盖 UI 忙碌时的路径。[输入代理](../../backend/input_proxy/proxy.py) · [宿主派发边界](../../native/host/src/input/wiring.rs)
+**脚本输入。** 「开始工作」通过宿主提交执行；Lua 调用受限 API，Python 输入代理把与执行关联的动作交给 Rust。归因漏执行或重复执行时，先按会话、execution_id、action_id 对齐请求、闸门和实际窗口事件，再核对 UI 收到的终态。热键停止和引擎异常退出必须覆盖 UI 忙碌时的路径。[输入代理](../../backend/input_proxy/proxy.py) · [宿主派发边界](../../native/host/src/input/wiring.rs)
 
 共享字段及序列化以[数据结构](../02-数据结构.md)为准，通信以[IPC](../03-IPC协议.md)为准，脚本接口以[Lua API](../04-Lua脚本API.md)为准，错误与限额以[边界约束](../06-边界条件与约束.md)为准。[用户端](../../desktop/ScreenTrigger.User/ScreenTrigger.User.csproj)直接编译设置、导入、框选与运行反馈。[共享客户端](../../desktop/ScreenTrigger.Client/ScreenTrigger.Client.csproj)持有宿主通信、协议类型和嵌入的 schema，供用户端和[契约测试](../../desktop/ScreenTrigger.ContractTests/ScreenTrigger.ContractTests.csproj)引用。测试驱动通过用户端窗口和宿主接口验证行为。

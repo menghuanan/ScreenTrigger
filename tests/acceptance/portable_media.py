@@ -9,7 +9,7 @@ import sys
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/packaging"))
-from portable_layout import CORE, MARKER, UI, host_path, metadata_dir
+from portable_layout import CORE, MARKER, UI, check_ui_file, host_path, metadata_dir, verify_user_app
 
 
 def marker_for_host(dll):
@@ -72,6 +72,16 @@ def extract(archive, folder, report=None):
         assert {p.name for p in folder.iterdir()} == {"ScreenTrigger.exe", "resources", "便携版使用说明.txt"}
         assert {p.parent.name.lower() for p in (folder/UI).rglob("*.mui")} == {"zh-cn"}
         assert (folder/UI/"resources.pri").is_file()
+        for name in seen:
+            if name.endswith((".ps1", ".cmd", ".bat", ".csproj", ".xaml")):
+                raise ValueError(f"Unexpected source or launcher in portable media: {name}")
+            if name.endswith(".exe") and not name.startswith("resources/python/") and name not in {
+                    "screentrigger.exe", "resources/ui/recording-desktop-return.exe"}:
+                raise ValueError(f"Unexpected executable in portable media: {name}")
+        verify_user_app(folder / UI)
+        for path in (folder / UI).rglob("*"):
+            if path.is_file():
+                check_ui_file(path.relative_to(folder / UI))
     assert not (folder/"data-root.txt").exists()
     assert set(marker["factory"])=={e["recognition_model"] for e in models["engines"]}
     disk=logical=0
@@ -85,8 +95,6 @@ def extract(archive, folder, report=None):
     if report is not None:
         if (marker["format"], marker["version"], marker["mode"], marker["data"]) != (2, "automation-v2", "portable", "data"):
             raise ValueError("Expected compact automation-v2 portable media")
-        if any(relic in name for name in seen for relic in ("selectionprobe", "contracttests", "devpanel", "start-dev-panel")):
-            raise ValueError("Unexpected developer tool in portable media")
         with report.open("x", encoding="utf-8") as stream:
             json.dump(result, stream, ensure_ascii=False, indent=2)
     print(json.dumps(result))

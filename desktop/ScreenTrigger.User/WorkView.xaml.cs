@@ -226,7 +226,7 @@ public sealed partial class WorkView : UserControl
         bool? allowExit = loadingDefaults ? null : (AllowExitBox.IsChecked == true);
         var request = await ScopeCard.BuildContextAsync(allowExit);
         var source = (await session.Call("load_script", new { script_id = script.Id })).GetProperty("source").GetString()!;
-        if (!await hub.EnsureOcrModelIfNeededAsync(XamlRoot, source))
+        if (!await OcrModelDialog.EnsureAsync(session, XamlRoot, source))
         {
             RunStatus.Text = "已取消选择 OCR 模型。";
             return null;

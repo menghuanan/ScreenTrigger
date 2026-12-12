@@ -4,7 +4,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.Windows.Storage.Pickers;
 using ScreenTrigger.Host;
-using ScreenTrigger.Settings;
+using ScreenTrigger.User.Settings;
 
 namespace ScreenTrigger.User;
 
@@ -30,7 +30,7 @@ public sealed partial class SettingsView : UserControl
         session.BusyChanged += _ => UpdateButtons();
     }
 
-    internal IWorkspaceDraft? Draft => PreferencesHost.Content as IWorkspaceDraft;
+    internal SettingsPage? Draft => PreferencesHost.Content as SettingsPage;
 
     internal void BindMigrationHost(nint hwnd, ExecutionHub executionHub, Action onRestartRequested)
     {

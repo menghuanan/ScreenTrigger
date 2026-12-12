@@ -3,7 +3,7 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.Windows.Storage.Pickers;
 using Windows.Storage.Streams;
 
-namespace ScreenTrigger.Import;
+namespace ScreenTrigger.User.Import;
 
 internal static class ImagePicker
 {

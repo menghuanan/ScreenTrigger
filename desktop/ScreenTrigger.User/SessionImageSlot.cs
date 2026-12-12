@@ -3,7 +3,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media.Imaging;
 using ScreenTrigger.Contracts;
-using ScreenTrigger.Import;
+using ScreenTrigger.User.Import;
 using Windows.Graphics;
 
 namespace ScreenTrigger.User;

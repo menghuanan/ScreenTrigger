@@ -425,7 +425,7 @@ class GateTests(unittest.TestCase):
     def test_document_defects_and_archive_tampering_detected(self):
         with (self.root / "README.md").open("a", encoding="utf-8") as stream:
             stream.write('\nT01 TEST-099\n[bad anchor](docs/agent/任务拆解-P0.md#absent)\n```json\n{bad}\n```\n')
-        archive = self.root / "docs/archive/v1/README.md"
+        archive = self.root / "docs/archive/v1/docs/04-Lua脚本API.md"
         archive.write_bytes(b"tampered")
         errors = " ".join(validate(self.root)["errors"])
         for message in ("legacy ID", "undefined typed", "missing anchor", "invalid JSON", "Archive SHA mismatch"):

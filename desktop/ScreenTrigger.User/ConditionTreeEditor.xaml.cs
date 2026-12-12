@@ -5,7 +5,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using ScreenTrigger.Contracts;
-using ScreenTrigger.Import;
+using ScreenTrigger.User.Import;
 using Windows.Globalization.NumberFormatting;
 
 namespace ScreenTrigger.User;

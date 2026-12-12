@@ -2,7 +2,7 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using Windows.Graphics;
 
-namespace ScreenTrigger.Selection;
+namespace ScreenTrigger.User.Selection;
 
 /// <summary>Keep the whole confirmation gesture on a transparent input window owned by the point overlay.</summary>
 internal sealed class PointPickInput : IDisposable
