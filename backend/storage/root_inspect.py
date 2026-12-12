@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -11,6 +12,9 @@ import shutil
 import stat
 import sys
 
+if os.name == "nt":
+    import msvcrt
+
 if not __package__:
     _PACKAGE_ROOT = Path(__file__).resolve().parents[2]
     if str(_PACKAGE_ROOT) not in sys.path:
@@ -18,7 +22,7 @@ if not __package__:
 
 from backend.config.service import _validate_document
 from backend.storage.backup import verify_contents
-from backend.storage.errors import data_corrupt
+from backend.storage.errors import StorageError, data_corrupt
 from backend.storage.generation import decode_json
 from backend.storage.lock import DataRootLock, engine_session
 from backend.storage.paths import DataRoot, is_remote_volume
@@ -131,6 +135,83 @@ def _verify_target_unlocked(verify_target: Path | None, src: Path, dst: Path) ->
             pass
 
 
+@contextlib.contextmanager
+def _source_snapshot_guard(src: Path):
+    """Guard snapshot consistency of src without creating, modifying, or deleting files in src."""
+    catalog_dir = src / "catalog"
+    writer_lock = catalog_dir / "writer.lock"
+    session_lock = catalog_dir / "engine-session.lock"
+    layout_lock = src / ".portable-layout.lock"
+
+    def _assert_unlocked() -> None:
+        if writer_lock.exists():
+            raise StorageError("STORAGE_ERROR", f"源数据目录正在写入（存在 writer.lock）：{src}")
+        if layout_lock.is_file():
+            try:
+                with layout_lock.open("rb"):
+                    pass
+            except OSError as exc:
+                raise StorageError("STORAGE_ERROR", f"源数据目录正被其他实例初始化或锁定：{exc}") from exc
+
+    _assert_unlocked()
+    locked_fd: int | None = None
+    stream = None
+    existed_session_lock = session_lock.is_file()
+    try:
+        if existed_session_lock:
+            stream = session_lock.open("rb")
+            fd = stream.fileno()
+            try:
+                if os.name == "nt":
+                    stream.seek(0)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked_fd = fd
+            except OSError as exc:
+                raise StorageError("STORAGE_ERROR", f"源数据目录仍有运行中的实例：{exc}") from exc
+        yield
+        _assert_unlocked()
+        if not existed_session_lock and session_lock.exists():
+            raise StorageError("STORAGE_ERROR", f"迁移复制期间源数据目录被其他实例打开：{src}")
+    finally:
+        if locked_fd is not None and stream is not None:
+            try:
+                if os.name == "nt":
+                    stream.seek(0)
+                    msvcrt.locking(locked_fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(locked_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        if stream is not None:
+            stream.close()
+
+
+def _make_writable_tree(root: Path) -> None:
+    """Clear read-only attributes inside staging destination without touching source."""
+    for dirpath, _dirnames, filenames in os.walk(root):
+        d = Path(dirpath)
+        try:
+            mode = d.stat().st_mode
+            if not (mode & stat.S_IWRITE):
+                os.chmod(d, mode | stat.S_IWRITE)
+        except OSError:
+            pass
+        for name in filenames:
+            p = d / name
+            try:
+                mode = p.stat().st_mode
+                if not (mode & stat.S_IWRITE):
+                    os.chmod(p, mode | stat.S_IWRITE)
+            except OSError:
+                pass
+
+
 def stage_copy(
     source: Path,
     staging_dest: Path,
@@ -142,40 +223,69 @@ def stage_copy(
     src_raw = require_local_path(Path(source))
     src = require_local_path(src_raw.resolve())
     dst = require_local_path(Path(staging_dest))
-    if dst.exists():
-        raise ValueError(f"暂存目录已存在：{dst}")
+    if os.path.lexists(dst):
+        raise StorageError("CONFLICT", f"暂存目录已存在：{dst}")
     if dst.is_relative_to(src) or src.is_relative_to(dst):
         raise ValueError("源目录与暂存目录路径存在重叠")
     _verify_target_unlocked(verify_target, src, dst)
     if not inspect_root(src)["existing"]:
         raise ValueError("未找到可验证的旧库数据")
 
-    with engine_session(src), DataRootLock(str(src)):
-        original = inspect_root(src)
-        hashes = inventory_hashes(src)
-        shutil.copytree(src, dst, ignore=shutil.ignore_patterns(*LOCK_FILES))
-        verified = inspect_root(dst)
-        if (
-            any(original.get(k) != verified.get(k) for k in ("generation", "scripts", "targets"))
-            or hashes != inventory_hashes(dst)
-        ):
-            raise data_corrupt("复制后的记录数、配置或资产哈希不一致")
-        if weights_dir is not None and weights_dir.is_dir():
-            from backend.vision.model_library import ModelLibrary
+    created_dst = False
+    try:
+        with _source_snapshot_guard(src):
+            original = inspect_root(src)
+            hashes_before = inventory_hashes(src)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            require_local_path(dst)
+            try:
+                dst.mkdir(exist_ok=False)
+            except FileExistsError as exc:
+                raise StorageError("CONFLICT", f"暂存目录已被其他操作占用：{dst}") from exc
+            created_dst = True
+            shutil.copytree(
+                src,
+                dst,
+                ignore=shutil.ignore_patterns(*LOCK_FILES),
+                dirs_exist_ok=True,
+            )
+            _make_writable_tree(dst)
+            original_after = inspect_root(src)
+            hashes_after = inventory_hashes(src)
+            if (
+                any(original.get(k) != original_after.get(k) for k in ("generation", "scripts", "targets"))
+                or hashes_before != hashes_after
+            ):
+                raise data_corrupt("迁移复制期间源数据目录发生变更")
+            if weights_dir is not None and weights_dir.is_dir():
+                from backend.vision.model_library import ModelLibrary
 
-            config_file = dst / "config.json"
-            model_directory = "models"
-            if config_file.is_file():
-                cfg = json.loads(config_file.read_bytes())
-                model_directory = cfg.get("recognition", {}).get("model_directory", "models")
-            model_path = Path(DataRoot(str(dst)).resolve(model_directory))
-            if (model_path / "library" / "current.json").is_file():
-                library = ModelLibrary(model_path, weights_dir)
-                for model, selection in library.selection["pipelines"].items():
-                    if selection is not None:
-                        for component, weight_root in library.roots(model, selection).items():
-                            library.catalog.verify(weight_root, (component,))
-    return {**verified, "files_verified": len(hashes), "source": str(src)}
+                config_file = dst / "config.json"
+                model_directory = "models"
+                if config_file.is_file():
+                    cfg = json.loads(config_file.read_bytes())
+                    model_directory = cfg.get("recognition", {}).get("model_directory", "models")
+                model_path = Path(DataRoot(str(dst)).resolve(model_directory))
+                if (model_path / "library" / "current.json").is_file():
+                    # Verify library pointer and referenced weights in read-only mode so dst inventory matches src 1:1.
+                    library = ModelLibrary(model_path, weights_dir, cleanup=False)
+                    for model, selection in library.selection["pipelines"].items():
+                        if selection is not None:
+                            for component, weight_root in library.roots(model, selection).items():
+                                library.catalog.verify(weight_root, (component,))
+            verified = inspect_root(dst)
+            dst_hashes = inventory_hashes(dst)
+            if (
+                any(original.get(k) != verified.get(k) for k in ("generation", "scripts", "targets"))
+                or hashes_before != dst_hashes
+            ):
+                raise data_corrupt("复制后的记录数、配置或资产哈希不一致")
+        return {**verified, "files_verified": len(dst_hashes), "source": str(src)}
+    except Exception:
+        if created_dst and os.path.lexists(dst):
+            _make_writable_tree(dst)
+            shutil.rmtree(dst, ignore_errors=True)
+        raise
 
 
 _KNOWN_ERROR_CODES = frozenset(

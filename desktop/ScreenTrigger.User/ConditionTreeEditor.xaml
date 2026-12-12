@@ -61,12 +61,17 @@
                     <StackPanel x:Name="TplScaleFields" Spacing="6" Visibility="Collapsed">
                         <Grid ColumnSpacing="8">
                             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                            <NumberBox x:Name="TplScaleMin" Header="最小缩放 (≤1)" Minimum="0.1" Maximum="1" Value="0.85" SmallChange="0.05" ValueChanged="ParamChanged"/>
-                            <NumberBox Grid.Column="1" x:Name="TplScaleMax" Header="最大缩放 (≤1)" Minimum="0.1" Maximum="1" Value="1" SmallChange="0.05" ValueChanged="ParamChanged"/>
-                            <NumberBox Grid.Column="2" x:Name="TplStep" Header="缩放步长" Minimum="0.01" Maximum="0.5" Value="0.01" SmallChange="0.01" ValueChanged="ParamChanged"/>
+                            <NumberBox x:Name="TplScaleMin" Header="最小缩放 (0–1)" Value="0.85" SmallChange="0.05" ValueChanged="ParamChanged"/>
+                            <NumberBox Grid.Column="1" x:Name="TplScaleMax" Header="最大缩放 (0–1)" Value="1" SmallChange="0.05" ValueChanged="ParamChanged"/>
+                            <NumberBox Grid.Column="2" x:Name="TplStep" Header="缩放步长 (>0)" Value="0.01" SmallChange="0.01" ValueChanged="ParamChanged"/>
                         </Grid>
-                        <CheckBox x:Name="TplCustomRange" Content="自定义缩放区间（仅支持 0.1–1.0 范围）" Click="TemplateCustomRangeToggled"/>
+                        <StackPanel Orientation="Horizontal" Spacing="16">
+                            <CheckBox x:Name="TplCustomRange" Content="自定义缩放区间 (0–1)" Click="TemplateCustomRangeToggled"/>
+                            <CheckBox x:Name="TplCustomStep" Content="自定义缩放步长 (>0)" Click="TemplateCustomStepToggled"/>
+                        </StackPanel>
                     </StackPanel>
+                    <TextBlock x:Name="TemplateError" Visibility="Collapsed" TextWrapping="Wrap"
+                        Foreground="{ThemeResource SystemFillColorCriticalBrush}" AutomationProperties.LiveSetting="Polite"/>
                 </StackPanel>
 
                 <StackPanel x:Name="ContourForm" Spacing="8" Visibility="Collapsed">

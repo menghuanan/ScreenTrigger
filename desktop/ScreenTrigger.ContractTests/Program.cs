@@ -123,7 +123,42 @@ internal static class Program
             try { new ActionPolicySpec(CurveMode: PolicyMode.Custom).Validate(false, false); }
             catch (FormatException) { rejected = true; }
             Require(rejected && keyAction.Create(["enter"], policy: new ActionPolicySpec(DelayMode: PolicyMode.Custom, DelayMin: 5, DelayMax: 10)).Source.Contains("action_with_policy("), "Key policy applicability");
-            return Task.FromResult<object?>(new { wrapped.Source });
+
+            const string surroundingPrefix = "-- leading comment\r\nif ready then -- inner\r\n  local ok = custom(); ";
+            const string surroundingSuffix = "; wait(200); return ok -- tail\r\nend\r\n";
+            string baseSource = surroundingPrefix + "click_at(10, 20, \"left\", 1)" + surroundingSuffix;
+            var seq = ScriptAssembly.Read(baseSource, out string endTail);
+            int idx = seq.FindIndex(s => s.Action?.First == "click_at");
+            Require(idx >= 0 && seq[idx].Depth > 0 && seq[idx].Prefix == "; ", "Nested context parsed");
+
+            var p1 = new ActionPolicySpec(DelayMode: PolicyMode.Custom, DelayMin: 15, DelayMax: 45);
+            var added = seq[idx].Action!.Create(seq[idx].Values, seq[idx], p1);
+            Require(added.Prefix == seq[idx].Prefix && added.Depth == seq[idx].Depth && added.Boundary == seq[idx].Boundary && added.Label == seq[idx].Label,
+                "Adding policy lost Prefix/Depth/Boundary/Label");
+            seq[idx] = added;
+            string afterAdd = ScriptAssembly.Write(seq, endTail);
+            Require(afterAdd == surroundingPrefix + added.Source + surroundingSuffix, "Adding policy corrupted surrounding Lua: " + afterAdd);
+
+            var seq2 = ScriptAssembly.Read(afterAdd, out string endTail2);
+            int idx2 = seq2.FindIndex(s => s.Action?.First == "click_at");
+            var p2 = new ActionPolicySpec(DelayMode: PolicyMode.Custom, DelayMin: 25, DelayMax: 60, OffsetMode: PolicyMode.Disabled);
+            var modified = seq2[idx2].Action!.Create(seq2[idx2].Values, seq2[idx2], p2);
+            Require(modified.Prefix == seq2[idx2].Prefix && modified.Depth == seq2[idx2].Depth && modified.Boundary == seq2[idx2].Boundary && modified.Label == seq2[idx2].Label,
+                "Modifying policy lost Prefix/Depth/Boundary/Label");
+            seq2[idx2] = modified;
+            string afterModify = ScriptAssembly.Write(seq2, endTail2);
+            Require(afterModify == surroundingPrefix + modified.Source + surroundingSuffix, "Modifying policy corrupted surrounding Lua: " + afterModify);
+
+            var seq3 = ScriptAssembly.Read(afterModify, out string endTail3);
+            int idx3 = seq3.FindIndex(s => s.Action?.First == "click_at");
+            var removed = seq3[idx3].Action!.Create(seq3[idx3].Values, seq3[idx3], new ActionPolicySpec());
+            Require(removed.Policy == null && removed.Prefix == seq3[idx3].Prefix && removed.Depth == seq3[idx3].Depth && removed.Boundary == seq3[idx3].Boundary && removed.Label == seq3[idx3].Label,
+                "Removing policy lost Prefix/Depth/Boundary/Label");
+            seq3[idx3] = removed;
+            string afterRemove = ScriptAssembly.Write(seq3, endTail3);
+            Require(afterRemove == surroundingPrefix + "click_at(10, 20, \"left\", 1)" + surroundingSuffix, "Removing policy corrupted surrounding Lua: " + afterRemove);
+
+            return Task.FromResult<object?>(new { wrapped.Source, preserved_bytes = true });
         });
     }
 

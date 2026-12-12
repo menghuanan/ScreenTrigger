@@ -10,7 +10,7 @@ public sealed partial class MonitorView : UserControl
     private readonly WorkspaceSurface surface;
     private readonly ExecutionHub hub;
     private string? execution;
-    private Dictionary<string, object?>? pending;
+    private PendingLaunch? pending, pendingParallel;
     private bool loadingDefaults, appliedDefaults;
 
     internal MonitorView(UserSession session, WorkspaceSurface surface, ExecutionHub hub)
@@ -105,12 +105,16 @@ public sealed partial class MonitorView : UserControl
         StartButton.Content = execution != null ? "停止监控" : pending != null ? "核对启动结果" : "开始监控";
         PauseButton.Visibility = active != null && active.Status is "running" or "starting" ? Visibility.Visible : Visibility.Collapsed;
         ResumeButton.Visibility = active != null && active.Status == "paused" ? Visibility.Visible : Visibility.Collapsed;
-        StartParallelButton.Visibility = execution != null && canStart && hasSlot ? Visibility.Visible : Visibility.Collapsed;
+        bool showParallel = (execution != null && canStart && hasSlot) || pendingParallel != null;
+        StartParallelButton.Visibility = showParallel ? Visibility.Visible : Visibility.Collapsed;
+        StartParallelButton.IsEnabled = showParallel;
+        StartParallelButton.Content = pendingParallel != null ? "核对并行启动" : "并行再启动";
         OutputBox.Refresh();
     }
 
-    private async Task<Dictionary<string, object?>?> MakeRequestAsync()
+    private async Task<PendingLaunch?> MakePendingLaunchAsync()
     {
+        var activeSession = session.Host?.Events.Session ?? throw new InvalidOperationException("引擎会话尚未就绪。");
         if (!ScopeCard.HasSelection || MonitorTarget.SelectedItem is not CatalogItem target)
             throw new InvalidOperationException("请选择监控区域与监控目标。");
 
@@ -124,6 +128,7 @@ public sealed partial class MonitorView : UserControl
 
         bool? allowExit = loadingDefaults ? null : (AllowExitBox.IsChecked == true);
         var config = await ScopeCard.BuildContextAsync(allowExit);
+        string clientRunId = Guid.NewGuid().ToString();
         config["target_id"] = target.Id;
         config["debug"] = false;
         config["frequency_hz"] = double.IsFinite(FrequencyHz.Value) ? Math.Clamp(FrequencyHz.Value, 0.1, 30) : 1;
@@ -140,7 +145,7 @@ public sealed partial class MonitorView : UserControl
         config["retry_delay_ms"] = double.IsFinite(RetryDelayMs.Value) && RetryDelayMs.Value >= 0 ? (long)RetryDelayMs.Value : 1000L;
         config["timeout_script_id"] = timeoutScriptId;
         config["timeout_args"] = ExecutionHub.ParseJsonObject(timeoutMode == "run_script" ? FailureArgs.Text : "{}", "超时参数");
-        config["client_run_id"] = Guid.NewGuid().ToString();
+        config["client_run_id"] = clientRunId;
 
         if (OutputBox.ExplicitModeSelected || OutputBox.PathFor("monitor") != null)
         {
@@ -154,7 +159,17 @@ public sealed partial class MonitorView : UserControl
             if (token == null) { MonitorStatus.Text = "已取消选择 TXT 文件。"; return null; }
             config["output_token"] = token;
         }
-        return config;
+        if (!string.Equals(session.Host?.Events.Session, activeSession, StringComparison.Ordinal))
+            throw new InvalidOperationException("引擎会话已切换，原启动准备已失效，请重新发起。");
+        return new PendingLaunch
+        {
+            Session = activeSession,
+            Command = "start_monitor",
+            Kind = "monitor",
+            Title = target.Label,
+            ClientRunId = clientRunId,
+            Parameters = config,
+        };
     }
 
     private static bool ContainsOcrCondition(JsonElement node)
@@ -165,52 +180,65 @@ public sealed partial class MonitorView : UserControl
         return false;
     }
 
-    private async void StartOrStop(object s, RoutedEventArgs e) => await session.Run(async () =>
+    private async void StartOrStop(object s, RoutedEventArgs e)
     {
-        if (execution != null) { await hub.ControlAsync(execution, "stop_script"); return; }
-        pending ??= await MakeRequestAsync();
-        if (pending == null) return;
-        await LaunchRequestAsync(pending);
-    });
+        if (execution is { } execId)
+        {
+            try { await hub.ControlAsync(execId, "stop_script"); }
+            catch (Exception ex) { session.Error(ex); }
+            return;
+        }
+        await session.Run(async () =>
+        {
+            pending ??= await MakePendingLaunchAsync();
+            if (pending == null) return;
+            await LaunchPendingAsync(pending, onResolved: () => pending = null, onInvalidated: () => pending = null);
+        });
+    }
 
     private async void StartParallel(object s, RoutedEventArgs e) => await session.Run(async () =>
     {
-        var req = await MakeRequestAsync();
-        if (req == null) return;
-        await LaunchRequestAsync(req);
+        var launch = pendingParallel;
+        if (launch == null)
+        {
+            if (hub.Active.Count >= ExecutionHub.MaxConcurrentRoots)
+                throw new InvalidOperationException("已有 3 个任务在运行，请先停止其中一个再并行启动。");
+            launch = await MakePendingLaunchAsync();
+            if (launch == null) return;
+            pendingParallel = launch;
+        }
+        await LaunchPendingAsync(launch,
+            onResolved: () => pendingParallel = null,
+            onInvalidated: () => pendingParallel = null);
     });
 
-    private async Task LaunchRequestAsync(Dictionary<string, object?> req)
+    private async Task LaunchPendingAsync(PendingLaunch launch, Action onResolved, Action onInvalidated)
     {
-        var targetName = (MonitorTarget.SelectedItem as CatalogItem)?.Label ?? "区域监控";
         try
         {
-            var accepted = await session.Call("start_monitor", req);
-            var id = accepted.GetProperty("execution_id").GetString()!;
-            pending = null;
-            execution = id;
-            MonitorStatus.Text = $"「{targetName}」监控正在启动";
-            session.Log(MonitorStatus.Text);
-            var tracked = await hub.TrackStartedAsync(id, "monitor", targetName);
-            MonitorStatus.Text = tracked.CompactSummary;
-        }
-        catch (Host.HostException ex) when (ex.Error.Code != "INTERNAL_ERROR")
-        {
-            pending = null;
-            if (req.GetValueOrDefault("output_token") is string token)
-                await session.Host!.CallAsync(new { op = "discard_text_output", session_id = session.Host.Events.Session, output_token = token });
-            throw;
+            var outcome = await hub.LaunchWithVerificationAsync(launch, onResolved, onInvalidated);
+            if (outcome.Active != null)
+            {
+                execution = outcome.ExecutionId;
+                MonitorStatus.Text = outcome.Active.CompactSummary;
+            }
+            else if (outcome.Terminal != null)
+            {
+                execution = null;
+                MonitorStatus.Text = ExecutionHub.FormatTerminalMessage(outcome.Terminal);
+            }
         }
         finally { UpdateControls(); }
     }
 
-    private async void PauseOrResume(object s, RoutedEventArgs e) => await session.Run(async () =>
+    private async void PauseOrResume(object s, RoutedEventArgs e)
     {
-        if (execution == null) return;
-        var active = hub.Active.FirstOrDefault(a => a.Id == execution);
+        if (execution is not { } execId) return;
+        var active = hub.Active.FirstOrDefault(a => a.Id == execId);
         if (active == null) return;
-        await hub.ControlAsync(execution, active.Status == "paused" ? "resume_script" : "pause_script");
-    });
+        try { await hub.ControlAsync(execId, active.Status == "paused" ? "resume_script" : "pause_script"); }
+        catch (Exception ex) { session.Error(ex); }
+    }
 
     private void OnHubStateUpdated(ActiveExecution item)
     {
@@ -240,7 +268,7 @@ public sealed partial class MonitorView : UserControl
     internal void Reset()
     {
         execution = null;
-        pending = null;
+        pending = pendingParallel = null;
         appliedDefaults = false;
         OutputBox.Reset();
         ScopeCard.Reset();

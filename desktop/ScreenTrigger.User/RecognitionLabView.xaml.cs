@@ -17,7 +17,10 @@ public sealed partial class RecognitionLabView : UserControl
     private readonly SessionImageSlot sceneSlot;
     private readonly SessionImageSlot patchSlot;
     private string? activeJob;
-    private bool runningJob;
+    private bool runningJob, cancelRequested;
+    private int jobTicket, sceneGeneration;
+    private string? renderedSceneImageId;
+    private (int X, int Y) renderedSceneOrigin;
     private (string Label, Dictionary<string, object?> Draft)? attachedDraft;
     private string? pendingTargetId, lastOcrText, lastOcrModelId;
     private Func<string, object, Task>? onPushCondition;
@@ -79,14 +82,37 @@ public sealed partial class RecognitionLabView : UserControl
 
     private void RefreshSceneUi()
     {
-        ClearOverlays();
+        var curImg = sceneSlot.Current;
+        var curOrigin = sceneSlot.Origin;
+        bool sceneChanged = !string.Equals(curImg?.ImageId, renderedSceneImageId, StringComparison.Ordinal) ||
+            curOrigin != renderedSceneOrigin;
+        if (sceneChanged)
+        {
+            sceneGeneration++;
+            renderedSceneImageId = curImg?.ImageId;
+            renderedSceneOrigin = curOrigin;
+            lastOcrText = null;
+            lastOcrModelId = null;
+            SendOcrToTarget.Visibility = Visibility.Collapsed;
+            ResultEntries.ItemsSource = null;
+            ResultSummary.Text = curImg == null ? "等待识别" : "已更新测试画面，等待识别";
+            ClearOverlays();
+            if (runningJob)
+            {
+                jobTicket++;
+                activeJob = null;
+                runningJob = false;
+                cancelRequested = false;
+                UpdateJobControls();
+            }
+        }
         FrameImage.Source = sceneSlot.Preview;
         SceneHint.Visibility = sceneSlot.Preview == null ? Visibility.Visible : Visibility.Collapsed;
-        if (sceneSlot.Current is { } img)
+        if (curImg is { } img)
         {
             FrameCanvas.Width = FrameImage.Width = img.Width;
             FrameCanvas.Height = FrameImage.Height = img.Height;
-            FrameInfo.Text = $"{img.Width} × {img.Height} px · 原点 ({sceneSlot.Origin.X}, {sceneSlot.Origin.Y}) · {img.Format.ToUpperInvariant()}";
+            FrameInfo.Text = $"{img.Width} × {img.Height} px · 原点 ({curOrigin.X}, {curOrigin.Y}) · {img.Format.ToUpperInvariant()}";
         }
         else
         {
@@ -251,22 +277,81 @@ public sealed partial class RecognitionLabView : UserControl
         TolC3.Value = hsv ? 20 : 15;
     }
 
-    private async Task<JsonElement?> ExecuteVisionJobAsync(string command, object parameters)
+    private void UpdateJobControls()
     {
-        if (runningJob) return null;
+        if (CancelJobButton == null) return;
+        CancelJobButton.IsEnabled = runningJob && !cancelRequested;
+        RunTargetButton.IsEnabled = !runningJob;
+        if (RunOcrButton != null) RunOcrButton.IsEnabled = !runningJob;
+        if (RunPatchMatchButton != null) RunPatchMatchButton.IsEnabled = !runningJob;
+        if (RunColorButton != null) RunColorButton.IsEnabled = !runningJob;
+    }
+
+    private static string DescribeJobStatus(string? status) => status switch
+    {
+        "pending" => "排队中 (pending)",
+        "running" => "运行中 (running)",
+        "completed" => "已完成 (completed)",
+        "cancelled" => "已取消 (cancelled)",
+        "error" => "已出错 (error)",
+        _ => status ?? "未知"
+    };
+
+    private async Task<JsonElement?> ExecuteVisionJobAsync(
+        string command,
+        object parameters,
+        string startImageId,
+        (int X, int Y) startOrigin,
+        int startSceneGen,
+        string? expectedPatchId = null)
+    {
+        if (runningJob || session.Busy) return null;
+        string? startSession = session.Host?.Events.Session;
+        if (startSession == null) throw new InvalidOperationException("引擎尚未就绪。");
+        if (sceneGeneration != startSceneGen || sceneSlot.Current?.ImageId != startImageId || sceneSlot.Origin != startOrigin)
+            return null;
+
+        int ticket = ++jobTicket;
         runningJob = true;
-        CancelJobButton.IsEnabled = true;
-        RunTargetButton.IsEnabled = false;
+        cancelRequested = false;
+        activeJob = null;
+        lastOcrText = null;
+        lastOcrModelId = null;
+        SendOcrToTarget.Visibility = Visibility.Collapsed;
         ResultEntries.ItemsSource = null;
         ClearOverlays();
+        UpdateJobControls();
+
+        bool StillCurrent() =>
+            ticket == jobTicket &&
+            sceneGeneration == startSceneGen &&
+            session.Host?.Events.Session == startSession &&
+            sceneSlot.Current?.ImageId == startImageId &&
+            sceneSlot.Origin == startOrigin &&
+            (expectedPatchId == null || patchSlot.Current?.ImageId == expectedPatchId);
+
         try
         {
+            ResultSummary.Text = "正在提交识别任务…";
             var accepted = await session.Call(command, parameters);
-            activeJob = accepted.GetProperty("job_id").GetString()!;
-            ResultSummary.Text = "正在识别…";
-            while (true)
+            if (!StillCurrent()) return null;
+
+            string jobId = accepted.GetProperty("job_id").GetString()!;
+            activeJob = jobId;
+            if (cancelRequested)
             {
-                var state = await session.Call("get_job", new { job_id = activeJob });
+                await TryCancelJobAsync(ticket, jobId, startSession, startSceneGen, startImageId, startOrigin);
+            }
+            else if (StillCurrent())
+            {
+                ResultSummary.Text = "正在识别…";
+            }
+            if (!StillCurrent()) return null;
+
+            while (StillCurrent())
+            {
+                var state = await session.Call("get_job", new { job_id = jobId });
+                if (!StillCurrent()) return null;
                 switch (state.GetProperty("status").GetString())
                 {
                     case "completed": return state.GetProperty("result").Clone();
@@ -276,61 +361,167 @@ public sealed partial class RecognitionLabView : UserControl
                         ResultSummary.Text = $"{err.GetProperty("code")} · {err.GetProperty("message")}";
                         return null;
                 }
-                await Task.Delay(100);
+                await Task.Delay(80);
             }
+            return null;
         }
         finally
         {
-            activeJob = null;
-            runningJob = false;
-            CancelJobButton.IsEnabled = false;
-            RunTargetButton.IsEnabled = true;
+            if (ticket == jobTicket)
+            {
+                activeJob = null;
+                runningJob = false;
+                cancelRequested = false;
+                UpdateJobControls();
+            }
+        }
+    }
+
+    private async Task TryCancelJobAsync(
+        int ticket,
+        string jobId,
+        string startSession,
+        int startSceneGen,
+        string startImageId,
+        (int X, int Y) startOrigin)
+    {
+        bool IsSameJob() =>
+            ticket == jobTicket &&
+            activeJob == jobId &&
+            sceneGeneration == startSceneGen &&
+            session.Host?.Events.Session == startSession &&
+            sceneSlot.Current?.ImageId == startImageId &&
+            sceneSlot.Origin == startOrigin;
+
+        Exception? cancelEx = null;
+        bool accepted = false;
+        try
+        {
+            var res = await session.Host!.RequestCheckedAsync(startSession, "cancel_job", new { job_id = jobId });
+            accepted = res.TryGetProperty("cancelled", out var c) && c.ValueKind == JsonValueKind.True;
+        }
+        catch (Exception ex)
+        {
+            cancelEx = ex;
+        }
+
+        if (!IsSameJob()) return;
+        if (accepted)
+        {
+            ResultSummary.Text = "正在取消识别…";
+            return;
+        }
+
+        try
+        {
+            var state = await session.Host!.RequestCheckedAsync(startSession, "get_job", new { job_id = jobId });
+            if (!IsSameJob()) return;
+            string? status = state.TryGetProperty("status", out var st) ? st.GetString() : null;
+            if (status is "completed" or "cancelled" or "error")
+            {
+                return;
+            }
+            string detail = cancelEx != null ? cancelEx.Message : "当前状态下取消请求未生效";
+            cancelRequested = false;
+            ResultSummary.Text = $"取消失败 · 引擎实际状态：{DescribeJobStatus(status)} · {detail}";
+            UpdateJobControls();
+        }
+        catch (Exception queryEx)
+        {
+            if (!IsSameJob()) return;
+            cancelRequested = false;
+            string firstErr = cancelEx?.Message ?? "cancel_job 未生效";
+            ResultSummary.Text = $"取消失败（无法确认状态：{queryEx.Message}）：{firstErr}";
+            UpdateJobControls();
         }
     }
 
     private async void CancelActiveJob(object s, RoutedEventArgs e)
     {
-        if (activeJob == null) return;
-        CancelJobButton.IsEnabled = false;
-        try { await session.Call("cancel_job", new { job_id = activeJob }); }
-        catch (Exception ex) { ResultSummary.Text = ex.Message; }
+        if (!runningJob || cancelRequested) return;
+        int ticket = jobTicket;
+        int startSceneGen = sceneGeneration;
+        string? startSession = session.Host?.Events.Session;
+        string? startImageId = sceneSlot.Current?.ImageId;
+        var startOrigin = sceneSlot.Origin;
+        string? jobId = activeJob;
+        if (startSession == null || startImageId == null) return;
+
+        cancelRequested = true;
+        UpdateJobControls();
+        if (jobId == null)
+        {
+            ResultSummary.Text = "已请求取消，等待任务受理…";
+            return;
+        }
+        await TryCancelJobAsync(ticket, jobId, startSession, startSceneGen, startImageId, startOrigin);
     }
 
-    private async void RunTargetEvaluation(object s, RoutedEventArgs e) => await session.Run(async () =>
+    private async void RunTargetEvaluation(object s, RoutedEventArgs e)
     {
-        var scene = sceneSlot.Current ?? throw new InvalidOperationException("请先获取或导入测试画面。");
-        var chosen = TargetPicker.SelectedItem as CatalogItem ?? throw new InvalidOperationException("请先在目标库创建或打开目标。");
-        var result = chosen.Id == null && attachedDraft != null
-            ? await ExecuteVisionJobAsync("test_recognition", new { image_id = scene.ImageId, draft = attachedDraft.Value.Draft })
-            : await ExecuteVisionJobAsync("evaluate_target_conditions", new { image_id = scene.ImageId, target_id = chosen.Id });
-        if (result is not { } res) return;
-        DrawMatchResult(res, chosen.Id == null);
-    });
-
-    private async void RunOcr(object s, RoutedEventArgs e) => await session.Run(async () =>
-    {
-        var scene = sceneSlot.Current ?? throw new InvalidOperationException("请先获取或导入测试画面。");
-        var model = OcrModelPicker.SelectedItem as CatalogItem ?? throw new InvalidOperationException("未找到可用的 OCR 模型，请先在「设置」中导入。");
-        var res = await ExecuteVisionJobAsync("recognize_text", new { image_id = scene.ImageId, model_id = model.Id });
-        if (res is not { } data) return;
-        var rows = new List<string>();
-        var blocks = data.GetProperty("blocks");
-        var texts = new List<string>();
-        foreach (var b in blocks.EnumerateArray())
+        int startSceneGen = sceneGeneration;
+        string? startImageId = null;
+        (int X, int Y) startOrigin = default;
+        try
         {
-            var text = b.GetProperty("text").GetString() ?? "";
-            texts.Add(text);
-            double conf = b.GetProperty("confidence").GetDouble();
-            string lang = b.TryGetProperty("language", out var l) && l.ValueKind == JsonValueKind.String ? l.GetString()! : "";
-            rows.Add($"「{text}」 · 置信度 {conf:0.###}" + (lang.Length > 0 ? $" · {lang}" : ""));
-            DrawPolygon(b.GetProperty("polygon"), b.GetProperty("space").GetString() == "screen_physical");
+            var scene = sceneSlot.Current ?? throw new InvalidOperationException("请先获取或导入测试画面。");
+            startImageId = scene.ImageId;
+            startOrigin = sceneSlot.Origin;
+            var chosen = TargetPicker.SelectedItem as CatalogItem ?? throw new InvalidOperationException("请先在目标库创建或打开目标。");
+            var result = chosen.Id == null && attachedDraft != null
+                ? await ExecuteVisionJobAsync("test_recognition", new { image_id = scene.ImageId, draft = attachedDraft.Value.Draft }, startImageId, startOrigin, startSceneGen)
+                : await ExecuteVisionJobAsync("evaluate_target_conditions", new { image_id = scene.ImageId, target_id = chosen.Id }, startImageId, startOrigin, startSceneGen);
+            if (result is not { } res) return;
+            if (sceneGeneration != startSceneGen || sceneSlot.Current?.ImageId != startImageId || sceneSlot.Origin != startOrigin) return;
+            DrawMatchResult(res, chosen.Id == null);
         }
-        lastOcrText = string.Join(" ", texts).Trim();
-        lastOcrModelId = model.Id;
-        SendOcrToTarget.Visibility = !string.IsNullOrEmpty(lastOcrText) && onPushCondition != null ? Visibility.Visible : Visibility.Collapsed;
-        ResultSummary.Text = $"OCR 完成 · 共 {blocks.GetArrayLength()} 段文字";
-        ResultEntries.ItemsSource = rows;
-    });
+        catch (Exception ex)
+        {
+            session.Error(ex);
+            if (sceneGeneration == startSceneGen && (startImageId == null || sceneSlot.Current?.ImageId == startImageId))
+                ResultSummary.Text = ex.Message;
+        }
+    }
+
+    private async void RunOcr(object s, RoutedEventArgs e)
+    {
+        int startSceneGen = sceneGeneration;
+        string? startImageId = null;
+        (int X, int Y) startOrigin = default;
+        try
+        {
+            var scene = sceneSlot.Current ?? throw new InvalidOperationException("请先获取或导入测试画面。");
+            startImageId = scene.ImageId;
+            startOrigin = sceneSlot.Origin;
+            var model = OcrModelPicker.SelectedItem as CatalogItem ?? throw new InvalidOperationException("未找到可用的 OCR 模型，请先在「设置」中导入。");
+            var res = await ExecuteVisionJobAsync("recognize_text", new { image_id = scene.ImageId, model_id = model.Id }, startImageId, startOrigin, startSceneGen);
+            if (res is not { } data) return;
+            if (sceneGeneration != startSceneGen || sceneSlot.Current?.ImageId != startImageId || sceneSlot.Origin != startOrigin) return;
+            var rows = new List<string>();
+            var blocks = data.GetProperty("blocks");
+            var texts = new List<string>();
+            foreach (var b in blocks.EnumerateArray())
+            {
+                var text = b.GetProperty("text").GetString() ?? "";
+                texts.Add(text);
+                double conf = b.GetProperty("confidence").GetDouble();
+                string lang = b.TryGetProperty("language", out var l) && l.ValueKind == JsonValueKind.String ? l.GetString()! : "";
+                rows.Add($"「{text}」 · 置信度 {conf:0.###}" + (lang.Length > 0 ? $" · {lang}" : ""));
+                DrawPolygon(b.GetProperty("polygon"), b.GetProperty("space").GetString() == "screen_physical");
+            }
+            lastOcrText = string.Join(" ", texts).Trim();
+            lastOcrModelId = model.Id;
+            SendOcrToTarget.Visibility = !string.IsNullOrEmpty(lastOcrText) && onPushCondition != null ? Visibility.Visible : Visibility.Collapsed;
+            ResultSummary.Text = $"OCR 完成 · 共 {blocks.GetArrayLength()} 段文字";
+            ResultEntries.ItemsSource = rows;
+        }
+        catch (Exception ex)
+        {
+            session.Error(ex);
+            if (sceneGeneration == startSceneGen && (startImageId == null || sceneSlot.Current?.ImageId == startImageId))
+                ResultSummary.Text = ex.Message;
+        }
+    }
 
     private async void ImportTemplatePatch(object s, RoutedEventArgs e) => await session.Run(async () =>
     {
@@ -345,16 +536,31 @@ public sealed partial class RecognitionLabView : UserControl
         if (patchSlot.Current is { } p) PatchLabel.Text = $"已选模板样本：{p.Width} × {p.Height} px";
     });
 
-    private async void RunPatchMatch(object s, RoutedEventArgs e) => await session.Run(async () =>
+    private async void RunPatchMatch(object s, RoutedEventArgs e)
     {
-        var scene = sceneSlot.Current ?? throw new InvalidOperationException("请先获取或导入测试画面。");
-        var patch = patchSlot.Current ?? throw new InvalidOperationException("请先导入或框选一张模板样本图。");
-        string cmd = AtomicToolPicker.SelectedIndex == 2 ? "match_contour" : "match_template";
-        double threshold = Math.Clamp(AtomicThreshold.Value, 0, 1);
-        var res = await ExecuteVisionJobAsync(cmd, new { image_id = scene.ImageId, template_image_id = patch.ImageId, threshold });
-        if (res is not { } data) return;
-        DrawMatchResult(data, isDraft: true, simple: true);
-    });
+        int startSceneGen = sceneGeneration;
+        string? startImageId = null;
+        (int X, int Y) startOrigin = default;
+        try
+        {
+            var scene = sceneSlot.Current ?? throw new InvalidOperationException("请先获取或导入测试画面。");
+            startImageId = scene.ImageId;
+            startOrigin = sceneSlot.Origin;
+            var patch = patchSlot.Current ?? throw new InvalidOperationException("请先导入或框选一张模板样本图。");
+            string cmd = AtomicToolPicker.SelectedIndex == 2 ? "match_contour" : "match_template";
+            double threshold = Math.Clamp(AtomicThreshold.Value, 0, 1);
+            var res = await ExecuteVisionJobAsync(cmd, new { image_id = scene.ImageId, template_image_id = patch.ImageId, threshold }, startImageId, startOrigin, startSceneGen, expectedPatchId: patch.ImageId);
+            if (res is not { } data) return;
+            if (sceneGeneration != startSceneGen || sceneSlot.Current?.ImageId != startImageId || sceneSlot.Origin != startOrigin || patchSlot.Current?.ImageId != patch.ImageId) return;
+            DrawMatchResult(data, isDraft: true, simple: true);
+        }
+        catch (Exception ex)
+        {
+            session.Error(ex);
+            if (sceneGeneration == startSceneGen && (startImageId == null || sceneSlot.Current?.ImageId == startImageId))
+                ResultSummary.Text = ex.Message;
+        }
+    }
 
     private object BuildColorParams()
     {
@@ -371,25 +577,42 @@ public sealed partial class RecognitionLabView : UserControl
         };
     }
 
-    private async void RunColorDetect(object s, RoutedEventArgs e) => await session.Run(async () =>
+    private async void RunColorDetect(object s, RoutedEventArgs e)
     {
-        var scene = sceneSlot.Current ?? throw new InvalidOperationException("请先获取或导入测试画面。");
-        var res = await ExecuteVisionJobAsync("detect_color", new { image_id = scene.ImageId, @params = BuildColorParams() });
-        if (res is not { } data) return;
-        DrawMatchResult(data, isDraft: true, simple: true);
-    });
+        int startSceneGen = sceneGeneration;
+        string? startImageId = null;
+        (int X, int Y) startOrigin = default;
+        try
+        {
+            var scene = sceneSlot.Current ?? throw new InvalidOperationException("请先获取或导入测试画面。");
+            startImageId = scene.ImageId;
+            startOrigin = sceneSlot.Origin;
+            var res = await ExecuteVisionJobAsync("detect_color", new { image_id = scene.ImageId, @params = BuildColorParams() }, startImageId, startOrigin, startSceneGen);
+            if (res is not { } data) return;
+            if (sceneGeneration != startSceneGen || sceneSlot.Current?.ImageId != startImageId || sceneSlot.Origin != startOrigin) return;
+            DrawMatchResult(data, isDraft: true, simple: true);
+        }
+        catch (Exception ex)
+        {
+            session.Error(ex);
+            if (sceneGeneration == startSceneGen && (startImageId == null || sceneSlot.Current?.ImageId == startImageId))
+                ResultSummary.Text = ex.Message;
+        }
+    }
 
-    private async void PushOcrCondition(object s, RoutedEventArgs e) => await session.Run(async () =>
+    private async void PushOcrCondition(object s, RoutedEventArgs e)
     {
-        if (onPushCondition == null || string.IsNullOrEmpty(lastOcrText) || string.IsNullOrEmpty(lastOcrModelId)) return;
-        await onPushCondition("ocr", new { text = lastOcrText, model_id = lastOcrModelId, match_mode = "contains", min_confidence = 0.7, case_sensitive = false });
-    });
+        if (onPushCondition == null || runningJob || string.IsNullOrEmpty(lastOcrText) || string.IsNullOrEmpty(lastOcrModelId)) return;
+        try { await onPushCondition("ocr", new { text = lastOcrText, model_id = lastOcrModelId, match_mode = "contains", min_confidence = 0.7, case_sensitive = false }); }
+        catch (Exception ex) { session.Error(ex); }
+    }
 
-    private async void PushColorCondition(object s, RoutedEventArgs e) => await session.Run(async () =>
+    private async void PushColorCondition(object s, RoutedEventArgs e)
     {
         if (onPushCondition == null) return;
-        await onPushCondition("color", BuildColorParams());
-    });
+        try { await onPushCondition("color", BuildColorParams()); }
+        catch (Exception ex) { session.Error(ex); }
+    }
 
     private void DrawMatchResult(JsonElement res, bool isDraft, bool simple = false)
     {
@@ -470,6 +693,11 @@ public sealed partial class RecognitionLabView : UserControl
 
     internal async void EndEngineSession()
     {
+        jobTicket++;
+        activeJob = null;
+        runningJob = false;
+        cancelRequested = false;
+        UpdateJobControls();
         sceneSlot.ResetLocalOnly();
         patchSlot.ResetLocalOnly();
         RefreshSceneUi();

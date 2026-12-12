@@ -31,7 +31,7 @@ def local_path(path):
 
 
 class ModelLibrary:
-    def __init__(self, metadata, factory, catalog=None):
+    def __init__(self, metadata, factory, catalog=None, *, cleanup=True):
         self.catalog = catalog or OcrModelCatalog.load(REPO_CATALOG_PATH)
         self.metadata = local_path(metadata)
         self.factory = local_path(factory)
@@ -39,10 +39,11 @@ class ModelLibrary:
         self.pointer = local_path(self.store / "current.json")
         self.objects = local_path(self.store / "objects")
         self.selection = self._read()
-        temporary = local_path(Path(str(self.pointer) + ".tmp"))
-        temporary.unlink(missing_ok=True)
-        # The host holds the data root's process-lifetime writer lock.
-        self.collect(self.object_refs(self.selection))
+        if cleanup:
+            temporary = local_path(Path(str(self.pointer) + ".tmp"))
+            temporary.unlink(missing_ok=True)
+            # The host holds the data root's process-lifetime writer lock.
+            self.collect(self.object_refs(self.selection))
 
     def components(self, model):
         engine = self.catalog.engine_for(model)

@@ -1,10 +1,25 @@
 using System.Text.Json;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using ScreenTrigger.Contracts;
 using ScreenTrigger.Host;
 using ScreenTrigger.Status;
 
 namespace ScreenTrigger.User;
+
+internal sealed class PendingLaunch
+{
+    internal required string Session { get; init; }
+    internal required string Command { get; init; }
+    internal required string Kind { get; init; }
+    internal required string Title { get; init; }
+    internal string? ScriptId { get; init; }
+    internal required string ClientRunId { get; init; }
+    internal required Dictionary<string, object?> Parameters { get; init; }
+    internal HostRequest? LastRequest { get; set; }
+}
+
+internal readonly record struct LaunchOutcome(string ExecutionId, ActiveExecution? Active, ActiveExecution? Terminal);
 
 internal sealed class ActiveExecution
 {
@@ -68,14 +83,20 @@ internal sealed class ExecutionHub(UserSession session)
     internal event Action<string, long>? TextExported;
     internal event Action<string, string>? LogMessageReceived;
 
-    internal async Task<ActiveExecution> TrackStartedAsync(string executionId, string kind, string title, string? scriptId = null)
+    internal Task<ActiveExecution> TrackStartedAsync(string executionId, string kind, string title, string? scriptId = null) =>
+        TrackStartedInSessionAsync(session.Host?.Events.Session, executionId, kind, title, scriptId);
+
+    private async Task<ActiveExecution> TrackStartedInSessionAsync(string? boundSession, string executionId, string kind, string title, string? scriptId = null)
     {
         var item = GetOrAdd(executionId, kind, title, scriptId);
         SelectedId = executionId;
-        await SyncHostSelectionAsync(executionId);
+        await SyncHostSelectionAsync(executionId, boundSession);
         try
         {
-            var data = await session.Call("get_script_state", new { execution_id = executionId });
+            var host = session.Host;
+            var data = host != null && boundSession != null
+                ? await host.RequestInSessionAsync(boundSession, "get_script_state", new { execution_id = executionId })
+                : await session.Call("get_script_state", new { execution_id = executionId });
             ApplyStatePayload(data.GetProperty("state"), titleOverride: title);
         }
         catch { /* Terminal or transient lookup will be delivered by event stream. */ }
@@ -105,11 +126,11 @@ internal sealed class ExecutionHub(UserSession session)
         Changed?.Invoke();
     }
 
-    private async Task SyncHostSelectionAsync(string? executionId)
+    private async Task SyncHostSelectionAsync(string? executionId, string? boundSession = null)
     {
-        if (session.Host?.Events.Session is string sid)
+        if (session.Host?.Events.Session is string sid && (boundSession == null || string.Equals(sid, boundSession, StringComparison.Ordinal)))
         {
-            try { await session.Host.CallAsync(new { op = "select_execution", session_id = sid, execution_id = executionId }); }
+            try { await session.Host.CallAsync(new { op = "select_execution", session_id = boundSession ?? sid, execution_id = executionId }); }
             catch { /* Ignore teardown/session-end selection sync error. */ }
         }
     }
@@ -316,18 +337,187 @@ internal sealed class ExecutionHub(UserSession session)
 
     internal async Task ControlAsync(string id, string command)
     {
-        await session.Call(command, new { execution_id = id });
-        if (command is "pause_script" or "resume_script")
+        HostException? stopStateEx = null;
+        try
         {
-            var data = await session.Call("get_script_state", new { execution_id = id });
-            ApplyStatePayload(data.GetProperty("state"));
+            await session.Call(command, new { execution_id = id });
+        }
+        catch (HostException ex) when (command == "stop_script" && ex.Error.Code == "INVALID_STATE")
+        {
+            stopStateEx = ex;
+        }
+        var data = await session.Call("get_script_state", new { execution_id = id });
+        var state = data.GetProperty("state");
+        ApplyStatePayload(state, allowTerminalAdd: true);
+        if (stopStateEx != null)
+        {
+            var status = state.GetProperty("status").GetString();
+            if (status is not ("stopping" or "completed" or "cancelled" or "failed"))
+                throw stopStateEx;
         }
     }
 
     internal async Task StopAllAsync()
     {
-        foreach (var id in ordered.Select(a => a.Id).ToArray())
-            await session.Call("stop_script", new { execution_id = id });
+        var ids = ordered.Select(a => a.Id).ToArray();
+        if (ids.Length == 0) return;
+        var results = await Task.WhenAll(ids.Select(async id =>
+        {
+            try
+            {
+                await ControlAsync(id, "stop_script");
+                return (Id: id, Error: (Exception?)null);
+            }
+            catch (Exception ex)
+            {
+                return (Id: id, Error: ex);
+            }
+        }));
+        var errors = results.Where(r => r.Error != null).ToList();
+        if (errors.Count > 0)
+        {
+            string summary = string.Join("；", errors.Select(e => $"{e.Id}: {e.Error!.Message}"));
+            throw new InvalidOperationException($"部分任务停止失败：{summary}");
+        }
+    }
+
+    internal async Task<LaunchOutcome> LaunchWithVerificationAsync(
+        PendingLaunch launch,
+        Action onResolved,
+        Action onInvalidated)
+    {
+        var host = session.Host ?? throw new InvalidOperationException("引擎尚未就绪。");
+        string boundSession = launch.Session;
+
+        void EnsureBoundSession()
+        {
+            if (!string.Equals(host.Events.Session, boundSession, StringComparison.Ordinal))
+            {
+                onInvalidated();
+                throw new InvalidOperationException("引擎会话已切换，原启动请求已失效，请重新发起。");
+            }
+        }
+
+        EnsureBoundSession();
+
+        async Task DiscardTokenSafelyAsync()
+        {
+            if (launch.Parameters.GetValueOrDefault("output_token") is string token &&
+                string.Equals(host.Events.Session, boundSession, StringComparison.Ordinal))
+            {
+                try { await host.CallAsync(new { op = "discard_text_output", session_id = boundSession, output_token = token }); }
+                catch { /* Best-effort token cleanup on non-timeout failure. */ }
+            }
+        }
+
+        async Task<(bool Found, LaunchOutcome Outcome)> TryAdoptExistingAsync()
+        {
+            EnsureBoundSession();
+            try
+            {
+                var qexec = await host.RequestInSessionAsync(boundSession, "query_execution", new { client_run_id = launch.ClientRunId });
+                EnsureBoundSession();
+                var st = qexec.GetProperty("state");
+                string execId = st.GetProperty("execution_id").GetString()!;
+                onResolved();
+                ApplyStatePayload(st, titleOverride: launch.Title, allowTerminalAdd: true);
+                var currentActive = active.GetValueOrDefault(execId);
+                if (currentActive != null)
+                {
+                    SelectedId = execId;
+                    await SyncHostSelectionAsync(execId, boundSession);
+                    Changed?.Invoke();
+                }
+                var terminal = currentActive == null && LastTerminal?.Id == execId ? LastTerminal : null;
+                return (true, new(execId, currentActive, terminal));
+            }
+            catch (HostException ex) when (ex.Error.Code == "INVALID_STATE")
+            {
+                EnsureBoundSession();
+                return (false, default);
+            }
+        }
+
+        if (launch.LastRequest != null)
+        {
+            if (!string.Equals(launch.LastRequest.Session, boundSession, StringComparison.Ordinal))
+            {
+                onInvalidated();
+                throw new InvalidOperationException("引擎会话已切换，原启动请求已失效，请重新发起。");
+            }
+
+            JsonElement qreq;
+            try
+            {
+                EnsureBoundSession();
+                qreq = await host.QueryAsync(launch.LastRequest);
+                EnsureBoundSession();
+            }
+            catch (HostException ex) when (ex.Error.Code == "ENGINE_UNAVAILABLE")
+            {
+                onInvalidated();
+                throw;
+            }
+            string qstatus = qreq.GetProperty("status").GetString() ?? "unknown";
+            if (qstatus == "completed")
+            {
+                var resp = qreq.GetProperty("response");
+                if (resp.ValueKind == JsonValueKind.Object && resp.TryGetProperty("code", out var errCodeEl))
+                {
+                    string errCode = errCodeEl.GetString() ?? "INTERNAL_ERROR";
+                    if (errCode != "INTERNAL_ERROR")
+                    {
+                        onInvalidated();
+                        await DiscardTokenSafelyAsync();
+                        throw new HostException(resp.Deserialize<ProtocolError>(WireContracts.Json)!);
+                    }
+                }
+                else if (resp.ValueKind == JsonValueKind.Object && resp.TryGetProperty("execution_id", out var eidEl))
+                {
+                    EnsureBoundSession();
+                    string execId = eidEl.GetString()!;
+                    onResolved();
+                    await TrackStartedInSessionAsync(boundSession, execId, launch.Kind, launch.Title, launch.ScriptId);
+                    return new(execId, active.GetValueOrDefault(execId), LastTerminal?.Id == execId ? LastTerminal : null);
+                }
+            }
+
+            var adopted = await TryAdoptExistingAsync();
+            if (adopted.Found) return adopted.Outcome;
+
+            if (qstatus == "pending")
+                throw new InvalidOperationException($"原启动请求 ({launch.LastRequest.Id}) 仍在处理中，请稍后再次核对。");
+        }
+
+        EnsureBoundSession();
+        if (Active.Count >= MaxConcurrentRoots)
+            throw new InvalidOperationException($"已有 {MaxConcurrentRoots} 个任务在运行，请先停止其中一个再启动。");
+
+        var req = host.BeginRequestInSession(boundSession, launch.Command, launch.Parameters);
+        launch.LastRequest = req;
+        try
+        {
+            var accepted = await req.Completion;
+            EnsureBoundSession();
+            string execId = accepted.GetProperty("execution_id").GetString()!;
+            onResolved();
+            await TrackStartedInSessionAsync(boundSession, execId, launch.Kind, launch.Title, launch.ScriptId);
+            return new(execId, active.GetValueOrDefault(execId), LastTerminal?.Id == execId ? LastTerminal : null);
+        }
+        catch (HostException ex) when (
+            ex.Error.Code == "INTERNAL_ERROR" &&
+            ex.Error.Details.ValueKind == JsonValueKind.Object &&
+            ex.Error.Details.TryGetProperty("deadline_ms", out _) &&
+            string.Equals(host.Events.Session, boundSession, StringComparison.Ordinal))
+        {
+            throw;
+        }
+        catch
+        {
+            onInvalidated();
+            await DiscardTokenSafelyAsync();
+            throw;
+        }
     }
 
     internal void Reset()

@@ -335,7 +335,18 @@ public sealed partial class GroupsView : UserControl
     internal Task ApplyExternalConditionAsync(string type, object paramsObj)
     {
         ConditionsEditor.AppendLeaf(type, paramsObj);
+        RestoreFocus(toConditions: true);
         return Task.CompletedTask;
+    }
+
+    internal void RestoreFocus(bool toConditions = false)
+    {
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            if (!IsLoaded) return;
+            if (toConditions) ConditionsEditor.FocusPrimaryInput();
+            else TargetName.Focus(FocusState.Programmatic);
+        });
     }
 
     private async void NewTarget(object s, RoutedEventArgs e) => await session.Run(async () =>
@@ -372,7 +383,7 @@ public sealed partial class GroupsView : UserControl
             SecondaryButtonText = "放弃修改", CloseButtonText = "继续编辑"
         };
         var choice = await dialog.ShowAsync();
-        if (choice == ContentDialogResult.None) return false;
+        if (choice == ContentDialogResult.None) { RestoreFocus(); return false; }
         if (choice == ContentDialogResult.Primary) await SaveDraft(); else await ResetDraft(activeGroup?.Id);
         return true;
     }

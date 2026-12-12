@@ -44,16 +44,17 @@
             <Border Grid.Column="1" Style="{StaticResource Card}" Padding="14">
                 <Grid RowSpacing="10">
                     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-                    <ToggleSwitch x:Name="LabModeSwitch" OffContent="目标测试" OnContent="单项原子工具" Toggled="SwitchLabMode"
-                        AutomationProperties.AutomationId="LabModeSwitch"/>
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                        <ToggleSwitch x:Name="LabModeSwitch" OffContent="目标测试" OnContent="单项原子工具" Toggled="SwitchLabMode"
+                            AutomationProperties.AutomationId="LabModeSwitch"/>
+                        <Button Grid.Column="1" x:Name="CancelJobButton" Content="取消识别" IsEnabled="False" Click="CancelActiveJob"
+                            VerticalAlignment="Center" AutomationProperties.AutomationId="LabCancelJob"/>
+                    </Grid>
                     <StackPanel Grid.Row="1" x:Name="TargetTestPanel" Spacing="10">
                         <ComboBox x:Name="TargetPicker" Header="目标或编辑中的草稿" HorizontalAlignment="Stretch"
                             AutomationProperties.AutomationId="LabTargetPicker"/>
-                        <StackPanel Orientation="Horizontal" Spacing="8">
-                            <Button x:Name="RunTargetButton" Content="运行目标识别" Style="{StaticResource AccentButtonStyle}"
-                                Click="RunTargetEvaluation" AutomationProperties.AutomationId="LabRunTarget"/>
-                            <Button x:Name="CancelJobButton" Content="取消" IsEnabled="False" Click="CancelActiveJob"/>
-                        </StackPanel>
+                        <Button x:Name="RunTargetButton" Content="运行目标识别" Style="{StaticResource AccentButtonStyle}"
+                            Click="RunTargetEvaluation" AutomationProperties.AutomationId="LabRunTarget"/>
                     </StackPanel>
                     <StackPanel Grid.Row="1" x:Name="AtomicToolPanel" Visibility="Collapsed" Spacing="10">
                         <ComboBox x:Name="AtomicToolPicker" Header="独立原子识别能力" SelectedIndex="0" HorizontalAlignment="Stretch"
@@ -66,7 +67,7 @@
                         <StackPanel x:Name="OcrOptions" Spacing="8">
                             <ComboBox x:Name="OcrModelPicker" Header="OCR 模型" HorizontalAlignment="Stretch"/>
                             <StackPanel Orientation="Horizontal" Spacing="8">
-                                <Button Content="识别全部文字" Style="{StaticResource AccentButtonStyle}" Click="RunOcr" AutomationProperties.AutomationId="LabRunOcr"/>
+                                <Button x:Name="RunOcrButton" Content="识别全部文字" Style="{StaticResource AccentButtonStyle}" Click="RunOcr" AutomationProperties.AutomationId="LabRunOcr"/>
                                 <Button x:Name="SendOcrToTarget" Content="生成 OCR 条件" Visibility="Collapsed" Click="PushOcrCondition"/>
                             </StackPanel>
                         </StackPanel>
@@ -78,7 +79,7 @@
                             <TextBlock x:Name="PatchLabel" Text="尚未选择模板样本" Style="{StaticResource CaptionTextBlockStyle}"
                                 Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"/>
                             <NumberBox x:Name="AtomicThreshold" Header="匹配阈值 (0–1)" Minimum="0" Maximum="1" Value="0.85" SmallChange="0.05"/>
-                            <Button Content="执行单图匹配" Style="{StaticResource AccentButtonStyle}" Click="RunPatchMatch" AutomationProperties.AutomationId="LabRunPatchMatch"/>
+                            <Button x:Name="RunPatchMatchButton" Content="执行单图匹配" Style="{StaticResource AccentButtonStyle}" Click="RunPatchMatch" AutomationProperties.AutomationId="LabRunPatchMatch"/>
                         </StackPanel>
                         <StackPanel x:Name="ColorOptions" Visibility="Collapsed" Spacing="8">
                             <ComboBox x:Name="ColorSpacePicker" Header="色彩空间" SelectedIndex="0" HorizontalAlignment="Stretch" SelectionChanged="ColorSpaceChanged">
@@ -97,7 +98,7 @@
                                 <NumberBox x:Name="TolC3" Grid.Column="2" Header="容差 3" Minimum="0" Maximum="255" Value="15"/>
                             </Grid>
                             <StackPanel Orientation="Horizontal" Spacing="8">
-                                <Button Content="执行颜色检测" Style="{StaticResource AccentButtonStyle}" Click="RunColorDetect" AutomationProperties.AutomationId="LabRunColor"/>
+                                <Button x:Name="RunColorButton" Content="执行颜色检测" Style="{StaticResource AccentButtonStyle}" Click="RunColorDetect" AutomationProperties.AutomationId="LabRunColor"/>
                                 <Button Content="生成颜色条件" Click="PushColorCondition"/>
                             </StackPanel>
                         </StackPanel>

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.UI.Xaml;
@@ -5,11 +6,25 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using ScreenTrigger.Contracts;
 using ScreenTrigger.Import;
+using Windows.Globalization.NumberFormatting;
 
 namespace ScreenTrigger.User;
 
 public sealed partial class ConditionTreeEditor : UserControl
 {
+    private sealed class ExactNumberFormatter : INumberFormatter2, INumberParser
+    {
+        public string FormatDouble(double value) => double.IsFinite(value) ? value.ToString("G15", CultureInfo.InvariantCulture) : "";
+        public string FormatInt(long value) => value.ToString(CultureInfo.InvariantCulture);
+        public string FormatUInt(ulong value) => value.ToString(CultureInfo.InvariantCulture);
+        public double? ParseDouble(string text) =>
+            double.TryParse(text?.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) && double.IsFinite(v) ? v : null;
+        public long? ParseInt(string text) =>
+            long.TryParse(text?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long v) ? v : null;
+        public ulong? ParseUInt(string text) =>
+            ulong.TryParse(text?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong v) ? v : null;
+    }
+
     private abstract class CNode
     {
         public CBranch? Parent { get; set; }
@@ -25,9 +40,11 @@ public sealed partial class ConditionTreeEditor : UserControl
         public string Type { get; set; } = "template";
         public JsonObject Params { get; set; } = new() { ["threshold"] = 0.85 };
         public JsonObject? Roi { get; set; }
+        public string? ValidationError { get; set; }
     }
     private sealed record RowItem(CNode Node, int Depth, string Text);
 
+    private static readonly ExactNumberFormatter TemplateFormatter = new();
     private CBranch root = DefaultTree();
     private string anchorId = "c1";
     private readonly List<RowItem> flattened = [];
@@ -41,6 +58,9 @@ public sealed partial class ConditionTreeEditor : UserControl
     public ConditionTreeEditor()
     {
         InitializeComponent();
+        TplScaleMin.NumberFormatter = TemplateFormatter;
+        TplScaleMax.NumberFormatter = TemplateFormatter;
+        TplStep.NumberFormatter = TemplateFormatter;
         RefreshAll();
     }
 
@@ -110,6 +130,13 @@ public sealed partial class ConditionTreeEditor : UserControl
     {
         foreach (var leaf in AllLeaves())
         {
+            if (!string.IsNullOrEmpty(leaf.ValidationError))
+                throw new InvalidOperationException($"条件 {leaf.Id}：{leaf.ValidationError}");
+            if (leaf.Type == "template")
+            {
+                if (ValidateTemplateParamsObject(leaf.Params) is string tplError)
+                    throw new InvalidOperationException($"条件 {leaf.Id}：{tplError}");
+            }
             if (leaf.Type != "ocr") continue;
             var text = leaf.Params["text"]?.GetValue<string>();
             if (string.IsNullOrEmpty(text))
@@ -118,6 +145,30 @@ public sealed partial class ConditionTreeEditor : UserControl
             if (string.IsNullOrWhiteSpace(modelId))
                 throw new InvalidOperationException($"条件 {leaf.Id}（文字识别）必须填写 OCR 模型 ID。");
         }
+    }
+
+    private static string? ValidateTemplateParamsObject(JsonObject p)
+    {
+        if (p["threshold"] is not JsonValue tv || !tv.TryGetValue(out double thr) || !double.IsFinite(thr) || thr < 0 || thr > 1)
+            return "相似度阈值必须在 0 到 1 之间。";
+        if (p.TryGetPropertyValue("scale_range", out var srNode) && srNode != null)
+        {
+            if (srNode is not JsonArray arr || arr.Count != 2 ||
+                arr[0] is not JsonValue v0 || !v0.TryGetValue(out double lo) ||
+                arr[1] is not JsonValue v1 || !v1.TryGetValue(out double hi) ||
+                !double.IsFinite(lo) || !double.IsFinite(hi))
+                return "缩放区间必须包含两个有效数值。";
+            if (lo < 0 || lo > 1 || hi < 0 || hi > 1)
+                return "缩放区间上下界必须在 0 到 1 之间。";
+            if (lo > hi)
+                return "最小缩放不能大于最大缩放。";
+        }
+        if (p.TryGetPropertyValue("step", out var stepNode) && stepNode != null)
+        {
+            if (stepNode is not JsonValue sv || !sv.TryGetValue(out double st) || !double.IsFinite(st) || st <= 0)
+                return "缩放步长必须大于 0。";
+        }
+        return null;
     }
 
     internal JsonElement BuildConditionsJson()
@@ -195,7 +246,7 @@ public sealed partial class ConditionTreeEditor : UserControl
         return "c_" + Guid.NewGuid().ToString("N")[..4];
     }
 
-    private void RefreshAll(bool notify = true)
+    private void RefreshAll(bool notify = true, bool repopulateForm = true)
     {
         updatingUi = true;
         try
@@ -229,7 +280,13 @@ public sealed partial class ConditionTreeEditor : UserControl
             if (!leafIds.Contains(anchorId) && leafIds.Count > 0) anchorId = leafIds[0];
             AnchorPicker.SelectedItem = anchorId;
 
-            PopulateLeafForm();
+            if (repopulateForm) PopulateLeafForm();
+            else if (selected is CLeaf curLeaf && curLeaf.Type == "template")
+            {
+                string? tplErr = curLeaf.ValidationError ?? ValidateTemplateParamsObject(curLeaf.Params);
+                TemplateError.Text = tplErr ?? "";
+                TemplateError.Visibility = string.IsNullOrEmpty(tplErr) ? Visibility.Collapsed : Visibility.Visible;
+            }
             UpdateActionButtons();
             RawJsonBox.Text = BuildConditionsJson().GetRawText();
             JsonError.Text = "";
@@ -290,7 +347,13 @@ public sealed partial class ConditionTreeEditor : UserControl
                 TplScaleMin.IsEnabled = TplScaleMax.IsEnabled = hasRange;
                 TplScaleMin.Value = hasRange ? scaleArr![0]!.GetValue<double>() : 0.85;
                 TplScaleMax.Value = hasRange ? scaleArr![1]!.GetValue<double>() : 1.0;
-                TplStep.Value = leaf.Params["step"]?.GetValue<double>() ?? 0.01;
+                bool hasStep = leaf.Params.TryGetPropertyValue("step", out var stepVal) && stepVal != null;
+                TplCustomStep.IsChecked = hasStep;
+                TplStep.IsEnabled = hasStep;
+                TplStep.Value = hasStep ? stepVal!.GetValue<double>() : 0.01;
+                string? tplErr = leaf.ValidationError ?? ValidateTemplateParamsObject(leaf.Params);
+                TemplateError.Text = tplErr ?? "";
+                TemplateError.Visibility = string.IsNullOrEmpty(tplErr) ? Visibility.Collapsed : Visibility.Visible;
                 break;
             case "contour":
                 CntThreshold.Value = leaf.Params["threshold"]?.GetValue<double>() ?? 0.85;
@@ -352,7 +415,7 @@ public sealed partial class ConditionTreeEditor : UserControl
         ClrC3.Header = hsv ? "V (0–100)" : "B (0–255)";
     }
 
-    private void CommitLeafFromForm()
+    private void CommitLeafFromForm(bool repopulateForm = true)
     {
         if (updatingUi || selected is not CLeaf leaf) return;
         var newId = LeafIdBox.Text.Trim();
@@ -361,9 +424,10 @@ public sealed partial class ConditionTreeEditor : UserControl
             if (anchorId == leaf.Id) anchorId = newId;
             leaf.Id = newId;
         }
+        leaf.ValidationError = null;
         leaf.Params = leaf.Type switch
         {
-            "template" => BuildTemplateParams(),
+            "template" => BuildTemplateParams(leaf),
             "contour" => BuildContourParams(),
             "feature_match" => new JsonObject
             {
@@ -390,21 +454,77 @@ public sealed partial class ConditionTreeEditor : UserControl
                 ["width"] = Math.Max(1, (int)RoiW.Value), ["height"] = Math.Max(1, (int)RoiH.Value)
             }
             : null;
-        RefreshAll();
+        RefreshAll(repopulateForm: repopulateForm);
     }
 
-    private JsonObject BuildTemplateParams()
+    private JsonObject BuildTemplateParams(CLeaf leaf)
     {
-        var p = new JsonObject { ["threshold"] = Math.Clamp(TplThreshold.Value, 0, 1) };
-        if (TplAllowScale.IsChecked == true)
+        double thr = TplThreshold.Value;
+        var p = new JsonObject();
+        if (!double.IsFinite(thr) || thr < 0 || thr > 1)
         {
+            leaf.ValidationError = "相似度阈值必须在 0 到 1 之间。";
+            p["threshold"] = leaf.Params["threshold"] is { } prevThr ? JsonNode.Parse(prevThr.ToJsonString()) : 0.85;
+        }
+        else if (leaf.Params["threshold"] is JsonValue pt && pt.TryGetValue(out double ptVal) && ptVal == thr)
+        {
+            p["threshold"] = JsonNode.Parse(pt.ToJsonString());
+        }
+        else
+        {
+            p["threshold"] = thr;
+        }
+
+        if (TplAllowScale.IsChecked == true)
             p["allow_scale"] = true;
-            if (TplCustomRange.IsChecked == true)
+        else if (leaf.Params.ContainsKey("allow_scale"))
+            p["allow_scale"] = false;
+
+        // Preserve scale_range and step independently of allow_scale (backend allows allow_scale=false with saved range/step).
+        if (TplCustomRange.IsChecked == true)
+        {
+            double lo = TplScaleMin.Value, hi = TplScaleMax.Value;
+            if (!double.IsFinite(lo) || !double.IsFinite(hi))
             {
-                double lo = Math.Clamp(TplScaleMin.Value, 0.1, 1.0), hi = Math.Clamp(TplScaleMax.Value, lo, 1.0);
-                p["scale_range"] = new JsonArray(lo, hi);
+                leaf.ValidationError ??= "缩放区间上下界必须为 0 到 1 之间的有效数值。";
+                if (leaf.Params["scale_range"] is JsonArray prev && prev.Count == 2)
+                    p["scale_range"] = JsonNode.Parse(prev.ToJsonString());
             }
-            p["step"] = Math.Clamp(TplStep.Value, 0.01, 0.5);
+            else
+            {
+                if (leaf.Params["scale_range"] is JsonArray prevArr && prevArr.Count == 2 &&
+                    prevArr[0] is JsonValue v0 && v0.TryGetValue(out double p0) && p0 == lo &&
+                    prevArr[1] is JsonValue v1 && v1.TryGetValue(out double p1) && p1 == hi)
+                {
+                    p["scale_range"] = JsonNode.Parse(prevArr.ToJsonString());
+                }
+                else
+                {
+                    p["scale_range"] = new JsonArray(lo, hi);
+                }
+                if (lo < 0 || lo > 1 || hi < 0 || hi > 1)
+                    leaf.ValidationError ??= "缩放区间上下界必须在 0 到 1 之间。";
+                else if (lo > hi)
+                    leaf.ValidationError ??= "最小缩放不能大于最大缩放。";
+            }
+        }
+        if (TplCustomStep.IsChecked == true)
+        {
+            double step = TplStep.Value;
+            if (!double.IsFinite(step))
+            {
+                leaf.ValidationError ??= "缩放步长必须为大于 0 的有效数值。";
+                if (leaf.Params["step"] != null)
+                    p["step"] = JsonNode.Parse(leaf.Params["step"]!.ToJsonString());
+            }
+            else
+            {
+                if (leaf.Params["step"] is JsonValue prevStep && prevStep.TryGetValue(out double ps) && ps == step)
+                    p["step"] = JsonNode.Parse(prevStep.ToJsonString());
+                else
+                    p["step"] = step;
+                if (step <= 0) leaf.ValidationError ??= "缩放步长必须大于 0。";
+            }
         }
         return p;
     }
@@ -559,9 +679,10 @@ public sealed partial class ConditionTreeEditor : UserControl
         leaf.Params = DefaultParamsFor(nextType);
         RefreshAll();
     }
-    private void ParamChanged(NumberBox s, NumberBoxValueChangedEventArgs e) => CommitLeafFromForm();
+    private void ParamChanged(NumberBox s, NumberBoxValueChangedEventArgs e) => CommitLeafFromForm(repopulateForm: false);
     private void TemplateScaleToggled(object s, RoutedEventArgs e) => CommitLeafFromForm();
     private void TemplateCustomRangeToggled(object s, RoutedEventArgs e) => CommitLeafFromForm();
+    private void TemplateCustomStepToggled(object s, RoutedEventArgs e) => CommitLeafFromForm();
     private void OcrTextChanged(object s, TextChangedEventArgs e) => CommitLeafFromForm();
     private void OcrComboChanged(object s, SelectionChangedEventArgs e) => CommitLeafFromForm();
     private void OcrModelSubmitted(ComboBox s, ComboBoxTextSubmittedEventArgs args) => CommitLeafFromForm();
@@ -597,5 +718,11 @@ public sealed partial class ConditionTreeEditor : UserControl
             LoadConditionElement(doc.RootElement.Clone(), notify: true);
         }
         catch (Exception ex) { JsonError.Text = $"JSON 无效：{ex.Message}"; }
+    }
+
+    internal void FocusPrimaryInput()
+    {
+        if (LeafFormCard.Visibility == Visibility.Visible) LeafIdBox.Focus(FocusState.Programmatic);
+        else NodesList.Focus(FocusState.Programmatic);
     }
 }

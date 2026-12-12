@@ -121,7 +121,10 @@ internal sealed class AssemblyAction
                     ? literals[0]
                     : inner[(First.Length + 1)..^1];
                 string suffix = string.IsNullOrWhiteSpace(argText) ? "" : ", " + argText;
-                return new(this, values, $"action_with_policy({normalized.ToLuaTable()}, \"{First}\"{suffix})") { Policy = normalized };
+                string wrapped = $"action_with_policy({normalized.ToLuaTable()}, \"{First}\"{suffix})";
+                return prior != null
+                    ? prior with { Values = values, Source = wrapped, Policy = normalized, Slots = null }
+                    : new(this, values, wrapped) { Policy = normalized };
             }
         }
         if (prior?.Slots is { } spans && prior.Policy is null or { IsAllInherit: true })
@@ -131,7 +134,10 @@ internal sealed class AssemblyAction
                 if (values[i] != prior.Values[i]) edited.Remove(spans[i].Start, spans[i].Length).Insert(spans[i].Start, literals[i]);
             return prior with { Values = values, Source = edited.ToString(), Policy = null };
         }
-        return new(this, values, Slot.Replace(template, m => literals[int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture)]));
+        string rendered = Slot.Replace(template, m => literals[int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture)]);
+        return prior != null
+            ? prior with { Values = values, Source = rendered, Policy = null, Slots = null }
+            : new(this, values, rendered);
     }
 
     internal ScriptStep? Read(LuaSyntax doc, LuaStatement stmt)

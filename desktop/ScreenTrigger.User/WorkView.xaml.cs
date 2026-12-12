@@ -11,10 +11,13 @@ public sealed partial class WorkView : UserControl
     private readonly WorkspaceSurface surface;
     private readonly ExecutionHub hub;
     private Func<Task>? reloadCatalog;
-    private string? execution, pendingRunTitle;
-    private Dictionary<string, object?>? pending;
+    private string? execution;
+    private PendingLaunch? pending, pendingParallel;
+    private readonly Dictionary<string, PendingLaunch> pendingHotkeys = [];
     private bool loadingDefaults, appliedDefaults;
     private IReadOnlyList<CatalogItem> stopTargets = [];
+    private string? lastArgsScriptId;
+    private string lastAutoFilledArgs = "{}";
 
     internal WorkView(UserSession session, WorkspaceSurface surface, ExecutionHub hub)
     {
@@ -81,6 +84,7 @@ public sealed partial class WorkView : UserControl
         HotkeyPicker.IsEnabled = script != null && session.Ready;
         OutputBox.SetActiveKey(script?.Id, script != null);
 
+        string nextAutoArgs = "{}";
         if (script != null && script.Document.TryGetProperty("parameters", out var parms) && parms.GetArrayLength() > 0)
         {
             var hints = new List<string>();
@@ -97,16 +101,24 @@ public sealed partial class WorkView : UserControl
             }
             ParameterHints.Text = "声明参数：\n" + string.Join("\n", hints);
             ParameterHints.Visibility = Visibility.Visible;
-            if (string.IsNullOrWhiteSpace(Arguments.Text) || Arguments.Text.Trim() == "{}")
-            {
-                if (defaults.Count > 0) Arguments.Text = JsonSerializer.Serialize(defaults, new JsonSerializerOptions { WriteIndented = true });
-            }
+            if (defaults.Count > 0)
+                nextAutoArgs = JsonSerializer.Serialize(defaults, new JsonSerializerOptions { WriteIndented = true });
         }
         else
         {
             ParameterHints.Visibility = Visibility.Collapsed;
             ParameterHints.Text = "";
         }
+        static string NormEol(string? s) => (s ?? "").Replace("\r\n", "\n").Replace("\r", "\n");
+        bool isUntouchedAuto = string.IsNullOrWhiteSpace(Arguments.Text)
+            || Arguments.Text.Trim() == "{}"
+            || NormEol(Arguments.Text) == NormEol(lastAutoFilledArgs);
+        if (isUntouchedAuto && (script?.Id != lastArgsScriptId || NormEol(nextAutoArgs) != NormEol(lastAutoFilledArgs)))
+        {
+            Arguments.Text = nextAutoArgs;
+            lastAutoFilledArgs = Arguments.Text;
+        }
+        lastArgsScriptId = script?.Id;
     }
 
     private void PopulateHotkeys(object sender, object e)
@@ -162,7 +174,10 @@ public sealed partial class WorkView : UserControl
 
         PauseButton.Visibility = active != null && active.Status is "running" or "starting" ? Visibility.Visible : Visibility.Collapsed;
         ResumeButton.Visibility = active != null && active.Status == "paused" ? Visibility.Visible : Visibility.Collapsed;
-        StartParallelButton.Visibility = execution != null && canStart && hasSlot ? Visibility.Visible : Visibility.Collapsed;
+        bool showParallel = (execution != null && canStart && hasSlot) || pendingParallel != null;
+        StartParallelButton.Visibility = showParallel ? Visibility.Visible : Visibility.Collapsed;
+        StartParallelButton.IsEnabled = showParallel;
+        StartParallelButton.Content = pendingParallel != null ? "核对并行启动" : "并行再启动";
 
         Count.IsEnabled = Mode.SelectedIndex == 1;
         StopTarget.Visibility = Mode.SelectedIndex == 3 ? Visibility.Visible : Visibility.Collapsed;
@@ -190,8 +205,9 @@ public sealed partial class WorkView : UserControl
     internal Task AssignOutput(string draft, string script) => OutputBox.AssignAsync(draft, script);
     internal Task<string?> ChooseOutput(string key, string? mode = null) => OutputBox.ChooseAsync(key, mode);
 
-    private async Task<Dictionary<string, object?>?> MakeRequest(ScriptRow? explicitScript = null)
+    private async Task<PendingLaunch?> MakePendingLaunchAsync(ScriptRow? explicitScript = null)
     {
+        var activeSession = session.Host?.Events.Session ?? throw new InvalidOperationException("引擎会话尚未就绪。");
         var script = explicitScript ?? Script.SelectedItem as ScriptRow;
         if (!ScopeCard.HasSelection || script == null)
             throw new InvalidOperationException("请选择操作区域和脚本。");
@@ -215,6 +231,7 @@ public sealed partial class WorkView : UserControl
             RunStatus.Text = "已取消选择 OCR 模型。";
             return null;
         }
+        string clientRunId = Guid.NewGuid().ToString();
         request["script_id"] = script.Id;
         request["args"] = args;
         request["mode"] = mode;
@@ -223,7 +240,7 @@ public sealed partial class WorkView : UserControl
         request["debug"] = false;
         request["frequency_hz"] = freq;
         request["total_timeout_ms"] = timeoutMs;
-        request["client_run_id"] = Guid.NewGuid().ToString();
+        request["client_run_id"] = clientRunId;
 
         var usage = ScriptAssembly.OcrUsage(source);
         bool needOutput = OutputBox.ExplicitModeSelected || usage.Export || OutputBox.PathFor(script.Id) != null;
@@ -233,64 +250,95 @@ public sealed partial class WorkView : UserControl
             if (token == null) { RunStatus.Text = "已取消选择 TXT 文件。"; return null; }
             request["output_token"] = token;
         }
-        pendingRunTitle = script.Name;
-        return request;
+        if (!string.Equals(session.Host?.Events.Session, activeSession, StringComparison.Ordinal))
+            throw new InvalidOperationException("引擎会话已切换，原启动准备已失效，请重新发起。");
+        return new PendingLaunch
+        {
+            Session = activeSession,
+            Command = "execute_script",
+            Kind = "script",
+            Title = script.Name,
+            ScriptId = script.Id,
+            ClientRunId = clientRunId,
+            Parameters = request,
+        };
     }
 
     internal async Task TriggerByHotkeyAsync(ScriptRow script) => await session.Run(async () =>
     {
-        if (hub.Active.Count >= ExecutionHub.MaxConcurrentRoots)
-            throw new InvalidOperationException("已有 3 个任务在运行，请先停止其中一个再通过热键启动。");
-        var req = await MakeRequest(script);
-        if (req == null) return;
-        await LaunchRequestAsync(req, script);
+        var launch = pendingHotkeys.GetValueOrDefault(script.Id);
+        if (launch == null)
+        {
+            if (hub.Active.Count >= ExecutionHub.MaxConcurrentRoots)
+                throw new InvalidOperationException("已有 3 个任务在运行，请先停止其中一个再通过热键启动。");
+            launch = await MakePendingLaunchAsync(script);
+            if (launch == null) return;
+            pendingHotkeys[script.Id] = launch;
+        }
+        await LaunchPendingAsync(launch,
+            onResolved: () => pendingHotkeys.Remove(script.Id),
+            onInvalidated: () => pendingHotkeys.Remove(script.Id));
     });
 
-    private async void StartOrStop(object s, RoutedEventArgs e) => await session.Run(async () =>
+    private async void StartOrStop(object s, RoutedEventArgs e)
     {
-        if (execution != null) { await hub.ControlAsync(execution, "stop_script"); return; }
-        pending ??= await MakeRequest();
-        if (pending == null) return;
-        await LaunchRequestAsync(pending, (ScriptRow)Script.SelectedItem!);
-    });
+        if (execution is { } execId)
+        {
+            try { await hub.ControlAsync(execId, "stop_script"); }
+            catch (Exception ex) { session.Error(ex); }
+            return;
+        }
+        await session.Run(async () =>
+        {
+            pending ??= await MakePendingLaunchAsync();
+            if (pending == null) return;
+            await LaunchPendingAsync(pending, onResolved: () => pending = null, onInvalidated: () => pending = null);
+        });
+    }
 
     private async void StartParallel(object s, RoutedEventArgs e) => await session.Run(async () =>
     {
-        var req = await MakeRequest();
-        if (req == null) return;
-        await LaunchRequestAsync(req, (ScriptRow)Script.SelectedItem!);
+        var launch = pendingParallel;
+        if (launch == null)
+        {
+            if (hub.Active.Count >= ExecutionHub.MaxConcurrentRoots)
+                throw new InvalidOperationException("已有 3 个任务在运行，请先停止其中一个再并行启动。");
+            launch = await MakePendingLaunchAsync();
+            if (launch == null) return;
+            pendingParallel = launch;
+        }
+        await LaunchPendingAsync(launch,
+            onResolved: () => pendingParallel = null,
+            onInvalidated: () => pendingParallel = null);
     });
 
-    private async Task LaunchRequestAsync(Dictionary<string, object?> req, ScriptRow script)
+    private async Task LaunchPendingAsync(PendingLaunch launch, Action onResolved, Action onInvalidated)
     {
         try
         {
-            var accepted = await session.Call("execute_script", req);
-            var id = accepted.GetProperty("execution_id").GetString()!;
-            pending = null;
-            execution = id;
-            RunStatus.Text = $"「{script.Name}」正在启动";
-            session.Log(RunStatus.Text);
-            var tracked = await hub.TrackStartedAsync(id, "script", script.Name, script.Id);
-            RunStatus.Text = tracked.CompactSummary;
-        }
-        catch (Host.HostException ex) when (ex.Error.Code != "INTERNAL_ERROR")
-        {
-            pending = null;
-            if (req.GetValueOrDefault("output_token") is string token)
-                await session.Host!.CallAsync(new { op = "discard_text_output", session_id = session.Host.Events.Session, output_token = token });
-            throw;
+            var outcome = await hub.LaunchWithVerificationAsync(launch, onResolved, onInvalidated);
+            if (outcome.Active != null)
+            {
+                execution = outcome.ExecutionId;
+                RunStatus.Text = outcome.Active.CompactSummary;
+            }
+            else if (outcome.Terminal != null)
+            {
+                execution = null;
+                RunStatus.Text = ExecutionHub.FormatTerminalMessage(outcome.Terminal);
+            }
         }
         finally { UpdateControls(); }
     }
 
-    private async void PauseOrResume(object s, RoutedEventArgs e) => await session.Run(async () =>
+    private async void PauseOrResume(object s, RoutedEventArgs e)
     {
-        if (execution == null) return;
-        var active = hub.Active.FirstOrDefault(a => a.Id == execution);
+        if (execution is not { } execId) return;
+        var active = hub.Active.FirstOrDefault(a => a.Id == execId);
         if (active == null) return;
-        await hub.ControlAsync(execution, active.Status == "paused" ? "resume_script" : "pause_script");
-    });
+        try { await hub.ControlAsync(execId, active.Status == "paused" ? "resume_script" : "pause_script"); }
+        catch (Exception ex) { session.Error(ex); }
+    }
 
     private void OnHubStateUpdated(ActiveExecution item)
     {
@@ -321,8 +369,9 @@ public sealed partial class WorkView : UserControl
 
     internal void Reset()
     {
-        execution = pendingRunTitle = null;
-        pending = null;
+        execution = null;
+        pending = pendingParallel = null;
+        pendingHotkeys.Clear();
         appliedDefaults = false;
         OutputBox.Reset();
         ScopeCard.Reset();

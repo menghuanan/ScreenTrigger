@@ -222,18 +222,72 @@ pub extern "C" fn st_host_abi_version() -> u32 {
     ABI_VERSION
 }
 
-#[cfg(not(debug_assertions))]
 static OPEN_ERROR: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn set_open_error(message: String) {
+    *OPEN_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = message;
+}
+
+fn resolve_startup_root() -> Result<(std::path::PathBuf, bool, Option<std::path::PathBuf>), String> {
+    #[cfg(not(debug_assertions))]
+    {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe_dir = exe.parent().ok_or("无法定位应用目录")?.to_path_buf();
+        let (dir, portable) = crate::portable::determine_root(&exe_dir)?;
+        let weights = exe_dir.join("resources").join("weights");
+        Ok((dir, portable, weights.is_dir().then_some(weights)))
+    }
+    #[cfg(debug_assertions)]
+    {
+        Ok((crate::sidecar::resolve_data_dir(), false, None))
+    }
+}
+
+fn prepare_startup_root(
+    dir: &std::path::Path,
+    portable: bool,
+    weights: Option<&std::path::Path>,
+) -> Result<(), String> {
+    crate::portable::apply_pending_migration(dir, portable, weights)?;
+    if portable {
+        crate::portable::ensure_portable_layout(dir)?;
+    }
+    Ok(())
+}
 
 #[no_mangle]
 pub extern "C" fn st_host_open_error(event: Option<Receiver>) {
-    #[cfg(not(debug_assertions))]
     if let Some(send) = event {
-        let error = OPEN_ERROR.lock().unwrap_or_else(|e|e.into_inner());
-        if let Ok(bytes) = serde_json::to_vec(&*error) { send(bytes.as_ptr(),bytes.len()); }
+        let error = OPEN_ERROR.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(bytes) = serde_json::to_vec(&*error) {
+            send(bytes.as_ptr(), bytes.len());
+        }
     }
-    #[cfg(debug_assertions)]
-    let _ = event;
+}
+
+#[no_mangle]
+pub extern "C" fn st_host_confirm_migration_recovery(restore_backup: i32, reply: Option<Receiver>) -> i32 {
+    let Some(send) = reply else {
+        return -1;
+    };
+    let res = resolve_startup_root()
+        .map_err(|e| IpcError::new("STORAGE_ERROR", &e, false))
+        .and_then(|(dir, _, _)| {
+            crate::portable::confirm_migration_recovery(&dir, restore_backup != 0)
+                .map_err(|err| IpcError::new(err.code, &err.message, err.retryable))
+        });
+    let frame = match res {
+        Ok(data) => serde_json::json!({ "success": true, "data": data }),
+        Err(err) => serde_json::json!({
+            "success": false,
+            "error": { "code": err.code, "message": err.message, "retryable": err.retryable }
+        }),
+    };
+    let Ok(bytes) = serde_json::to_vec(&frame) else {
+        return -1;
+    };
+    send(bytes.as_ptr(), bytes.len());
+    0
 }
 
 #[no_mangle]
@@ -241,35 +295,28 @@ pub extern "C" fn st_host_open(version: u32, event: Option<Receiver>) -> *mut De
     if version != ABI_VERSION || event.is_none() || OPEN.swap(true, Ordering::AcqRel) {
         return std::ptr::null_mut();
     }
-    #[cfg(not(debug_assertions))]
-    {
-        let root = std::env::current_exe().map_err(|e| e.to_string())
-            .and_then(|exe| {
-                let exe_dir = exe.parent().ok_or("无法定位应用目录")?.to_path_buf();
-                let (dir, portable) = crate::portable::determine_root(&exe_dir)?;
-                let weights = exe_dir.join("resources").join("weights");
-                crate::portable::apply_pending_migration(&dir, portable, weights.is_dir().then_some(weights.as_path()));
-                if portable {
-                    crate::portable::ensure_portable_layout(&dir)?;
-                }
-                Ok((dir, portable))
-            });
-        match root {
-            Ok((dir, portable)) => {
+    set_open_error(String::new());
+    let prepared = resolve_startup_root().and_then(|(dir, portable, weights)| {
+        prepare_startup_root(&dir, portable, weights.as_deref())?;
+        Ok((dir, portable))
+    });
+    match prepared {
+        Ok((dir, portable)) => {
+            #[cfg(not(debug_assertions))]
+            {
                 crate::sidecar::set_app_local_data_dir(dir);
-                if portable { crate::sidecar::enable_portable(); }
+                if portable {
+                    crate::sidecar::enable_portable();
+                }
             }
-            Err(message) => {
-                *OPEN_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = message;
-                OPEN.store(false, Ordering::Release);
-                return std::ptr::null_mut();
-            }
+            #[cfg(debug_assertions)]
+            let _ = (dir, portable);
         }
-    }
-    #[cfg(debug_assertions)]
-    {
-        let dir = crate::sidecar::resolve_data_dir();
-        crate::portable::apply_pending_migration(&dir, false, None);
+        Err(message) => {
+            set_open_error(message);
+            OPEN.store(false, Ordering::Release);
+            return std::ptr::null_mut();
+        }
     }
     let supervisor = SupervisorHandle::new();
     let event = Arc::new(RwLock::new(event));
@@ -349,4 +396,29 @@ pub unsafe extern "C" fn st_host_close(host: *mut DesktopHost) {
     host.supervisor.shutdown_sync("desktop_exit");
     drop(host);
     OPEN.store(false, Ordering::Release);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_startup_root_blocks_empty_layout_when_recovery_pending_or_locked() {
+        let workspace = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let kit = workspace.join("kit");
+        let data = kit.join("data");
+        std::fs::create_dir_all(&kit).unwrap();
+
+        let rec_file = kit.join(".data.migration-recovery.json");
+        std::fs::write(&rec_file, b"{}").unwrap();
+        let err = prepare_startup_root(&data, true, None).unwrap_err();
+        assert!(err.contains("[MIGRATION_RECOVERY_REQUIRED]"));
+        assert!(!data.exists(), "must not create empty portable layout when recovery is pending");
+
+        let nested_new = workspace.join("brand-new-parent").join("nested").join("data");
+        prepare_startup_root(&nested_new, true, None).unwrap();
+        assert!(nested_new.join("portable-layout.json").is_file());
+
+        std::fs::remove_dir_all(workspace).unwrap();
+    }
 }

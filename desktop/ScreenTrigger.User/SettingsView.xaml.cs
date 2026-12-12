@@ -58,6 +58,28 @@ public sealed partial class SettingsView : UserControl
     {
         Health.Text = "宿主不可用";
         ShowError(message);
+        bool recoveryBlocked = message.Contains("[MIGRATION_RECOVERY_REQUIRED]", StringComparison.Ordinal);
+        RecoveryActionCard.Visibility = recoveryBlocked ? Visibility.Visible : Visibility.Collapsed;
+        RecoveryStatusText.Text = recoveryBlocked
+            ? "在恢复结果通过完整校验并确认前，系统已阻止按空数据目录启动。请检查上方报错中的备份路径，然后点击下方按钮校验并重启。"
+            : "";
+    }
+
+    private void ConfirmRecoverRestore(object sender, RoutedEventArgs e) => ConfirmRecovery(restoreBackup: true);
+    private void ConfirmRecoverManual(object sender, RoutedEventArgs e) => ConfirmRecovery(restoreBackup: false);
+
+    private void ConfirmRecovery(bool restoreBackup)
+    {
+        try
+        {
+            HostClient.ConfirmMigrationRecovery(restoreBackup);
+            requestRestart?.Invoke();
+        }
+        catch (Exception ex)
+        {
+            RecoveryStatusText.Text = $"恢复确认未通过：{ex.Message}";
+            ShowError(ex.Message);
+        }
     }
 
     internal void BeginChange(string op)
@@ -284,6 +306,10 @@ public sealed partial class SettingsView : UserControl
             ModelList.Text = models;
             ModelList.Visibility = Visibility.Visible;
             ModelsButton.Content = "收起模型列表";
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                if (ModelList.Visibility == Visibility.Visible) ModelList.StartBringIntoView();
+            });
         }
         catch (Exception ex) { if (version == engineVersion) session.Error(ex); }
         finally { readingModels = false; UpdateButtons(); }

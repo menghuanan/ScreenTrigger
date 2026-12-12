@@ -37,6 +37,7 @@ public sealed partial class ShellWindow : Window
     private int engineGeneration;
     private string? workspaceSession;
     private long displayRevision = -1;
+    private readonly HashSet<VirtualKey> heldHotkeys = [];
 
     internal ShellWindow(Task<HostClient> opening)
     {
@@ -68,7 +69,11 @@ public sealed partial class ShellWindow : Window
         session.Failed += msg => { Notice.Severity = InfoBarSeverity.Error; Notice.Message = msg; Notice.IsOpen = true; };
         hub.Changed += RefreshActiveRunsBar;
         hub.StateUpdated += _ => RefreshActiveRunsBar();
-        Activated += (_, args) => windowActive = args.WindowActivationState != WindowActivationState.Deactivated;
+        Activated += (_, args) =>
+        {
+            windowActive = args.WindowActivationState != WindowActivationState.Deactivated;
+            if (!windowActive) heldHotkeys.Clear();
+        };
 
         healthTimer = DispatcherQueue.CreateTimer();
         healthTimer.Interval = TimeSpan.FromSeconds(1);
@@ -108,6 +113,8 @@ public sealed partial class ShellWindow : Window
         {
             if (closing) return;
             settings.HostUnavailable(e.Message);
+            if (e.Message.Contains("[MIGRATION_RECOVERY_REQUIRED]", StringComparison.Ordinal))
+                await ApplyNavigationAsync(SettingsNav);
             session.Error(e);
         }
     }
@@ -120,20 +127,30 @@ public sealed partial class ShellWindow : Window
             if (!res.TryGetProperty("notice", out var notice) || notice.ValueKind != JsonValueKind.Object) return;
             if (notice.GetProperty("success").GetBoolean())
             {
-                var files = notice.TryGetProperty("files_verified", out var fv) ? fv.ToString() : "0";
-                var targets = notice.TryGetProperty("targets", out var t) ? t.ToString() : "0";
-                var sc = notice.TryGetProperty("scripts", out var s) ? s.ToString() : "0";
+                string DescribeCount(string field, string label) =>
+                    notice.TryGetProperty(field, out var value) && value.ValueKind == JsonValueKind.Number &&
+                    value.TryGetUInt64(out var count) ? $"{label} {count} 个" : $"{label}数量未知";
+                var files = DescribeCount("files_verified", "已校验文件");
+                var targets = DescribeCount("targets", "目标");
+                var scriptsCount = DescribeCount("scripts", "脚本");
                 var backup = notice.TryGetProperty("backup_path", out var bp) && bp.ValueKind == JsonValueKind.String ? bp.GetString() : null;
                 Notice.Severity = InfoBarSeverity.Success;
-                Notice.Message = $"已完成旧数据迁移（校验 {files} 个文件 · 目标 {targets} 个 · 脚本 {sc} 个）" +
+                Notice.Message = $"已完成旧数据迁移（{files} · {targets} · {scriptsCount}）" +
                     (string.IsNullOrEmpty(backup) ? "。" : $"，原 data 已备份至 {backup}。");
                 Notice.IsOpen = true;
             }
             else
             {
                 var err = notice.TryGetProperty("error", out var e) ? e.GetString() : "未知原因";
-                Notice.Severity = InfoBarSeverity.Warning;
-                Notice.Message = $"启动前数据迁移未执行，已保留现有数据：{err}";
+                bool rolledBack = notice.TryGetProperty("rolled_back", out var rb) && rb.ValueKind == JsonValueKind.True;
+                bool verifiedRb = notice.TryGetProperty("verified_rollback", out var vrb) && vrb.ValueKind == JsonValueKind.True;
+                bool retainedOriginal = notice.TryGetProperty("retained_original", out var ro) && ro.ValueKind == JsonValueKind.True;
+                Notice.Severity = rolledBack && verifiedRb || retainedOriginal ? InfoBarSeverity.Warning : InfoBarSeverity.Error;
+                Notice.Message = rolledBack && verifiedRb
+                    ? $"启动前数据迁移失败，已回滚并校验原目录完整：{err}"
+                    : retainedOriginal
+                        ? $"启动前数据迁移未执行，原数据未改动：{err}"
+                        : $"启动前数据迁移异常：{err}";
                 Notice.IsOpen = true;
             }
         }
@@ -184,6 +201,7 @@ public sealed partial class ShellWindow : Window
         if (workspaceSession == active) return;
 
         session.Ready = false;
+        heldHotkeys.Clear();
         UpdateWorkspaceEnabled(false);
         if (workspaceSession != null)
         {
@@ -308,23 +326,35 @@ public sealed partial class ShellWindow : Window
             await hub.SelectAsync(sel.Id);
     }
 
-    private async void BarPauseResume(object s, RoutedEventArgs e) => await session.Run(async () =>
+    private async void BarPauseResume(object s, RoutedEventArgs e)
     {
         if (hub.Selected is not { } sel) return;
-        await hub.ControlAsync(sel.Id, sel.Status == "paused" ? "resume_script" : "pause_script");
-    });
+        try { await hub.ControlAsync(sel.Id, sel.Status == "paused" ? "resume_script" : "pause_script"); }
+        catch (Exception ex) { session.Error(ex); }
+    }
 
-    private async void BarStopSelected(object s, RoutedEventArgs e) => await session.Run(async () =>
+    private async void BarStopSelected(object s, RoutedEventArgs e)
     {
-        if (hub.Selected is { } sel) await hub.ControlAsync(sel.Id, "stop_script");
-    });
+        if (hub.Selected is not { } sel) return;
+        BarStopButton.IsEnabled = false;
+        try { await hub.ControlAsync(sel.Id, "stop_script"); }
+        catch (Exception ex) { session.Error(ex); }
+        finally { RefreshActiveRunsBar(); }
+    }
 
-    private async void BarStopAll(object s, RoutedEventArgs e) => await session.Run(() => hub.StopAllAsync());
+    private async void BarStopAll(object s, RoutedEventArgs e)
+    {
+        BarStopAllButton.IsEnabled = false;
+        try { await hub.StopAllAsync(); }
+        catch (Exception ex) { session.Error(ex); }
+        finally { BarStopAllButton.IsEnabled = true; RefreshActiveRunsBar(); }
+    }
 
     private async void OpenPausedDebug(object s, RoutedEventArgs e)
     {
         if (hub.Selected is not { ScriptId: string scriptId } sel) return;
-        await JumpToAsync(ScriptsNav, () => scripts.OpenScriptByIdAsync(scriptId, openDebugger: true, executionId: sel.Id));
+        try { await JumpToAsync(ScriptsNav, () => scripts.OpenScriptByIdAsync(scriptId, openDebugger: true, executionId: sel.Id)); }
+        catch (Exception ex) { session.Error(ex); }
     }
 
     // --- Cross-Page Jumps & Navigation ---
@@ -351,15 +381,32 @@ public sealed partial class ShellWindow : Window
         int request = ++navigationRequest;
         while (session.Busy && !closing && request == navigationRequest) await session.WhenIdle;
         if (closing || request != navigationRequest) return;
+        bool switched = false;
+        bool cancelledLeave = false;
         await session.Run(async () =>
         {
-            if (current != target && (!await scripts.LeaveEditor() || (leaveGroups && current == GroupsNav && !await groups.Leave()) ||
-                (current == SettingsNav && !await ResolveSettingsDraft()) || request != navigationRequest || closing))
-                return;
+            if (current != target)
+            {
+                bool left = await scripts.LeaveEditor();
+                if (left && leaveGroups && current == GroupsNav) left = await groups.Leave();
+                if (left && current == SettingsNav) left = await ResolveSettingsDraft();
+                if (!left) { cancelledLeave = true; return; }
+                if (request != navigationRequest || closing) return;
+            }
             await ApplyNavigationAsync(target);
+            switched = true;
             if (afterSwitch != null) await afterSwitch();
         });
         SelectItem(current);
+        if (closing) return;
+        if (cancelledLeave) RestoreCurrentPageFocus();
+        else if (switched) RestoreCurrentPageFocus(preferConditionTree: target == GroupsNav && afterSwitch != null);
+    }
+
+    private void RestoreCurrentPageFocus(bool preferConditionTree = false)
+    {
+        if (current == ScriptsNav) scripts.RestoreFocus();
+        else if (current == GroupsNav) groups.RestoreFocus(toConditions: preferConditionTree);
     }
 
     private void SelectItem(NavigationViewItem item)
@@ -377,12 +424,20 @@ public sealed partial class ShellWindow : Window
         SelectItem(current);
         while (session.Busy && !closing && request == navigationRequest) await session.WhenIdle;
         if (closing || request != navigationRequest) return;
+        bool switched = false;
+        bool cancelledLeave = false;
         await session.Run(async () => {
-            if (!await scripts.LeaveEditor() || (current == GroupsNav && !await groups.Leave()) || (current == SettingsNav && !await ResolveSettingsDraft()) ||
-                request != navigationRequest || closing) return;
+            bool left = await scripts.LeaveEditor();
+            if (left && current == GroupsNav) left = await groups.Leave();
+            if (left && current == SettingsNav) left = await ResolveSettingsDraft();
+            if (!left) { cancelledLeave = true; return; }
+            if (request != navigationRequest || closing) return;
             await ApplyNavigationAsync(next);
+            switched = true;
         });
         SelectItem(current);
+        if (closing) return;
+        if (cancelledLeave || switched) RestoreCurrentPageFocus();
     }
 
     private async Task ApplyNavigationAsync(NavigationViewItem next)
@@ -412,11 +467,6 @@ public sealed partial class ShellWindow : Window
     // --- In-Window Per-Script Hotkey Dispatch (Option A, #9) ---
     private void OnRootPreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (!windowActive || !session.Ready || session.Busy || closing) return;
-        if (IsModifierDown(VirtualKey.Control) || IsModifierDown(VirtualKey.Menu) ||
-            IsModifierDown(VirtualKey.LeftWindows) || IsModifierDown(VirtualKey.RightWindows))
-            return;
-
         string? keyName = e.Key switch
         {
             >= VirtualKey.A and <= VirtualKey.Z => ((char)('A' + (e.Key - VirtualKey.A))).ToString(),
@@ -424,23 +474,70 @@ public sealed partial class ShellWindow : Window
             _ => null
         };
         if (keyName == null) return;
-        if (IsTextInputFocused(FocusManager.GetFocusedElement(Root.XamlRoot) as DependencyObject)) return;
 
-        var matched = scripts.Rows.FirstOrDefault(s => string.Equals(s.Hotkey, keyName, StringComparison.OrdinalIgnoreCase));
+        bool modalOpen = HasOpenModalDialog(Root.XamlRoot);
+        if (modalOpen)
+        {
+            heldHotkeys.Clear();
+            return;
+        }
+        bool textFocused = IsTextInputFocused(FocusManager.GetFocusedElement(Root.XamlRoot) as DependencyObject);
+        var matched = !textFocused
+            ? scripts.Rows.FirstOrDefault(s => string.Equals(s.Hotkey, keyName, StringComparison.OrdinalIgnoreCase))
+            : null;
+
+        if (e.KeyStatus.WasKeyDown || heldHotkeys.Contains(e.Key))
+        {
+            if (matched != null) e.Handled = true;
+            return;
+        }
+        if (!windowActive || !session.Ready || session.Busy || closing) return;
+        if (IsModifierDown(VirtualKey.Control) || IsModifierDown(VirtualKey.LeftControl) || IsModifierDown(VirtualKey.RightControl) ||
+            IsModifierDown(VirtualKey.Shift) || IsModifierDown(VirtualKey.LeftShift) || IsModifierDown(VirtualKey.RightShift) ||
+            IsModifierDown(VirtualKey.Menu) || IsModifierDown(VirtualKey.LeftMenu) || IsModifierDown(VirtualKey.RightMenu) ||
+            IsModifierDown(VirtualKey.LeftWindows) || IsModifierDown(VirtualKey.RightWindows))
+            return;
         if (matched == null) return;
 
+        heldHotkeys.Add(e.Key);
         e.Handled = true;
         _ = work.TriggerByHotkeyAsync(matched);
+    }
+
+    private void OnRootPreviewKeyUp(object sender, KeyRoutedEventArgs e)
+    {
+        heldHotkeys.Remove(e.Key);
     }
 
     private static bool IsModifierDown(VirtualKey key) =>
         (InputKeyboardSource.GetKeyStateForCurrentThread(key) & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down;
 
+    private static bool HasOpenModalDialog(XamlRoot? xamlRoot)
+    {
+        if (xamlRoot == null) return false;
+        foreach (var popup in VisualTreeHelper.GetOpenPopupsForXamlRoot(xamlRoot))
+        {
+            if (ContainsContentDialog(popup.Child)) return true;
+        }
+        return false;
+    }
+
+    private static bool ContainsContentDialog(DependencyObject? root)
+    {
+        if (root == null) return false;
+        if (root is ContentDialog) return true;
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+            if (ContainsContentDialog(VisualTreeHelper.GetChild(root, i))) return true;
+        return false;
+    }
+
     private static bool IsTextInputFocused(DependencyObject? focused)
     {
-        for (int i = 0; i < 6 && focused != null; i++)
+        for (int i = 0; i < 16 && focused != null; i++)
         {
-            if (focused is TextBox or RichEditBox or PasswordBox or AutoSuggestBox or NumberBox)
+            if (focused is TextBox or RichEditBox or PasswordBox or AutoSuggestBox or NumberBox ||
+                focused is ComboBox { IsEditable: true })
                 return true;
             focused = VisualTreeHelper.GetParent(focused);
         }

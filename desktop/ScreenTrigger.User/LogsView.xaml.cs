@@ -254,11 +254,12 @@ public sealed partial class LogsView : UserControl
         RequestPage();
     });
 
-    private async void OpenRunScript(object sender, RoutedEventArgs e) => await session.Run(async () =>
+    private async void OpenRunScript(object sender, RoutedEventArgs e)
     {
-        if (openScript != null && Runs.SelectedItem is Run { ScriptId: string id })
-            await openScript(id);
-    });
+        if (openScript == null || Runs.SelectedItem is not Run { ScriptId: string id }) return;
+        try { await openScript(id); }
+        catch (Exception ex) { session.Error(ex); }
+    }
 
     private void ToggleQueryPanel(object sender, RoutedEventArgs e)
     {

@@ -28,7 +28,7 @@ WinUI 客户端通过 P/Invoke 装入版本化的 x64 宿主 DLL。启动校验 
 
 已实现的 x64 C ABI v1 使用 cdecl。`st_host_abi_version()` 返回 1。`st_host_open(1, event_callback)` 返回进程内唯一宿主的句柄。版本不匹配、回调为空或已有宿主时返回空指针。`st_host_call(handle, utf8, length, response_callback)` 在调用线程上返回一次结果。两类回调均接收字节指针和字节数，C# 在回调内复制 JSON，事件随后进入 DispatcherQueue。合法响应包含 `success` 和 `data` 或 `error`。调用参数无效时函数返回负值。入参上限 2 MiB。
 
-ABI 消息的 `op` 可为 `start`、`stop`、`status`、`diagnostics`、`request` 或 `cancel`。`request` 传入 `id/command/params`，`cancel` 传入 `request_id`。桌面版本另支持内部窗口服务 attach，需要当前会话的 `pick_image`、`pick_text_output`、`pick_isolated_app`、`selection_region`、`select_execution`，以及无需会话的冷迁移检查/调度操作 `inspect_data_root`、`schedule_data_migration`、`consume_migration_notice`。`pick_image` 与 `pick_text_output` 仅向界面交付一次性令牌。`select_execution` 记录多根并行时暂停/恢复热键所作用的根，停止热键立即关闭全部活动根的输入（由宿主经内部通道通知引擎清理执行状态）。引擎握手仍通过下方 NDJSON 协议。关闭前停止分配请求，调用 `st_host_begin_close` 退订并排空在途事件回调、关闭引擎。已有同步调用全部返回后调用一次 `st_host_close` 释放句柄与托管委托。实现与调用方分别见 `native/host/src/desktop_abi.rs`、`desktop/ScreenTrigger/Host/HostClient.cs`（经 `ScreenTrigger.Client.csproj` 共用）。
+ABI 消息的 `op` 可为 `start`、`stop`、`status`、`diagnostics`、`request` 或 `cancel`。`request` 传入 `id/command/params`，`cancel` 传入 `request_id`。桌面版本另支持内部窗口服务 attach，需要当前会话的 `pick_image`、`pick_text_output`、`discard_text_output`、`selection_region`、`select_execution`，以及无需会话的冷迁移检查/调度操作 `inspect_data_root`、`schedule_data_migration`、`consume_migration_notice`（并在冷迁移异常阻断启动时提供 `st_host_confirm_migration_recovery` 恢复确认与 `st_host_open_error` 启动错误读取）。`pick_image` 与 `pick_text_output` 仅向界面交付一次性令牌，`discard_text_output` 释放未使用的输出令牌。`select_execution` 记录多根并行时暂停/恢复热键所作用的根，停止热键立即关闭全部活动根的输入（由宿主经内部通道通知引擎清理执行状态）。引擎握手仍通过下方 NDJSON 协议。关闭前停止分配请求，调用 `st_host_begin_close` 退订并排空在途事件回调、关闭引擎。已有同步调用全部返回后调用一次 `st_host_close` 释放句柄与托管委托。实现与调用方分别见 `native/host/src/desktop_abi.rs`、`desktop/ScreenTrigger/Host/HostClient.cs`（经 `ScreenTrigger.Client.csproj` 共用）。
 
 ## 消息封装
 
@@ -265,7 +265,7 @@ P2 扩展两个历史命令，公开目录共 64 条。get_execution_logs 可读
 Windows 鼠标来源是可见录制时段内的鼠标事件。键盘来源 `focused_window_messages` 需要目标窗口主动提供自身收到的键消息。当前普通第三方窗口的完整键序支持尚未验收。窗口原生接入在顶层 HWND 设置非零属性 `ScreenTrigger.RecordingInput.v1`。实际焦点及鼠标归属确认后，宿主向该 HWND 发送 `WM_COPYDATA`，`dwData=0x53545231`，16 字节为本次随机令牌，`wParam` 为可见停止窗口。目标只对自己的非密码焦点控件转发实际键按下和释放。回复使用 `WM_COPYDATA`，`wParam` 为实际焦点 HWND，`dwData=0x53545232`，数据为原令牌、两个小端 `u16`（VK、扫描码）及四个 `u8`（扩展位、按下位、受保护控件标志、版本 1）。受保护控件拒绝采集。协议不接受文本、剪贴板、候选词、其他窗口消息或磁盘时间线。
 
 用户显式开始录制，并通过范围内点击建立归属后，标准 Edit、RichEdit、按钮和列表等具有已知输入语义的前台控件还可报告 `keyboard_source=foreground_command_keys`、`keyboard_available=true`。此来源只提供导航键、功能键、修饰键和已列明的输入法命令键。每次采样前后均复核实际焦点及范围，原生编辑框同时复核密码样式和运行时遮盖字符。快捷键多边沿次序无法确定或采样间隔过大时，中止本次组合。短于采样间隔的脉冲无法重建。普通窗口的字母数字完整键序仍须目标主动接入。未取得来源时客户端显示“当前焦点尚无键盘录制来源”。
-使用普通应用时，显式传入 `start_recording {context, isolated_app:{executable,scope}}`。用户选择本地 GUI 可执行文件。宿主在新桌面启动该程序，`window` 取新进程的客户区，`region` 和 `display` 分别使用当前显示器上的屏幕选区和整台显示器。状态中的 `isolated_app.desktop_name` 和 `pid` 标识本次目标，`keyboard_source=isolated_control_keys` 表示隔离来源。宿主在该桌面成为输入桌面、目标前台标准控件取得焦点并通过密码检查后采样。两次采样之间完全结束的短按可能漏录，无法确定次序的组合会标记中止。结束或取消后 `keyboard_available` 为 false，并返回原桌面。
+录制隔离桌面中的普通应用时，WinUI 使用系统文件选择器取得用户选定的本地 GUI 可执行文件。用户确认开始后，客户端提交 `start_recording`，参数包含 `context` 和 `isolated_app:{executable,scope}`，`recording_id` 沿用前述规则。宿主在新桌面启动该程序，`window` 取新进程的客户区，`region` 和 `display` 分别使用当前显示器上的屏幕选区和整台显示器。状态中的 `isolated_app.desktop_name` 和 `pid` 标识本次目标，`keyboard_source=isolated_control_keys` 表示隔离来源。宿主在该桌面成为输入桌面、目标前台标准控件取得焦点并通过密码检查后采样。两次采样之间完全结束的短按可能漏录，无法确定次序的组合会标记中止。结束或取消后 `keyboard_available` 为 false，并返回原桌面。
 
 ## 已绑定窗口的后台输入
 

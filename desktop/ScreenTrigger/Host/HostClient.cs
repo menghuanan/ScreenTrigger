@@ -62,6 +62,8 @@ internal sealed class HostClient : IAsyncDisposable
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     private static extern void st_host_open_error(Receive callback);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int st_host_confirm_migration_recovery(int restoreBackup, Receive callback);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     private static extern int st_host_call(Handle host, byte[] data, nuint length, Receive reply);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     private static extern void st_host_begin_close(Handle host);
@@ -98,6 +100,29 @@ internal sealed class HostClient : IAsyncDisposable
     public RecoverySnapshot? Recovered { get; private set; }
     public event Action<Exception>? RecoveryFailed;
     public event Action<RecoverySnapshot>? RecoveryCompleted;
+
+    public static void ConfirmMigrationRecovery(bool restoreBackup)
+    {
+        JsonElement reply = default;
+        Exception? decodeError = null;
+        int code = st_host_confirm_migration_recovery(restoreBackup ? 1 : 0, (data, length) =>
+        {
+            try { reply = CopyJson(data, length); }
+            catch (Exception ex) { decodeError = ex; }
+        });
+        if (decodeError != null) throw new InvalidDataException("宿主恢复响应无法解码。", decodeError);
+        if (code != 0 || reply.ValueKind != JsonValueKind.Object)
+            throw new InvalidOperationException($"迁移恢复确认失败（{code}）。");
+        if (!reply.GetProperty("success").GetBoolean())
+        {
+            var err = reply.GetProperty("error");
+            throw new HostException(new ProtocolError(
+                err.GetProperty("code").GetString() ?? "STORAGE_ERROR",
+                err.GetProperty("message").GetString() ?? "恢复失败。",
+                default,
+                err.TryGetProperty("retryable", out var r) && r.GetBoolean()));
+        }
+    }
 
     public HostClient(Func<Action, bool> dispatch)
     {
@@ -181,6 +206,12 @@ internal sealed class HostClient : IAsyncDisposable
     private string CurrentSession() => Events.Session ?? throw LocalError("ENGINE_UNAVAILABLE", "引擎会话尚未就绪。", true);
 
     public HostRequest BeginRequest(string command, object parameters) => RequestIn(CurrentSession(), command, parameters);
+    public HostRequest BeginRequestInSession(string session, string command, object parameters)
+    {
+        if (!string.Equals(Events.Session, session, StringComparison.Ordinal))
+            throw LocalError("ENGINE_UNAVAILABLE", "引擎会话已切换，原启动请求已失效。", false);
+        return RequestIn(session, command, parameters);
+    }
     private HostRequest RequestIn(string session, string command, object parameters)
     {
         string id = $"ui-{Interlocked.Increment(ref nextId)}";
@@ -192,8 +223,14 @@ internal sealed class HostClient : IAsyncDisposable
         return new(session, id, completion);
     }
     public Task<JsonElement> RequestAsync(string command, object parameters) => BeginRequest(command, parameters).Completion;
-    public Task<JsonElement> QueryAsync(HostRequest request) =>
-        RequestIn(request.Session, "query_request", new { request_id = request.Id }).Completion;
+    public Task<JsonElement> RequestInSessionAsync(string session, string command, object parameters) =>
+        BeginRequestInSession(session, command, parameters).Completion;
+    public Task<JsonElement> QueryAsync(HostRequest request)
+    {
+        if (!string.Equals(Events.Session, request.Session, StringComparison.Ordinal))
+            return Task.FromException<JsonElement>(LocalError("ENGINE_UNAVAILABLE", "引擎会话已切换，原请求已失效。", false));
+        return RequestIn(request.Session, "query_request", new { request_id = request.Id }).Completion;
+    }
 
     public async Task<JsonElement> RequestCheckedAsync(string session, string command, object parameters)
     {

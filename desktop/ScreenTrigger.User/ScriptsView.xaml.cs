@@ -14,8 +14,42 @@ public sealed partial class ScriptsView : UserControl
         public string Name { get; set; } = "";
         public string Type { get; set; } = "string";
         public bool Required { get; set; }
+        public bool HasDefault { get; set; }
         public string DefaultText { get; set; } = "";
         public string Description { get; set; } = "";
+        public JsonElement? OriginalElement { get; init; }
+        public string? OriginalName { get; init; }
+        public string? OriginalType { get; init; }
+        public bool OriginalRequired { get; init; }
+        public bool OriginalHasDefault { get; init; }
+        public string? OriginalDefaultText { get; init; }
+        public string? OriginalDescription { get; init; }
+
+        public ParamDraft CloneForEdit() => new()
+        {
+            Name = Name,
+            Type = Type,
+            Required = Required,
+            HasDefault = HasDefault,
+            DefaultText = DefaultText,
+            Description = Description,
+            OriginalElement = OriginalElement,
+            OriginalName = OriginalName,
+            OriginalType = OriginalType,
+            OriginalRequired = OriginalRequired,
+            OriginalHasDefault = OriginalHasDefault,
+            OriginalDefaultText = OriginalDefaultText,
+            OriginalDescription = OriginalDescription,
+        };
+
+        public bool MatchesOriginal() =>
+            OriginalElement.HasValue &&
+            Name.Trim() == OriginalName &&
+            Type == OriginalType &&
+            Required == OriginalRequired &&
+            HasDefault == OriginalHasDefault &&
+            (!HasDefault || DefaultText == OriginalDefaultText) &&
+            Description.Trim() == OriginalDescription;
     }
 
     private static readonly string[] ParamTypes = ["string", "number", "boolean", "object", "array"];
@@ -27,8 +61,8 @@ public sealed partial class ScriptsView : UserControl
     private List<CatalogItem> targets = [];
     private string originalName = "", originalSource = "", luaSource = "", displayedLua = "";
     private string? originalHotkey, draftHotkey;
-    private List<ParamDraft> draftParams = [];
-    private ActionPolicySpec draftPolicy = new();
+    private List<ParamDraft> originalParams = [], draftParams = [];
+    private ActionPolicySpec originalPolicy = new(), draftPolicy = new();
     private bool loading, recordingDraft, hadExistingPolicy, policyTouched, paramsTouched;
     private string? recording, debugRunId;
     private string outputDraft = "";
@@ -114,32 +148,49 @@ public sealed partial class ScriptsView : UserControl
         DispatcherQueue.TryEnqueue(() => ScriptName.Focus(FocusState.Programmatic));
     }
 
-    private void InitMetadataState(ScriptRow? row)
+    private void InitMetadataState(ScriptRow? row, bool preserveDraftHotkey = false, string? pendingHotkey = null)
     {
-        originalHotkey = draftHotkey = row?.Hotkey;
+        originalHotkey = row?.Hotkey;
+        draftHotkey = preserveDraftHotkey ? pendingHotkey : row?.Hotkey;
         hadExistingPolicy = row != null && row.Document.TryGetProperty("action_policy", out var ap) && ap.ValueKind == JsonValueKind.Object;
-        draftPolicy = row != null ? ActionPolicyCodec.FromJson(row.Document) : new ActionPolicySpec();
+        originalPolicy = draftPolicy = row != null ? ActionPolicyCodec.FromJson(row.Document) : new ActionPolicySpec();
         policyTouched = paramsTouched = false;
+        originalParams = [];
         draftParams = [];
         if (row != null && row.Document.TryGetProperty("parameters", out var parms) && parms.ValueKind == JsonValueKind.Array)
         {
             foreach (var p in parms.EnumerateArray())
             {
                 var def = p.GetProperty("default");
+                bool hasDefault = def.ValueKind != JsonValueKind.Null;
                 string defText = def.ValueKind switch
                 {
                     JsonValueKind.Null => "",
                     JsonValueKind.String => def.GetString() ?? "",
                     _ => def.GetRawText()
                 };
-                draftParams.Add(new ParamDraft
+                string name = p.GetProperty("name").GetString() ?? "";
+                string type = p.GetProperty("type").GetString() ?? "string";
+                bool req = p.GetProperty("required").GetBoolean();
+                string desc = p.TryGetProperty("description", out var d) ? d.GetString() ?? "" : "";
+                var item = new ParamDraft
                 {
-                    Name = p.GetProperty("name").GetString() ?? "",
-                    Type = p.GetProperty("type").GetString() ?? "string",
-                    Required = p.GetProperty("required").GetBoolean(),
+                    Name = name,
+                    Type = type,
+                    Required = req,
+                    HasDefault = !req && hasDefault,
                     DefaultText = defText,
-                    Description = p.TryGetProperty("description", out var d) ? d.GetString() ?? "" : ""
-                });
+                    Description = desc,
+                    OriginalElement = p.Clone(),
+                    OriginalName = name.Trim(),
+                    OriginalType = type,
+                    OriginalRequired = req,
+                    OriginalHasDefault = !req && hasDefault,
+                    OriginalDefaultText = defText,
+                    OriginalDescription = desc.Trim(),
+                };
+                originalParams.Add(item.CloneForEdit());
+                draftParams.Add(item);
             }
         }
         PrefillDebugArgs();
@@ -152,8 +203,8 @@ public sealed partial class ScriptsView : UserControl
         var defaults = new Dictionary<string, object?>();
         foreach (var p in draftParams)
         {
-            if (p.Required || string.IsNullOrWhiteSpace(p.DefaultText)) continue;
-            if (TryParseDefault(p.Type, p.DefaultText, out var parsed) && parsed != null)
+            if (p.Required || !p.HasDefault) continue;
+            if (TryParseDefault(p.Type, p.HasDefault, p.DefaultText, out var parsed) && parsed != null)
                 defaults[p.Name] = parsed;
         }
         DebugArgs.Text = defaults.Count == 0 ? "{}" : JsonSerializer.Serialize(defaults, new JsonSerializerOptions { WriteIndented = true });
@@ -267,18 +318,26 @@ public sealed partial class ScriptsView : UserControl
         });
     }
 
-    private static bool TryParseDefault(string type, string raw, out object? parsed)
+    private static bool TryParseDefault(string type, bool hasDefault, string raw, out object? parsed)
     {
         parsed = null;
-        if (string.IsNullOrWhiteSpace(raw)) return true;
+        if (!hasDefault) return true;
+        if (type == "string") { parsed = raw; return true; }
         var text = raw.Trim();
+        if (string.IsNullOrEmpty(text)) return false;
         switch (type)
         {
-            case "string": parsed = raw; return true;
             case "number":
-                if (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double num) && double.IsFinite(num))
-                { parsed = num; return true; }
-                return false;
+                try
+                {
+                    using var doc = JsonDocument.Parse(text);
+                    if (doc.RootElement.ValueKind != JsonValueKind.Number) return false;
+                    if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double num) || !double.IsFinite(num))
+                        return false;
+                    parsed = doc.RootElement.Clone();
+                    return true;
+                }
+                catch { return false; }
             case "boolean":
                 if (bool.TryParse(text.ToLowerInvariant(), out bool b)) { parsed = b; return true; }
                 return false;
@@ -299,7 +358,7 @@ public sealed partial class ScriptsView : UserControl
 
     private async void EditProperties(object s, RoutedEventArgs e) => await session.Run(async () =>
     {
-        var panel = new StackPanel { Spacing = 12, MinWidth = 420 };
+        var panel = new StackPanel { Spacing = 12, MinWidth = 440 };
 
         // 1. Hotkey
         var hotkeyChoices = new List<CatalogItem> { new(null, "未绑定") };
@@ -315,8 +374,7 @@ public sealed partial class ScriptsView : UserControl
 
         // 2. Parameters
         var paramRowsHost = new StackPanel { Spacing = 8 };
-        var workingParams = draftParams.Select(p => new ParamDraft
-        { Name = p.Name, Type = p.Type, Required = p.Required, DefaultText = p.DefaultText, Description = p.Description }).ToList();
+        var workingParams = draftParams.Select(p => p.CloneForEdit()).ToList();
 
         void RebuildParamRows()
         {
@@ -340,15 +398,74 @@ public sealed partial class ScriptsView : UserControl
 
                 var bottom = new Grid { ColumnSpacing = 8 };
                 bottom.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                bottom.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 bottom.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 var reqBox = new CheckBox { Content = "必填", IsChecked = p.Required, VerticalAlignment = VerticalAlignment.Center };
-                var defBox = new TextBox { PlaceholderText = p.Required ? "必填项无默认值 (null)" : "默认值（留空=null）", Text = p.Required ? "" : p.DefaultText, IsEnabled = !p.Required };
-                defBox.TextChanged += (_, _) => p.DefaultText = defBox.Text;
-                reqBox.Checked += (_, _) => { p.Required = true; p.DefaultText = ""; defBox.Text = ""; defBox.IsEnabled = false; defBox.PlaceholderText = "必填项无默认值 (null)"; };
-                reqBox.Unchecked += (_, _) => { p.Required = false; defBox.IsEnabled = true; defBox.PlaceholderText = "默认值（留空=null）"; };
-                typeBox.SelectionChanged += (_, _) => p.Type = typeBox.SelectedItem as string ?? "string";
-                Grid.SetColumn(reqBox, 0); Grid.SetColumn(defBox, 1);
-                bottom.Children.Add(reqBox); bottom.Children.Add(defBox);
+                var hasDefBox = new CheckBox
+                {
+                    Content = "指定默认值",
+                    IsChecked = !p.Required && p.HasDefault,
+                    IsEnabled = !p.Required,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                var defBox = new TextBox
+                {
+                    PlaceholderText = p.Required ? "必填项无默认值 (null)" : p.HasDefault ? "默认值" : "默认 null",
+                    Text = !p.Required && p.HasDefault ? p.DefaultText : "",
+                    IsEnabled = !p.Required && p.HasDefault
+                };
+                defBox.TextChanged += (_, _) =>
+                {
+                    p.DefaultText = defBox.Text;
+                    if (!p.Required && !string.IsNullOrEmpty(defBox.Text) && !p.HasDefault)
+                    {
+                        p.HasDefault = true;
+                        hasDefBox.IsChecked = true;
+                        defBox.PlaceholderText = "默认值";
+                    }
+                };
+                hasDefBox.Checked += (_, _) =>
+                {
+                    if (p.Required) return;
+                    p.HasDefault = true;
+                    defBox.IsEnabled = true;
+                    defBox.PlaceholderText = p.Type == "string" ? "字符串默认值（可为空串或空格）" : "默认值";
+                };
+                hasDefBox.Unchecked += (_, _) =>
+                {
+                    p.HasDefault = false;
+                    p.DefaultText = "";
+                    defBox.Text = "";
+                    defBox.IsEnabled = false;
+                    defBox.PlaceholderText = p.Required ? "必填项无默认值 (null)" : "默认 null";
+                };
+                reqBox.Checked += (_, _) =>
+                {
+                    p.Required = true;
+                    p.HasDefault = false;
+                    p.DefaultText = "";
+                    hasDefBox.IsChecked = false;
+                    hasDefBox.IsEnabled = false;
+                    defBox.Text = "";
+                    defBox.IsEnabled = false;
+                    defBox.PlaceholderText = "必填项无默认值 (null)";
+                };
+                reqBox.Unchecked += (_, _) =>
+                {
+                    p.Required = false;
+                    hasDefBox.IsEnabled = true;
+                    hasDefBox.IsChecked = p.HasDefault;
+                    defBox.IsEnabled = p.HasDefault;
+                    defBox.PlaceholderText = p.HasDefault ? (p.Type == "string" ? "字符串默认值（可为空串或空格）" : "默认值") : "默认 null";
+                };
+                typeBox.SelectionChanged += (_, _) =>
+                {
+                    p.Type = typeBox.SelectedItem as string ?? "string";
+                    if (!p.Required && p.HasDefault)
+                        defBox.PlaceholderText = p.Type == "string" ? "字符串默认值（可为空串或空格）" : "默认值";
+                };
+                Grid.SetColumn(reqBox, 0); Grid.SetColumn(hasDefBox, 1); Grid.SetColumn(defBox, 2);
+                bottom.Children.Add(reqBox); bottom.Children.Add(hasDefBox); bottom.Children.Add(defBox);
 
                 var descBox = new TextBox { PlaceholderText = "参数说明（可选）", Text = p.Description };
                 descBox.TextChanged += (_, _) => p.Description = descBox.Text;
@@ -399,7 +516,7 @@ public sealed partial class ScriptsView : UserControl
                     var name = p.Name.Trim();
                     if (string.IsNullOrEmpty(name)) throw new FormatException("参数名不能为空。");
                     if (!names.Add(name)) throw new FormatException($"参数名「{name}」重复。");
-                    if (!p.Required && !string.IsNullOrWhiteSpace(p.DefaultText) && !TryParseDefault(p.Type, p.DefaultText, out _))
+                    if (!p.Required && p.HasDefault && !TryParseDefault(p.Type, p.HasDefault, p.DefaultText, out _))
                         throw new FormatException($"参数「{name}」的默认值不符合类型 {p.Type}。");
                 }
                 nextPolicy = readPolicy();
@@ -411,17 +528,21 @@ public sealed partial class ScriptsView : UserControl
         draftHotkey = (hotkeyBox.SelectedItem as CatalogItem)?.Id;
         draftParams = workingParams;
         draftPolicy = nextPolicy;
-        paramsTouched = true;
-        policyTouched = true;
+        paramsTouched = editing == null
+            ? draftParams.Count > 0
+            : draftParams.Count != originalParams.Count || draftParams.Any(p => !p.MatchesOriginal());
+        policyTouched = !Equals(nextPolicy, originalPolicy);
         PrefillDebugArgs();
         UpdatePropertiesButtonText();
     });
 
     private List<object> SerializeDraftParameters() => draftParams.Select(p =>
     {
+        if (editing != null && p.MatchesOriginal() && p.OriginalElement is { } untouched)
+            return (object)untouched;
         object? defVal = null;
-        if (!p.Required && !string.IsNullOrWhiteSpace(p.DefaultText))
-            TryParseDefault(p.Type, p.DefaultText, out defVal);
+        if (!p.Required && p.HasDefault)
+            TryParseDefault(p.Type, true, p.DefaultText, out defVal);
         return (object)new { name = p.Name.Trim(), type = p.Type, required = p.Required, @default = defVal, description = p.Description.Trim() };
     }).ToList();
 
@@ -440,49 +561,78 @@ public sealed partial class ScriptsView : UserControl
     {
         if (string.IsNullOrWhiteSpace(ScriptName.Text)) throw new InvalidOperationException("请填写脚本名称。");
         string source = Draft;
-        var draft = new Dictionary<string, object?>
-        {
-            ["name"] = ScriptName.Text.Trim(),
-            ["source"] = source,
-            ["parameters"] = paramsTouched || editing == null
-                ? SerializeDraftParameters()
-                : editing.Document.GetProperty("parameters")
-        };
-        if (!draftPolicy.IsAllInherit || (policyTouched && hadExistingPolicy))
-            draft["action_policy"] = draftPolicy.ToJsonObject(clearAllWhenInherit: hadExistingPolicy);
-        if (editing != null) { draft["script_id"] = editing.Id; draft["expected_revision"] = editing.Revision; }
-        else if (recordingDraft && originalName == ScriptName.Text) draft["number_recording"] = true;
-        var result = await session.Call("save_script", draft);
-        editing = new ScriptRow(result.GetProperty("script"));
-        originalName = ScriptName.Text; originalSource = source;
-        recordingDraft = paramsTouched = policyTouched = false;
-        hadExistingPolicy = editing.Document.TryGetProperty("action_policy", out var ap) && ap.ValueKind == JsonValueKind.Object;
-        UpdatePropertiesButtonText();
+        string? targetHotkey = draftHotkey;
+        bool needsDocumentSave = editing == null || recordingDraft || originalName != ScriptName.Text ||
+            originalSource != source || paramsTouched || policyTouched;
+        bool documentSavedThisAttempt = false;
 
-        if (ScriptAssembly.OcrUsage(source).Export) await work.AssignOutput(outputDraft, editing.Id);
-        else { await work.DiscardOutput(outputDraft); await work.DiscardOutput(editing.Id); }
-        session.Log($"已保存脚本「{editing.Name}」");
-        await Reload();
-
-        if (draftHotkey != originalHotkey)
+        if (needsDocumentSave)
         {
-            var hotkeyRes = await session.Call("set_script_hotkey", new { script_id = editing.Id, expected_revision = editing.Revision, hotkey = draftHotkey });
-            editing = new ScriptRow(hotkeyRes.GetProperty("script"));
-            await Reload();
+            var draft = new Dictionary<string, object?>
+            {
+                ["name"] = ScriptName.Text.Trim(),
+                ["source"] = source,
+                ["parameters"] = paramsTouched || editing == null
+                    ? SerializeDraftParameters()
+                    : editing.Document.GetProperty("parameters")
+            };
+            if (!draftPolicy.IsAllInherit || (policyTouched && hadExistingPolicy))
+                draft["action_policy"] = draftPolicy.ToJsonObject(clearAllWhenInherit: hadExistingPolicy);
+            if (editing != null) { draft["script_id"] = editing.Id; draft["expected_revision"] = editing.Revision; }
+            else if (recordingDraft && originalName == ScriptName.Text) draft["number_recording"] = true;
+            var result = await session.Call("save_script", draft);
+            editing = new ScriptRow(result.GetProperty("script"));
+            originalName = ScriptName.Text; originalSource = source;
+            recordingDraft = false;
+            InitMetadataState(editing, preserveDraftHotkey: true, pendingHotkey: targetHotkey);
+            documentSavedThisAttempt = true;
+
+            if (ScriptAssembly.OcrUsage(source).Export) await work.AssignOutput(outputDraft, editing.Id);
+            else { await work.DiscardOutput(outputDraft); await work.DiscardOutput(editing.Id); }
+            session.Log($"已保存脚本「{editing.Name}」（修订 {editing.Revision}）");
+        }
+
+        if (targetHotkey != editing!.Hotkey)
+        {
+            try
+            {
+                var hotkeyRes = await session.Call("set_script_hotkey", new { script_id = editing.Id, expected_revision = editing.Revision, hotkey = targetHotkey });
+                editing = new ScriptRow(hotkeyRes.GetProperty("script"));
+                session.Log(targetHotkey == null ? $"已清除「{editing.Name}」快捷键" : $"已绑定「{editing.Name}」快捷键 {targetHotkey}");
+            }
+            catch (Exception ex) when (documentSavedThisAttempt)
+            {
+                try { await Reload(); } catch { /* Best-effort refresh so committed revision is reflected. */ }
+                throw new InvalidOperationException(
+                    $"部分保存成功：脚本属性与正文已提交（修订 {editing.Revision}），但快捷键保存失败：{ex.Message}。再次点击「保存」将仅重试快捷键更新。",
+                    ex);
+            }
         }
         originalHotkey = draftHotkey = editing.Hotkey;
+        UpdatePropertiesButtonText();
+        await Reload();
 
         if (DebugDrawer.Visibility == Visibility.Visible) await RefreshBreakpointsAsync();
     }
     private async void Save(object s, RoutedEventArgs e) => await session.Run(async () => { await SaveDraft(); ShowLibrary(); });
     private async void Back(object s, RoutedEventArgs e) => await session.Run(async () => { await LeaveEditor(); });
 
+    internal void RestoreFocus()
+    {
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            if (!IsLoaded) return;
+            if (Editor.Visibility == Visibility.Visible) ScriptName.Focus(FocusState.Programmatic);
+            else if (Library.Visibility == Visibility.Visible) NewButton.Focus(FocusState.Programmatic);
+        });
+    }
+
     internal async Task<bool> LeaveEditor()
     {
         if (recording != null)
         {
             var prompt = new ContentDialog { XamlRoot = XamlRoot, Title = "取消本次录制？", PrimaryButtonText = "取消录制并离开", CloseButtonText = "留在此页" };
-            if (await prompt.ShowAsync() != ContentDialogResult.Primary) return false;
+            if (await prompt.ShowAsync() != ContentDialogResult.Primary) { RestoreFocus(); return false; }
             await DiscardRecording();
         }
         if (Editor.Visibility != Visibility.Visible) return true;
@@ -491,7 +641,7 @@ public sealed partial class ScriptsView : UserControl
             var dialog = new ContentDialog { XamlRoot = XamlRoot, Title = "是否保存并退出？", Content = "脚本有尚未保存的修改。",
                 PrimaryButtonText = "保存并退出", SecondaryButtonText = "放弃修改", CloseButtonText = "继续编辑", DefaultButton = ContentDialogButton.Primary };
             var choice = await dialog.ShowAsync();
-            if (choice == ContentDialogResult.None) return false;
+            if (choice == ContentDialogResult.None) { RestoreFocus(); return false; }
             if (choice == ContentDialogResult.Primary) await SaveDraft();
         }
         await work.DiscardOutput(outputDraft);
@@ -611,12 +761,16 @@ public sealed partial class ScriptsView : UserControl
         }
     });
 
-    private async void StopDebug(object s, RoutedEventArgs e) => await session.Run(async () =>
+    private async void StopDebug(object s, RoutedEventArgs e)
     {
-        if (debugRunId == null) return;
-        if (hub != null) await hub.ControlAsync(debugRunId, "stop_script");
-        else await session.Call("stop_script", new { execution_id = debugRunId });
-    });
+        if (debugRunId is not string id) return;
+        try
+        {
+            if (hub != null) await hub.ControlAsync(id, "stop_script");
+            else await session.Call("stop_script", new { execution_id = id });
+        }
+        catch (Exception ex) { session.Error(ex); }
+    }
 
     private async void DebugStep(object s, RoutedEventArgs e) => await session.Run(async () =>
     {

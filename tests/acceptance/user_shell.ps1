@@ -68,8 +68,28 @@ function Row-Control($prefix) {
         $root.FindAll($scope,[Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.IsEnabled -and $_.Current.AutomationId.StartsWith($prefix) } | Select-Object -First 1
     } $prefix
 }
+function Main-Hwnd {
+    if ($script:root) {
+        try { return [IntPtr]$script:root.Current.NativeWindowHandle } catch { }
+    }
+    return $app.MainWindowHandle
+}
+function Find-AppMainWindow {
+    $cond = [Windows.Automation.AndCondition]::new(
+        [Windows.Automation.PropertyCondition]::new($ae::ProcessIdProperty, $app.Id),
+        [Windows.Automation.PropertyCondition]::new($ae::ClassNameProperty, 'WinUIDesktopWin32WindowClass')
+    )
+    $win = $ae::RootElement.FindFirst([Windows.Automation.TreeScope]::Children, $cond)
+    if ($win) { return $win }
+    $app.Refresh()
+    if ($app.MainWindowHandle -ne [IntPtr]::Zero) {
+        $el = $ae::FromHandle($app.MainWindowHandle)
+        if ($el -and $el.Current.ClassName -ne 'UAC_InputIndicatorOverlayWnd') { return $el }
+    }
+    return $null
+}
 function Send-Owned($el,$keys) {
-    [void][UserShellProbe]::SetForegroundWindow($app.MainWindowHandle)
+    [void][UserShellProbe]::SetForegroundWindow((Main-Hwnd))
     $null = Wait-For {
         if ($el.Current.IsEnabled -and $el.Current.IsKeyboardFocusable) {
             try { $el.SetFocus(); return $true } catch [System.Management.Automation.MethodInvocationException] { return $false }
@@ -93,7 +113,7 @@ function Click-Owned($el) {
     } finally { [Windows.Forms.Cursor]::Position = $previous }
 }
 function Screenshot($name) {
-    $hwnd = $app.MainWindowHandle
+    $hwnd = Main-Hwnd
     $size = $root.Current.BoundingRectangle
     $bmp = [Drawing.Bitmap]::new([int]$size.Width,[int]$size.Height)
     $graphics = [Drawing.Graphics]::FromImage($bmp)
@@ -105,7 +125,7 @@ function Screenshot($name) {
 }
 function Start-Client {
     $script:app = Start-Process -FilePath $exeFile.FullName -WorkingDirectory $env:SystemRoot -PassThru -WindowStyle Hidden
-    $script:root = Wait-For { $app.Refresh(); if ($app.MainWindowHandle -ne [IntPtr]::Zero) { $ae::FromHandle($app.MainWindowHandle) } } 'first window'
+    $script:root = Wait-For { Find-AppMainWindow } 'first window'
     $null = Wait-For { $b = Find-Control 'RefreshWindows'; $b -and $b.Current.IsEnabled } 'ready work controls'
 }
 function Close-Client {
@@ -351,7 +371,7 @@ try {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     Start-Client
     $record.ready_ms = $clock.ElapsedMilliseconds
-    $record.dpi = [UserShellProbe]::GetDpiForWindow($app.MainWindowHandle)
+    $record.dpi = [UserShellProbe]::GetDpiForWindow((Main-Hwnd))
     $record.display = @([Windows.Forms.Screen]::AllScreens | ForEach-Object { "$($_.DeviceName) $($_.Bounds)" })
     Screenshot 'work-empty'
     if ((Control 'StartWork').Current.IsEnabled) { throw 'Empty library permits starting work' }
@@ -577,7 +597,7 @@ try {
         $owned = $root.FindFirst($scope,[Windows.Automation.PropertyCondition]::new($ae::ClassNameProperty,'#32770'))
         if ($owned) { return $owned }
         $ae::RootElement.FindAll([Windows.Automation.TreeScope]::Children,[Windows.Automation.Condition]::TrueCondition) |
-            Where-Object { $_.Current.ClassName -eq '#32770' -and [OwnedWindow]::GetWindow([IntPtr]$_.Current.NativeWindowHandle,4) -eq $app.MainWindowHandle } |
+            Where-Object { $_.Current.ClassName -eq '#32770' -and [OwnedWindow]::GetWindow([IntPtr]$_.Current.NativeWindowHandle,4) -eq (Main-Hwnd) } |
             Select-Object -First 1
     } 'owned file picker'
     $dialogHandle = [IntPtr]$picker.Current.NativeWindowHandle
@@ -590,7 +610,7 @@ try {
     Click-Id 'NewTarget'
     $null = Wait-For { (Read-Value 'TargetName') -eq '' } 'fresh target draft'
     $node = Wait-For { Find-Control '#1　测试样本' -ByName } 'saved target node'
-    [void][UserShellProbe]::SetForegroundWindow($app.MainWindowHandle)
+    [void][UserShellProbe]::SetForegroundWindow((Main-Hwnd))
     Click-Owned $node
     $null = Wait-For { (Read-Value 'TargetName') -eq '测试样本' -and (Find-Control '40 × 30 px' -ByName) } 'reopened stored image preview'
     foreach ($destination in '未分组','游戏窗口') {

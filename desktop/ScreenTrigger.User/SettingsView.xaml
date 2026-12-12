@@ -42,6 +42,18 @@
                                Foreground="{ThemeResource SystemFillColorCriticalBrush}" AutomationProperties.LiveSetting="Polite"/>
                 </Grid>
             </Border>
+            <Border x:Name="RecoveryActionCard" Style="{StaticResource Card}" Visibility="Collapsed" AutomationProperties.AutomationId="MigrationRecoveryPanel">
+                <StackPanel Spacing="10">
+                    <TextBlock Text="需要确认迁移异常恢复" FontWeight="SemiBold" Foreground="{ThemeResource SystemFillColorCriticalBrush}"/>
+                    <TextBlock x:Name="RecoveryStatusText" TextWrapping="Wrap" IsTextSelectionEnabled="True" AutomationProperties.AutomationId="MigrationRecoveryText"/>
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button x:Name="RestoreBackupButton" Content="尝试从备份恢复并重启" Click="ConfirmRecoverRestore"
+                                Style="{StaticResource AccentButtonStyle}" AutomationProperties.AutomationId="ConfirmRecoverRestore"/>
+                        <Button x:Name="VerifyManualRecoveryButton" Content="我已手动恢复原目录，校验并重启" Click="ConfirmRecoverManual"
+                                AutomationProperties.AutomationId="ConfirmRecoverManual"/>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
             <Border x:Name="DiagnosticsCard" Style="{StaticResource Card}" Visibility="Collapsed">
                 <StackPanel Spacing="8">
                     <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
