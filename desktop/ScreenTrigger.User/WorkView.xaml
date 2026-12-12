@@ -4,6 +4,20 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <Grid RowSpacing="12">
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <VisualStateManager.VisualStateGroups>
+            <VisualStateGroup>
+                <VisualState x:Name="WideWork">
+                    <VisualState.StateTriggers><AdaptiveTrigger MinWindowWidth="1000"/></VisualState.StateTriggers>
+                    <VisualState.Setters>
+                        <Setter Target="HotkeyFields.(Grid.ColumnSpan)" Value="1"/>
+                        <Setter Target="OutputBox.(Grid.Row)" Value="0"/>
+                        <Setter Target="OutputBox.(Grid.Column)" Value="1"/>
+                        <Setter Target="OutputBox.(Grid.ColumnSpan)" Value="2"/>
+                        <Setter Target="OutputBox.Margin" Value="0"/>
+                    </VisualState.Setters>
+                </VisualState>
+            </VisualStateGroup>
+        </VisualStateManager.VisualStateGroups>
         <TextBlock Text="开始工作" Style="{StaticResource PageTitle}"/>
         <ScrollViewer x:Name="Options" Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
             <StackPanel Spacing="12">
@@ -23,20 +37,24 @@
                             <NumberBox x:Name="Count" Grid.Column="2" Header="次数" Minimum="1" Maximum="2147483647" Value="1" SmallChange="1"
                                 IsEnabled="False" AutomationProperties.AutomationId="WorkCount"/>
                         </Grid>
-                        <StackPanel Orientation="Horizontal" Spacing="8">
-                            <TextBlock x:Name="HotkeySummary" Text="快捷键：未绑定" VerticalAlignment="Center"
-                                Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                AutomationProperties.AutomationId="WorkScriptHotkeyLabel"/>
-                            <DropDownButton x:Name="HotkeyPicker" Content="设置快捷键" IsEnabled="False"
-                                AutomationProperties.AutomationId="WorkScriptHotkeyButton">
-                                <DropDownButton.Flyout><MenuFlyout Opening="PopulateHotkeys"/></DropDownButton.Flyout>
-                            </DropDownButton>
-                        </StackPanel>
                         <ComboBox x:Name="StopTarget" Header="停止目标（检测到该目标时结束运行）" Visibility="Collapsed"
                             PlaceholderText="请先在目标库创建目标" HorizontalAlignment="Stretch"
                             SelectionChanged="OptionsChanged" AutomationProperties.AutomationId="WorkStopTarget"/>
-                        <local:TextOutputPickerBox x:Name="OutputBox"
-                            ModeAutomationId="OutputMode" PickAutomationId="PickWorkOutput" PathAutomationId="WorkOutputPath"/>
+                        <Grid ColumnDefinitions="2*,*,*" RowDefinitions="Auto,Auto" ColumnSpacing="12">
+                            <StackPanel x:Name="HotkeyFields" Grid.ColumnSpan="3" Spacing="8" VerticalAlignment="Top">
+                                <TextBlock Text="脚本快捷键"/>
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <DropDownButton x:Name="HotkeyPicker" Content="设置快捷键" IsEnabled="False"
+                                        AutomationProperties.AutomationId="WorkScriptHotkeyButton">
+                                        <DropDownButton.Flyout><MenuFlyout Placement="BottomEdgeAlignedLeft" Opening="PopulateHotkeys"/></DropDownButton.Flyout>
+                                    </DropDownButton>
+                                    <TextBlock x:Name="HotkeySummary" Text="未绑定" VerticalAlignment="Center"
+                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" AutomationProperties.AutomationId="WorkScriptHotkeyLabel"/>
+                                </StackPanel>
+                            </StackPanel>
+                            <local:TextOutputPickerBox x:Name="OutputBox" Grid.Row="1" Grid.ColumnSpan="3" Margin="0,12,0,0"
+                                ModeAutomationId="OutputMode" PickAutomationId="PickWorkOutput" PathAutomationId="WorkOutputPath"/>
+                        </Grid>
                         <Expander Header="脚本参数" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
                             <StackPanel Spacing="6">
                                 <TextBlock x:Name="ParameterHints" Visibility="Collapsed" TextWrapping="Wrap"

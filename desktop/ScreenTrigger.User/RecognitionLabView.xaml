@@ -13,10 +13,10 @@
                         <StackPanel Orientation="Horizontal" Spacing="6">
                             <Button x:Name="SelectRegionButton" Content="框选截图" Click="SelectScreenRegion" AutomationProperties.AutomationId="LabSelectScreen"/>
                             <DropDownButton x:Name="FullScreenDrop" Content="截取全屏" AutomationProperties.AutomationId="LabFullScreen">
-                                <DropDownButton.Flyout><MenuFlyout Opening="PopulateDisplays"/></DropDownButton.Flyout>
+                                <DropDownButton.Flyout><MenuFlyout Placement="BottomEdgeAlignedLeft" Opening="PopulateDisplays"/></DropDownButton.Flyout>
                             </DropDownButton>
                             <DropDownButton x:Name="WindowCaptureDrop" Content="捕获窗口" AutomationProperties.AutomationId="LabCaptureWindow">
-                                <DropDownButton.Flyout><MenuFlyout Opening="PopulateWindows"/></DropDownButton.Flyout>
+                                <DropDownButton.Flyout><MenuFlyout Placement="BottomEdgeAlignedLeft" Opening="PopulateWindows"/></DropDownButton.Flyout>
                             </DropDownButton>
                             <Button x:Name="RegionCaptureButton" Content="按坐标抓区" Click="CaptureByCoords" AutomationProperties.AutomationId="LabCaptureRegion"/>
                             <Button x:Name="ImportButton" Content="导入图片" Click="ImportImage" AutomationProperties.AutomationId="LabImportImage"/>

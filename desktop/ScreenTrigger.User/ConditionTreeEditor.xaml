@@ -8,7 +8,7 @@
             <ComboBox Grid.Column="1" x:Name="AnchorPicker" Header="锚点条件（定位候选框）" HorizontalAlignment="Stretch" SelectionChanged="AnchorChanged"/>
             <DropDownButton Grid.Column="2" Content="+ 添加条件" VerticalAlignment="Bottom" AutomationProperties.AutomationId="AddConditionButton">
                 <DropDownButton.Flyout>
-                    <MenuFlyout>
+                    <MenuFlyout Placement="BottomEdgeAlignedLeft">
                         <MenuFlyoutItem Text="模板匹配 (template)" Click="AddLeafClicked" Tag="template"/>
                         <MenuFlyoutItem Text="轮廓匹配 (contour)" Click="AddLeafClicked" Tag="contour"/>
                         <MenuFlyoutItem Text="ORB 特征点 (feature_match)" Click="AddLeafClicked" Tag="feature_match"/>

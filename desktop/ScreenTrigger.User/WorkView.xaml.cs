@@ -80,7 +80,7 @@ public sealed partial class WorkView : UserControl
     {
         if (HotkeySummary == null) return;
         var script = Script.SelectedItem as ScriptRow;
-        HotkeySummary.Text = script?.Hotkey is string k ? $"快捷键：{k}" : "快捷键：未绑定";
+        HotkeySummary.Text = script?.Hotkey ?? "未绑定";
         HotkeyPicker.IsEnabled = script != null && session.Ready;
         OutputBox.SetActiveKey(script?.Id, script != null);
 

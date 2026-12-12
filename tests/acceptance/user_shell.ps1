@@ -152,6 +152,37 @@ function Select-Option($id, $prefix) {
     $item.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
     $box.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Collapse()
 }
+function Test-OutputDropdown($id, $buttonId) {
+    $box = Control $id
+    $button = Control $buttonId
+    $null = Wait-For { $box.Current.IsEnabled -and $box.Current.BoundingRectangle.Width -gt 0 -and $button.Current.BoundingRectangle.Width -gt 0 } "$id layout"
+    $before = $box.Current.BoundingRectangle
+    $left = $button.Current.BoundingRectangle.Left
+    $selected = Selected-Name $id
+    Set-Expanded $id $true
+    try {
+        $null = Wait-For {
+            $item = $box.GetCurrentPattern([Windows.Automation.SelectionPattern]::Pattern).Current.GetSelection()[0]
+            $item.Current.BoundingRectangle.Height -gt 0 -and -not $item.Current.IsOffscreen
+        } "$id visible option"
+        Start-Sleep -Milliseconds 250
+        $option = $box.GetCurrentPattern([Windows.Automation.SelectionPattern]::Pattern).Current.GetSelection()[0].Current.BoundingRectangle
+        $rows = $root.FindAll($scope,[Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty,[Windows.Automation.ControlType]::ListItem))
+        $tops = @($rows | Where-Object { $_.Current.Name -in @('按脚本需要','追加到 TXT','覆盖 TXT') -and -not $_.Current.IsOffscreen -and $_.Current.BoundingRectangle.Height -gt 0 } |
+            ForEach-Object { $_.Current.BoundingRectangle.Top })
+        $open = $box.Current.BoundingRectangle
+        $shift = $button.Current.BoundingRectangle.Left - $left
+        Observe "$id width $($before.Width) -> $($open.Width), button shift $shift, field bottom $($open.Bottom), selected top $($option.Top), visible row tops $($tops -join ', ')"
+        if ([Math]::Abs($open.Width - $before.Width) -gt 1 -or [Math]::Abs($shift) -gt 1) { throw "$id moved its toolbar on open" }
+        if ($tops.Count -eq 0) { throw "$id has no visible option bounds" }
+        if ($option.Top -lt $open.Bottom -or ($tops | Measure-Object -Minimum).Minimum -lt $open.Bottom) { throw "$id covers the field instead of opening below" }
+        Screenshot "$id-$selected-open"
+    } finally { Set-Expanded $id $false }
+    $null = Wait-For {
+        $box.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Current.ExpandCollapseState -eq 'Collapsed' -and
+            (Selected-Name $id) -eq $selected
+    } "$id unchanged after collapse"
+}
 function Confirm-FixtureSelection($fixture) {
     $overlay = Wait-For {
         $ae::RootElement.FindAll([Windows.Automation.TreeScope]::Children,[Windows.Automation.PropertyCondition]::new($ae::ProcessIdProperty,$app.Id)) |
@@ -429,6 +460,12 @@ try {
         $null = Wait-For {
             [Math]::Abs((Control 'StopEngine').Current.BoundingRectangle.Top - (Control 'EngineHealth').Current.BoundingRectangle.Top) -lt 24 * $scale
         } 'engine controls aligned beside the summary at full width'
+        if (-not $PortableReview) {
+            $migration = (Control 'DataMigrationPanel').Current.BoundingRectangle
+            if ($migration.Height -le 0 -or $migration.Bottom -gt (Control 'OcrModelLibrary').Current.BoundingRectangle.Top) {
+                throw 'Data migration must precede the settings form'
+            }
+        }
         Screenshot 'settings-wide'
         $window = $root.GetCurrentPattern([Windows.Automation.TransformPattern]::Pattern)
         $window.Resize(660 * $scale, 540 * $scale)
@@ -505,6 +542,16 @@ try {
         $null = Wait-For { (Control 'StartEngine').Current.IsEnabled -and -not (Find-Control 'SaveSettings') } 'stopped engine and disabled configuration'
         Click-Id 'StartEngine'
         $null = Wait-For { (Control 'StopEngine').Current.IsEnabled -and (Find-Control 'SaveSettings') } 'engine restart with fresh configuration'
+        if (-not $PortableReview) {
+            Navigate-To 'NavMonitor'
+            Test-OutputDropdown 'MonitorOutputMode' 'PickMonitorOutput'
+            $initialWidth = (Control 'MonitorOutputMode').Current.BoundingRectangle.Width
+            Select-Option 'MonitorOutputMode' '覆盖 TXT'
+            $null = Wait-For { (Selected-Name 'MonitorOutputMode') -eq '覆盖 TXT' } 'shorter TXT selection'
+            Test-OutputDropdown 'MonitorOutputMode' 'PickMonitorOutput'
+            if ((Control 'MonitorOutputMode').Current.BoundingRectangle.Width -lt $initialWidth - 1) { throw 'Shorter TXT selection shrank the field' }
+            Select-Option 'MonitorOutputMode' '按脚本需要'
+        }
         Navigate-To 'NavScripts'
         $null = Wait-For { [Math]::Abs((Control 'NewScript').Current.BoundingRectangle.Left - $left) -lt 2 * $scale } 'expanded navigation'
         Observe 'Bottom Settings preserves the shell navigation. OCR and backups are side by side at full width and stack when narrow.'
@@ -554,6 +601,22 @@ try {
     } 'visible enabled StartWork'
     Start-Sleep -Milliseconds 400
     Screenshot 'work-ready'
+    if (-not $PortableReview -and -not $WorkspaceOnly) {
+        $area = (Control 'WorkScope').Current.BoundingRectangle
+        $refresh = (Control 'RefreshWindows').Current.BoundingRectangle
+        $hotkey = (Control 'WorkScriptHotkeyButton').Current.BoundingRectangle
+        # $Output is the string path parameter. Keep the rectangle in a distinct, typed variable.
+        [Windows.Rect]$outputModeBounds = (Control 'OutputMode').Current.BoundingRectangle
+        $pick = (Control 'PickWorkOutput').Current.BoundingRectangle
+        # WinUI includes the ComboBox focus border (HighlightBackground, Margin="-4") in UIA.
+        # Measure the inset on the headerless TXT row. WorkScope's height also includes its header.
+        $inset = ($outputModeBounds.Height - $pick.Height) / 2
+        Observe "Work UIA (x,y,w,h): scope=$area refresh=$refresh hotkey=$hotkey output=$outputModeBounds pick=$pick inset=$inset scale=$scale"
+        if ($inset -lt 0 -or $inset -gt 4 * $scale + 1) { throw 'Unexpected ComboBox focus border size' }
+        if ($refresh.Left -lt ($area.Right - $inset) -or [Math]::Abs($refresh.Bottom - ($area.Bottom - $inset)) -gt 2 * $scale) { throw 'Scope actions are misaligned' }
+        if (($outputModeBounds.Left + $inset) -lt $hotkey.Right -or [Math]::Abs(($outputModeBounds.Top + $inset) - $hotkey.Top) -gt 2 * $scale) { throw 'Hotkey and TXT output are misaligned' }
+        Test-OutputDropdown 'OutputMode' 'PickWorkOutput'
+    }
     Click-Id 'StartWork'
     $null = Wait-For { (Control 'StartWork').Current.Name -eq '停止' } 'accepted run'
     Navigate-To 'NavLogs'

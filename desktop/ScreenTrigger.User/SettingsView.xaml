@@ -86,7 +86,6 @@
                                AutomationProperties.AutomationId="InstalledModels" AutomationProperties.LiveSetting="Polite"/>
                 </StackPanel>
             </Expander>
-            <ContentControl x:Name="PreferencesHost" HorizontalContentAlignment="Stretch"/>
             <Expander x:Name="DataMigrationPanel" Header="便携数据检查与旧数据迁移" HorizontalAlignment="Stretch"
                       HorizontalContentAlignment="Stretch" AutomationProperties.AutomationId="DataMigrationPanel">
                 <StackPanel Spacing="10">
@@ -119,6 +118,7 @@
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                 </StackPanel>
             </Expander>
+            <ContentControl x:Name="PreferencesHost" HorizontalContentAlignment="Stretch"/>
         </StackPanel>
     </ScrollViewer>
 </UserControl>
