@@ -1,22 +1,23 @@
 # 开发规范与本机命令
 
-用户端和开发面板共用宿主客户端。用户端工程为 [ScreenTrigger.User](../../desktop/ScreenTrigger.User/ScreenTrigger.User.csproj)，本机可用 `dotnet run --project desktop/ScreenTrigger.User` 启动。开发面板保留原有九个入口与自动化标识。先从[实现审查](implementation-review.md)或已确认的适配需求选一项，按[任务索引](../agent/任务拆解.md)核对所属模块、前置和测试组。
+唯一的桌面应用工程为 [ScreenTrigger.User](../../desktop/ScreenTrigger.User/ScreenTrigger.User.csproj)，本机可用 `dotnet run --project desktop/ScreenTrigger.User` 启动。先从[实现审查](implementation-review.md)或已确认的适配需求选一项，按[任务索引](../agent/任务拆解.md)核对所属模块、前置和测试组。
 
 **先按[脚本执行与人工复核](../agent/脚本执行与人工复核.md)确定分工。** Agent 做文档、语法、类型和编译检查。下文涉及启动应用、探针、单测、契约或复演的命令供编写脚本和人工诊断参考。Agent 只准备本次涉及的用例，交人选择时间启动，收到结果后负责核验。无需人逐条拼装命令。
 
-## 启动开发面板
+## 从源码启动用户端
 
-在仓库根使用 x64 工具链。现有锁定记录为 CPython 3.13.14、Rust/Cargo 1.100.0、MSVC 14.52.37025、.NET SDK 11.0.100、.NET 10.0.15 和 Windows SDK 10.0.26100.0。WinUI 工程在构建阶段运行 Cargo 并复制同配置的宿主 DLL。环境版本、目标框架、NuGet 与 Cargo 锁分别见[原生工具链](../../manifest/native-dev-toolchain.json)、[应用工程](../../desktop/ScreenTrigger/ScreenTrigger.csproj)及[宿主锁文件](../../native/host/Cargo.lock)。
+在仓库根使用 x64 工具链。现有锁定记录为 CPython 3.13.14、Rust/Cargo 1.100.0、MSVC 14.52.37025、.NET SDK 11.0.100、.NET 10.0.15 和 Windows SDK 10.0.26100.0。WinUI 工程在构建阶段运行 Cargo 并复制同配置的宿主 DLL。环境版本、目标框架、NuGet 与 Cargo 锁分别见[原生工具链](../../manifest/native-dev-toolchain.json)、[应用工程](../../desktop/ScreenTrigger.User/ScreenTrigger.User.csproj)及[宿主锁文件](../../native/host/Cargo.lock)。
 
 已有工作区可直接用项目解释器。首次配置时，用 CPython 3.13 x64 创建 `.venv`，执行 `.\.venv\Scripts\python.exe -m pip install --only-binary=:all: --require-hashes -r manifest/probes-cp313-win-x64.txt`。模型权重另从已取得的本地介质按[目录哈希](../../manifest/models.catalog.json)校验。开发依赖与发布介质使用各自的锁文件。
 
 ```powershell
 $py = '.\.venv\Scripts\python.exe'
 & $py --version
-& .\tools\start-dev-panel.ps1
+$env:SIDECAR_DATA_DIR = Join-Path $PWD 'dist/user-dev/data'
+dotnet run --project desktop/ScreenTrigger.User -c Debug -p:RestoreLockedMode=true
 ```
 
-在 Windows x64 开发者终端运行，使 `dotnet`、`cargo`、MSVC 链接器及 Windows SDK 可用。开发态宿主默认查找项目的 `.venv\Scripts\python.exe`。需要替换解释器时用 `SIDECAR_PYTHON`，指定本地权重库用 `ST_OCR_MODELS_DIR`。开新终端即可恢复原来的会话环境。面板测试脚本应查看引擎版本和能力，走与需求有关的页面，在隔离数据根模拟一次失败或取消并验证可恢复。
+在 Windows x64 开发者终端运行，使 `dotnet`、`cargo`、MSVC 链接器及 Windows SDK 可用。开发态宿主默认查找项目的 `.venv\Scripts\python.exe`。需要替换解释器时用 `SIDECAR_PYTHON`，指定本地权重库用 `ST_OCR_MODELS_DIR`。开新终端即可恢复原来的会话环境。用户端测试脚本应查看引擎版本和能力，走与需求有关的页面，在隔离数据根模拟一次失败或取消并验证可恢复。
 
 ## 自动化扩展验收
 
@@ -60,12 +61,12 @@ $raw = "reports/automation-v2/raw/TASK-040/$trial"
 & $py tests/acceptance/startup_measure.py $zip $app $snap "$raw/warm" --mode warm
 ```
 
-桌面探针在资源管理器中双击实际 EXE，再在正常运行面板执行预置脚本。冷测轮转纯 Lua、通用 OCR 和韩文 OCR，每组启动 20 个新进程。热测在同一进程重复执行，OCR 使用不同像素的冻结输入。保留每次操作的原始计时、进程树、模型与夹具身份、文字和退出状态。按每组第 19 个样本取 p95。Agent 收到结果、复核原卷并提交回执后，分别审计 TASK-040 和 TEST-022。[启动指标与采样规则](../agent/自动化扩展-模型启动与离线发行.md)
+桌面探针在资源管理器中双击实际 EXE，再在「开始工作」页执行预置脚本。冷测轮转纯 Lua、通用 OCR 和韩文 OCR，每组启动 20 个新进程。热测在同一进程重复执行，OCR 使用不同像素的冻结输入。保留每次操作的原始计时、进程树、模型与夹具身份、文字和退出状态。按每组第 19 个样本取 p95。Agent 收到结果、复核原卷并提交回执后，分别审计 TASK-040 和 TEST-022。[启动指标与采样规则](../agent/自动化扩展-模型启动与离线发行.md)
 
 ## 一个改动的交付边界
 
 1. 写明已有行为、期望行为、受影响的标准和可观察的失败。在已有首版卡内修复时沿用 TASK/TEST 编号。新增功能在确定范围后再分配独立任务、测试和前置，并同步索引、目录生成器和回归。
-2. 选择资源所有者。WinUI 负责交互与焦点，Rust 负责输入授权、窗口身份和子进程，Python 服务负责业务与数据。面板经共享客户端调用命令。用请求 ID、会话、执行和修订关联观察结果。涉及跨端字段时同时更新 schema、共享测试向量、三端编解码及相应[契约](architecture.md)。
+2. 选择资源所有者。WinUI 负责交互与焦点，Rust 负责输入授权、窗口身份和子进程，Python 服务负责业务与数据。用户端经共享客户端调用命令。用请求 ID、会话、执行和修订关联观察结果。涉及跨端字段时同时更新 schema、共享测试向量、三端编解码及相应[契约](architecture.md)。
 3. 保留旧数据和调用者的行为。仓库写入用修订和一致提交，重试先查询结果。停止或失焦时先验派发边界，再验证持有键释放。识别、取消、故障使用各自的结果通道。新增直接依赖登记精确版本、许可证、安装体积和包内来源。
 4. Agent 记录原失败和修复，准备从正常入口复现的用例及受影响回归。完成基础检查后交人启动。收到结果再关联断言、原始文件哈希与审查人。共享接口、模型、数据集或候选包变化时，正式验收前核对新基线与证据。[执行约定](../agent/执行约定.md) · [检查与闭环](../agent/检查与闭环.md)
 
@@ -96,7 +97,7 @@ Agent 收到结果并核验后，提交对应检查项的证据，按需运行�
 
 ### 绑定窗口的后台动作
 
-在运行设置中绑定目标，使用“查询后台动作支持”查看五个动作，再勾选“在后台读取和操作绑定窗口”。支持声明只限当前目标。切换绑定会清除后台选择。前台仍可接受键鼠，后台动作的虚拟落点从所选区域中心开始。
+在「开始工作」中选择目标窗口，点击「检测后台能力」确认支持所需动作后再勾选「后台运行」。支持声明只限当前目标。切换绑定会清除后台选择。前台仍可接受键鼠，后台动作的虚拟落点从所选区域中心开始。
 
 | 窗口与状态 | 点击、左拖、滚轮、普通键、组合键 | 实际接收与限制 |
 |---|---|---|

@@ -11,10 +11,14 @@ CARD_GROUPS = {
     "057": "018 025",
 }
 EXTRA_GROUPS = {
+    "portable-shell": "001 003 007 012 013 017 018 022 025",
+    "user-shell": "001 003 007 012 013 017 018 025",
     "quick-rates": "011 015", "rates": "011 015", "load": "015", "soak": "015",
     "desktop-soak": "015", "startup": "022", "models": "022", "ocr": "004", "reuse": "006",
 }
 EXPECTED = {
+    "portable-shell": "介质与源码匹配，包内用户端设置撤销、取点、录制、执行、TXT 路径和重启读回正常",
+    "user-shell": "用户端设置可读写，取点和框选回填正确，导入、脚本运行、停止和重启后读回正常",
     "storage": "只读源保持原状，复制与锁冲突按预期处理",
     "engine": "所选服务、作业或执行用例的断言成立",
     "native": "Rust 宿主单元及集成用例无失败",
@@ -68,6 +72,17 @@ def observations(folder, name, cards, ui, modes):
     def read(rel):
         return load(folder / rel)
 
+    if name in ("user-shell", "portable-shell"):
+        data = read("window/window.json")
+        if data["status"] == "FAIL":
+            return data.get("error") or "用户端窗口脚本失败", "FAILED"
+        if data["status"] != "PASS" or not data["steps"]:
+            raise ValueError("用户端窗口记录缺少终态或步骤")
+        summary = f"用户端记录 {len(data['steps'])} 项观察，首屏就绪 {data['ready_ms']} ms"
+        if name == "portable-shell":
+            media = read("media.json")
+            summary = f"校验 {media['files']} 个文件，{summary}，更新反馈为“{data['update_result']}”"
+        return summary, None
     if name in ui:
         data = read("window/ui_remediation_receipt.json")
         if data["scenario"] != name:

@@ -26,6 +26,12 @@ def fixture(folder, name):
         save(folder / "window/ui_remediation_receipt.json",
              dict(scenario=name, status="COMPLETED", steps=[dict(detail="模拟观察")], unobserved=[]))
         (folder / "window/final.png").write_bytes(b"fixture")
+    elif name == "portable-shell":
+        save(folder / "media.json", dict(files=1234))
+        save(folder / "window/window.json", dict(status="PASS", steps=["模拟便携窗口"], ready_ms=800,
+                                                update_result="模拟更新反馈"))
+    elif name == "user-shell":
+        save(folder / "window/window.json", dict(status="PASS", steps=["模拟用户窗口"], ready_ms=800))
     elif name in delivery.MODES:
         save(folder / name / "results.json", [dict(name="fixture", status="PASS")])
     elif name in ("engine", "storage"):

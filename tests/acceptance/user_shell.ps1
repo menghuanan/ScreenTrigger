@@ -1,6 +1,7 @@
 ﻿# Run against a fresh, disposable extraction or an isolated Debug data root.
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$Output, [switch]$WorkspaceOnly)
+param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$Output, [switch]$WorkspaceOnly,
+      [switch]$PointCases, [switch]$SkipUpdateCheck, [string]$DataDirectory, [switch]$PortableReview)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Windows.Forms,System.Drawing
 Add-Type -TypeDefinition @'
@@ -30,9 +31,15 @@ $exeFile = Get-Item -LiteralPath $Exe
 $folder = New-Item -ItemType Directory -Path $Output
 if ((Test-Path (Join-Path $exeFile.DirectoryName 'resources/manifest/ScreenTrigger.portable.json')) -or
     (Test-Path (Join-Path $exeFile.DirectoryName 'ScreenTrigger.portable.json'))) {
+    if ($PortableReview -and ($env:SIDECAR_DATA_DIR -or $env:SCREENTRIGGER_DATA_DIR -or $DataDirectory -or
+        $WorkspaceOnly -or $PointCases -or $SkipUpdateCheck)) { throw 'Portable review requires a complete run with local data.' }
     if (Test-Path (Join-Path $exeFile.DirectoryName 'data')) { throw 'Use a fresh extraction.' }
 } else {
-    $env:SIDECAR_DATA_DIR = Join-Path $folder.FullName 'test-data'
+    if ($PortableReview) { throw 'Portable marker missing.' }
+    if (!$DataDirectory) { $DataDirectory = Join-Path $folder.FullName 'test-data' }
+    if (Test-Path -LiteralPath $DataDirectory) { throw 'Use a fresh test data directory.' }
+    $env:SIDECAR_DATA_DIR = [IO.Path]::GetFullPath($DataDirectory)
+    $env:SCREENTRIGGER_DATA_DIR = $env:SIDECAR_DATA_DIR
 }
 $record = [ordered]@{exe=$exeFile.FullName; started=(Get-Date).ToString('o'); steps=@(); os=[Environment]::OSVersion.Version.ToString()}
 function Observe($step) { $record.steps += $step; Write-Output $step | Out-Host }
@@ -231,7 +238,17 @@ function Test-StepPoints {
         Observe 'Physical point picking filled click, move and both drag endpoints and emitted the observed screen pixels to Lua.'
     } finally { [Windows.Forms.Cursor]::Position = $previous }
 }
-function Test-RegionRecording($dataRoot,$scriptId) {
+function Test-TargetCapture($fixture) {
+    Navigate-To 'NavGroups'
+    Click-Id 'SelectTargetImage'
+    $captured = Confirm-FixtureSelection $fixture
+    $null = Wait-For { Find-Control "$($captured.Width) × $($captured.Height) px" -ByName } 'captured target preview'
+    Screenshot 'target-capture'
+    Navigate-To 'NavScripts'
+    Click-Name '放弃修改'
+    $null = Control 'NewScript'
+}
+function Test-RegionRecording($dataRoot,$scriptId, [switch]$CaptureOnly) {
     $cursor = [Windows.Forms.Cursor]::Position
     $state = [hashtable]::Synchronized(@{})
     $fixtureRunspace = [RunspaceFactory]::CreateRunspace()
@@ -257,6 +274,11 @@ function Test-RegionRecording($dataRoot,$scriptId) {
     $result = $worker.BeginInvoke()
     try {
         $fixture = Wait-For { if ($result.IsCompleted) { throw "Fixture ended: $($worker.Streams.Error)" }; $state.Form } 'responsive test window'
+        if ($CaptureOnly) {
+            Test-TargetCapture $fixture
+            Observe 'Captured a physical rectangle in the fixture and verified the target preview.'
+            return
+        }
         Navigate-To 'NavWork'
         $null = Wait-For { $button=Find-Control 'RefreshWindows'; $button -and $button.Current.IsEnabled } 'work page ready'
         [void][UserShellProbe]::SetForegroundWindow($fixture.Handle)
@@ -331,7 +353,7 @@ function Test-RegionRecording($dataRoot,$scriptId) {
                     Where-Object { $_.Current.Name.Contains('录制拖拽') } | Select-Object -First 1
                 $dragRow.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
                 Click-Id 'EditStep'
-                $pathRows = (Read-Value 'StepParameter0').ReplaceLineEndings([string][char]10).Split([char]10)
+                $pathRows = (Read-Value 'StepParameter0') -split '\r\n?|\n'
                 if ($pathRows.Count -lt 2 -or $pathRows[-1] -notmatch 'region relative') { throw 'The recording editor truncated a multi-point path' }
                 Click-Name '应用'
             }
@@ -349,14 +371,7 @@ function Test-RegionRecording($dataRoot,$scriptId) {
         Observe 'Two real recordings opened in assembly as 01 and 02, retained anchored Lua on both switches and were saved under distinct names.'
         Navigate-To 'NavWork'
         Select-Option 'WorkScope' '显示器'
-        Navigate-To 'NavGroups'
-        Click-Id 'SelectTargetImage'
-        $captured = Confirm-FixtureSelection $fixture
-        $null = Wait-For { Find-Control "$($captured.Width) × $($captured.Height) px" -ByName } 'captured target preview'
-        Screenshot 'target-capture'
-        Navigate-To 'NavScripts'
-        Click-Name '放弃修改'
-        $null = Control 'NewScript'
+        Test-TargetCapture $fixture
         Observe 'Completed one background run in the selected window region and previewed a target captured from the fixture.'
         Observe "Confirmed physical selection $readout, checked its window-client offset and compiled one real in-scope fixture click into a Lua draft."
     } finally {
@@ -373,6 +388,18 @@ try {
     $record.ready_ms = $clock.ElapsedMilliseconds
     $record.dpi = [UserShellProbe]::GetDpiForWindow((Main-Hwnd))
     $record.display = @([Windows.Forms.Screen]::AllScreens | ForEach-Object { "$($_.DeviceName) $($_.Bounds)" })
+    if ($PointCases) {
+        Test-RegionRecording -CaptureOnly
+        Click-Id 'NewScript'
+        Set-Value 'ScriptName' '取点草稿'
+        Test-StepPoints
+        Click-Id 'BackScripts'
+        Click-Name '放弃修改'
+        $null = Control 'NewScript'
+        Close-Client
+        $record.status = 'PASS'
+        return
+    }
     Screenshot 'work-empty'
     if ((Control 'StartWork').Current.IsEnabled) { throw 'Empty library permits starting work' }
     Navigate-To 'NavScripts'
@@ -425,8 +452,10 @@ try {
             Click-Id 'InspectModels'
             $null = Wait-For {
                 $list = Control 'InstalledModels'
-                $list.Current.BoundingRectangle.Height -gt 0 -and $list.Current.Name -match '语言|OCR 模型'
+                -not $list.Current.IsOffscreen -and $list.Current.BoundingRectangle.Height -gt 0 -and $list.Current.Name -match '语言|OCR 模型'
             } 'visible OCR model manifests'
+            Start-Sleep -Milliseconds 400
+            $record.installed_models = (Control 'InstalledModels').Current.Name
             Screenshot 'settings-capabilities'
             Click-Id 'InspectModels'
             Observe 'Engine capabilities list OCR and Lua. The installed-model inspection opens and closes.'
@@ -461,6 +490,7 @@ try {
         Click-Id 'CancelSettings'
         Set-Expanded 'SettingGroup_recognition' $true
         if ((Read-Value $field) -ne $original) { throw 'Undo did not restore the model directory' }
+        Observe 'CancelSettings was enabled after the navigation prompt and restored the model directory.'
         Set-Value $field 'models-settings-test'
         Click-Id 'SaveSettings'
         $null = Wait-For { (Control 'SettingsFeedback').Current.Name -match '设置已保存' } 'saved settings'
@@ -518,6 +548,11 @@ try {
     Observe 'Recording cancellation, assembly palette, editable delay, Lua conversion, custom source round-trip and save-on-exit passed.'
     Navigate-To 'NavWork'
     $null = Wait-For { (Selected-Name 'WorkScript') -eq '窗口测试' } 'saved script in Work'
+    $null = Wait-For {
+        $start = Find-Control 'StartWork'
+        $start -and $start.Current.IsEnabled -and -not $start.Current.IsOffscreen
+    } 'visible enabled StartWork'
+    Start-Sleep -Milliseconds 400
     Screenshot 'work-ready'
     Click-Id 'StartWork'
     $null = Wait-For { (Control 'StartWork').Current.Name -eq '停止' } 'accepted run'
@@ -627,6 +662,23 @@ try {
     Click-Id 'PrimaryButton'
     $null = Wait-For { (Selected-Name 'TargetGroup') -eq '未分组' } 'group deleted'
     Observe 'Created and renamed a group, imported a real PNG, saved the target and reopened its persistent preview.'
+    if ($PortableReview) {
+        Navigate-To 'NavWork'
+        $textPath = Join-Path $folder.FullName '便携复验.txt'
+        Click-Id 'PickWorkOutput'
+        $dialog = Wait-For {
+            $handle = [OwnedWindow]::GetForegroundWindow()
+            if ($handle -eq [IntPtr]::Zero) { return }
+            $win = $ae::FromHandle($handle)
+            if ($win.Current.ProcessId -eq $app.Id -and $win.Current.Name -match '写入的 TXT') { $handle }
+        } 'owned TXT save dialog'
+        $null = Wait-For { [OwnedWindow]::FinishTextPicker($dialog, $textPath) } 'TXT filename and save button'
+        $null = Wait-For { (Control 'WorkOutputPath').Current.Name -eq $textPath } 'Work TXT path'
+        Screenshot 'work-txt'
+        Click-Name '清除 TXT 保存位置'
+        $null = Wait-For { (Control 'WorkOutputPath').Current.Name -eq '尚未选择文件' } 'cleared TXT path'
+        Observe 'Selected and cleared a disposable TXT path in Work without dispatching a write.'
+    }
     Navigate-To 'NavLogs'
     $null = Wait-For { $el=Find-Control 'LogEntries'; $el -and $el.Current.Name -match 'user-shell|running|cancelled|completed' } 'execution logs'
     Screenshot 'logs'
@@ -642,9 +694,11 @@ try {
     if ($titles | Where-Object { $_.Current.BoundingRectangle.Left -ge $contentStart }) { throw 'Duplicate About heading' }
     foreach ($name in '欢迎使用测试版本','打开项目主页','打开问题反馈','打开更新日志') { $null = Wait-For { Find-Control $name -ByName } $name }
     Screenshot 'about'
-    Click-Id 'CheckUpdates'
-    $message = Wait-For { $s=(Control 'UpdateResult').Current.Name; if ($s -and $s -notmatch '正在') { $s } } 'update check result'
-    $record.update_result = $message
+    if (-not $SkipUpdateCheck) {
+        Click-Id 'CheckUpdates'
+        $message = Wait-For { $s=(Control 'UpdateResult').Current.Name; if ($s -and $s -notmatch '正在') { $s } } 'update check result'
+        $record.update_result = $message
+    }
     Observe 'Loaded saved source, discarded changes, saved edits, opened the groups, history and about pages.'
     Close-Client
     Start-Client
@@ -657,12 +711,22 @@ try {
     Navigate-To 'NavLogs'
     $null = Wait-For { (Selected-Name 'ExecutionRuns') -match '窗口测试 · 已完成' } 'deleted script retains its name in history'
     Close-Client
+    if ($PortableReview) {
+        $history = Join-Path $dataRoot 'history'
+        Copy-Item -LiteralPath $history -Destination (Join-Path $folder.FullName 'history') -Recurse
+    }
     Observe 'Restart preserved the saved Lua source. Direct delete restored the empty library.'
     $record.status = 'PASS'
 } catch {
     $record.status='FAIL'
     $record.error=$_.Exception.Message
     if ($root -and $app -and -not $app.HasExited) {
+        try {
+            $cancel = Find-Control 'CancelSettings'
+            $record.cancel_settings = if ($cancel) {
+                @{enabled=$cancel.Current.IsEnabled; offscreen=$cancel.Current.IsOffscreen; name=$cancel.Current.Name}
+            } else { 'missing' }
+        } catch {}
         $record.tree = @($root.FindAll($scope,[Windows.Automation.Condition]::TrueCondition) | ForEach-Object { "$($_.Current.AutomationId)  $($_.Current.Name)" } | Select-Object -First 100)
         try { Screenshot 'failure' } catch {}
     }

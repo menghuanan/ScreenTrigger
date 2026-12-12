@@ -41,7 +41,7 @@ def allocated(path):
         return info.allocation
 
 
-def extract(archive,folder):
+def extract(archive, folder, report=None):
     folder.mkdir(parents=True,exist_ok=False)
     with zipfile.ZipFile(archive) as kit:
         seen=set()
@@ -79,9 +79,17 @@ def extract(archive,folder):
         if p.is_file():
             disk+=allocated(p)
             logical+=p.stat().st_size
-    print(json.dumps(dict(zip_sha256=sha(archive),zip_bytes=archive.stat().st_size,files=len(checked)+2,
+    result = dict(zip_sha256=sha(archive),zip_bytes=archive.stat().st_size,files=len(checked)+2,
         expanded=logical,on_disk=disk,source=marker["source_sha256"],core=marker["core_sha256"],
-        selection=marker["factory"],languages=sorted({lang for e in models["engines"] for lang in e["languages"]}))))
+        selection=marker["factory"],languages=sorted({lang for e in models["engines"] for lang in e["languages"]}))
+    if report is not None:
+        if (marker["format"], marker["version"], marker["mode"], marker["data"]) != (2, "automation-v2", "portable", "data"):
+            raise ValueError("Expected compact automation-v2 portable media")
+        if any(relic in name for name in seen for relic in ("selectionprobe", "contracttests", "devpanel", "start-dev-panel")):
+            raise ValueError("Unexpected developer tool in portable media")
+        with report.open("x", encoding="utf-8") as stream:
+            json.dump(result, stream, ensure_ascii=False, indent=2)
+    print(json.dumps(result))
 
 
 def attach(app):
@@ -124,6 +132,7 @@ if __name__=="__main__":
     unpack=sub.add_parser("extract")
     unpack.add_argument("archive",type=Path)
     unpack.add_argument("folder",type=Path)
+    unpack.add_argument("--report", type=Path)
     a=p.parse_args()
-    if a.action=="extract": extract(a.archive.resolve(),a.folder.resolve())
+    if a.action=="extract": extract(a.archive.resolve(), a.folder.resolve(), a.report)
     else: attach(a.folder.resolve())

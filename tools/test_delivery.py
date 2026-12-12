@@ -57,6 +57,8 @@ JOBS = {
         "装配台策略增改删与保存重开", "脚本属性逐字段保存与取消", "目标多叶、锚点和缩放",
         "日志跳转、OCR 和颜色回填", "目标及单项工具取消与换图", "识别期间多根停止",
         "字母及功能键模拟重复", "取消录制程序选择器"), strict=True)},
+    "user-shell": Job("用户端导航、设置、取点、框选、导入与执行", "约 3–10 分钟", 1200, True),
+    "portable-shell": Job("便携包校验、用户窗口、设置撤销、执行与重启", "约 3–10 分钟", 1200, True, AUTOMATION),
     "quick-rates": Job("2 秒监控冒烟（非正式采样）", "约 1 分钟", 120),
     "rates": Job("监控频率 600/20/15/10 秒", "至少 10 分 45 秒", 1500),
     "startup": Job("便携包冷、热各三组，每组 20 轮", "可能超过 10 分钟，预留 2 小时", 7800, True, AUTOMATION),
@@ -89,6 +91,8 @@ LIMITS = {
     "stop": "多根界面状态与专窗输入分别验证，未联测每根的关闸时间。",
     "cancel": "实际先后顺序取决于机器速度，未观测到的竞争路径、逐个作业 ID 和零派发仍待验证。",
     "navigation": "需结合截图人工复核焦点与布局，输入派发总数另需核对。",
+    "user-shell": "使用隔离数据和专用窗口。需复核截图，未覆盖便携包、强制备用捕获路径和动态帧时延。",
+    "portable-shell": "全新解压，需让出前台和键鼠。会点击检查更新并记录反馈。未覆盖性能、模型故障和长稳。",
     "picker": "只检查取消选择后的界面状态，完整录制请求仍需对照 IPC 记录。",
     "recording": "需保持 Windows 解锁，期间会切换桌面。",
 }
@@ -160,6 +164,14 @@ def commands(name, out, work, archive=None, installed=None, display=None, items=
     elif name in ("quick-rates", "rates"):
         yield [*PY, "tools/probes/windows/p2/monitor_rates.py", out / "rates",
                *(["--short"] if name == "quick-rates" else [])]
+    elif name == "portable-shell":
+        app = work / "app"
+        yield [*PY, SUITE / "portable_media.py", "extract", archive, app, "--report", out / "media.json"]
+        yield [*PS, SUITE / "user_shell.ps1", "-Exe", app / "ScreenTrigger.exe", "-Output", out / "window",
+               "-PortableReview"]
+    elif name == "user-shell":
+        yield [*PS, SUITE / "user_shell.ps1", "-Exe", EXE, "-Output", out / "window",
+               "-DataDirectory", work / "data", "-SkipUpdateCheck"]
     elif name in UI:
         yield [*PY, REPAIR / "seed_ui_remediation.py", work / "seed", name]
         yield [*PS, REPAIR / "ui_remediation_verify.ps1", "-Exe", EXE, "-Output", out / "window",
@@ -312,7 +324,7 @@ class Batch:
                 env.pop(var, None)
         if name in MODES:
             self.prepare("ContractTests", env)
-        if name in UI or name in ("migration", "recording", "input"):
+        if name in UI or name in ("user-shell", "migration", "recording", "input"):
             self.prepare("User", env)
         archive, installed = self.prepare(job.package, env) if job.package else (None, None)
         display = primary_display() if name == "startup" else None
@@ -322,6 +334,12 @@ class Batch:
                 raise Blocked("需要 Windows 解锁且位于默认桌面")
             try:
                 self.invoke(command, out, max(1, deadline - time.monotonic()), env)
+                if name == "portable-shell" and index == 0:
+                    media = gate.load(out / "media.json")
+                    if media["zip_sha256"] != self.report["artifacts"][AUTOMATION]["sha256"]:
+                        raise Blocked("解压介质与账本哈希不符，未启动应用")
+                    if media["source"] != self.report["baseline"]:
+                        raise Blocked("便携包源码与当前基线不符，未启动应用")
             except subprocess.CalledProcessError as e:
                 if index == 0 and (name in UI or name == "recording"):
                     raise Blocked(f"夹具准备失败，退出码 {e.returncode}") from e

@@ -9,10 +9,6 @@ internal static class RunFeedback
         "stopping" => "正在停止", "completed" => "已完成", "cancelled" => "已取消", "failed" => "失败", _ => status ?? ""
     };
 
-    internal static string Stats(JsonElement data) =>
-        $"{(data.GetProperty("last_found").GetBoolean() ? "命中" : "未命中")} · 实际 {data.GetProperty("effective_hz").GetDouble():0.##} Hz" +
-        (data.GetProperty("throttled").GetBoolean() ? " · 已节流" : "");
-
     internal static string Match(JsonElement result)
     {
         var matches = result.GetProperty("matches");

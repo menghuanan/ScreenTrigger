@@ -2,7 +2,7 @@ using Windows.Foundation;
 using Windows.Graphics;
 using Microsoft.UI.Windowing;
 
-namespace SelectionProbe;
+namespace ScreenTrigger.Selection;
 
 internal static class SelectionGeometry
 {
@@ -11,23 +11,6 @@ internal static class SelectionGeometry
     {
         var areas = DisplayArea.FindAll();
         for (int i = 0; i < areas.Count; i++) yield return areas[i];
-    }
-
-    public static DisplayArea DefaultDisplay(RectInt32 window)
-    {
-        var cx = window.X + window.Width / 2;
-        var cy = window.Y + window.Height / 2;
-        return Displays().OrderByDescending(area =>
-        {
-            var r = area.OuterBounds;
-            long w = Math.Max(0, Math.Min(window.X + window.Width, r.X + r.Width) - Math.Max(window.X, r.X));
-            long h = Math.Max(0, Math.Min(window.Y + window.Height, r.Y + r.Height) - Math.Max(window.Y, r.Y));
-            return w * h;
-        }).ThenByDescending(area =>
-        {
-            var r = area.OuterBounds;
-            return cx >= r.X && cx < r.X + r.Width && cy >= r.Y && cy < r.Y + r.Height;
-        }).ThenByDescending(area => area.IsPrimary).First();
     }
 
     // Convert the two local DIP edges before adding the physical client origin (07 §1).

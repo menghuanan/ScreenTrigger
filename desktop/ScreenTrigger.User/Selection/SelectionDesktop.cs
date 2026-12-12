@@ -2,9 +2,9 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using Windows.Graphics;
 
-namespace SelectionProbe;
+namespace ScreenTrigger.Selection;
 
-internal static class ProbeDesktop
+internal static class SelectionDesktop
 {
     [StructLayout(LayoutKind.Sequential)]
     private struct NativePoint { public int X, Y; }
@@ -21,12 +21,11 @@ internal static class ProbeDesktop
     private static extern bool SetWindowDisplayAffinity(nint hwnd, uint affinity);
     [DllImport("user32", SetLastError = true)]
     private static extern bool GetWindowDisplayAffinity(nint hwnd, out uint affinity);
-    [DllImport("user32")] public static extern nint GetForegroundWindow();
+    [DllImport("user32")] private static extern nint GetForegroundWindow();
     [DllImport("user32")] private static extern nint WindowFromPoint(NativePoint point);
     [DllImport("user32")] private static extern nint GetAncestor(nint hwnd, uint flags);
     public static bool OwnsInputAt(nint hwnd, int x, int y) => GetForegroundWindow() == hwnd &&
         GetAncestor(WindowFromPoint(new NativePoint { X = x, Y = y }), 2 /* GA_ROOT */) == hwnd;
-    [DllImport("user32")] public static extern bool IsWindowVisible(nint hwnd);
     [DllImport("dwmapi")] private static extern int DwmFlush();
 
     public static void Flush() => Marshal.ThrowExceptionForHR(DwmFlush());

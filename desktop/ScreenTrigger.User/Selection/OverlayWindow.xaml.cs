@@ -9,7 +9,6 @@ using System.Diagnostics;
 using System.Runtime.InteropServices.WindowsRuntime;
 using ScreenTrigger.Host;
 using ScreenTrigger.Import;
-using SelectionProbe;
 using Windows.Foundation;
 using Windows.Graphics;
 using WinRT.Interop;
@@ -99,10 +98,10 @@ public sealed partial class OverlayWindow : Window
         presenter.IsResizable = presenter.IsMaximizable = presenter.IsMinimizable = false;
         AppWindow.SetPresenter(presenter);
         AppWindow.MoveAndResize(bounds);
-        clearVisuals = !ProbeDesktop.TryExcludeOverlay(hwnd);
+        clearVisuals = !SelectionDesktop.TryExcludeOverlay(hwnd);
         Activate();
         await loaded.Task.WaitAsync(token);
-        ProbeDesktop.FitClient(hwnd, bounds);
+        SelectionDesktop.FitClient(hwnd, bounds);
         scale = Root.XamlRoot.RasterizationScale;
         if (pointMode)
         {
@@ -123,7 +122,7 @@ public sealed partial class OverlayWindow : Window
 
     private void CheckDisplay()
     {
-        var origin = ProbeDesktop.ClientOrigin(hwnd);
+        var origin = SelectionDesktop.ClientOrigin(hwnd);
         if (host.Events.Session != session || Root.XamlRoot.RasterizationScale != scale ||
             origin.X != bounds.X || origin.Y != bounds.Y ||
             !SelectionGeometry.Displays().Any(area => bounds.Equals(area.OuterBounds)) ||
@@ -153,8 +152,8 @@ public sealed partial class OverlayWindow : Window
         {
             Root.Opacity = 0;
             await rendered.Task.WaitAsync(token);
-            ProbeDesktop.Flush();
-            if (!ProbeDesktop.OwnsInputAt(hwnd, region.X + region.Width / 2, region.Y + region.Height / 2))
+            SelectionDesktop.Flush();
+            if (!SelectionDesktop.OwnsInputAt(hwnd, region.X + region.Width / 2, region.Y + region.Height / 2))
                 throw new IOException("框选窗口已失去焦点。");
         }
         catch { EndCapture(); throw; }

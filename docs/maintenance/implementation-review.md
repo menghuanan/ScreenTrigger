@@ -4,7 +4,7 @@
 
 **后续验收口径（2026-11-26）**　产品负责人接受 RC11 的韩语冻结样本结果 86/744，首版韩语 CER 上限调整为 11.56%。中、英、日各为 10%。下文列出的 74 个错误上限、旧 RC 和人日估算记录调整前的情况。当前候选的四语结果及延迟根据实际运行另行归档。[S08](../product/产品定义.md) · [验收矩阵](../agent/验收与测试.md)
 
-2026-11-26。29 张原子任务卡均登记为 IMPLEMENTED，已有可构建的 WinUI 主应用、Rust 宿主、Python 引擎和 RC11 候选包。接手前最后一次 release 审计为 **NOT_READY，0/29 张 VERIFIED**。本轮核对了实际入口、复跑了业务套件，并在隔离夹具中复现了设置和推理回收缺口。达到首版发布门槛预计还需 **18–32 人日**。新功能适配、维护面板分包和新版用户美术另列于[后续规划](roadmap.md)。
+2026-11-26。29 张原子任务卡均登记为 IMPLEMENTED，已有可构建的 WinUI 主应用、Rust 宿主、Python 引擎和 RC11 候选包。接手前最后一次 release 审计为 **NOT_READY，0/29 张 VERIFIED**。本轮核对了实际入口、复跑了业务套件，并在隔离夹具中复现了设置和推理回收缺口。达到首版发布门槛预计还需 **18–32 人日**。当前用户端的适配与发行安排见[后续规划](roadmap.md)。
 
 ## 证据对应哪个版本
 
@@ -33,7 +33,7 @@ RC11 接手记录对应本地 `reports/raw/closeout-20261126/verification.json`�
 
 历史度量取自 `reports/TASK-027/RC11-本机复验.md`、`reports/TASK-028/RC11-本机复验.md`、`reports/TASK-029/RC11-本机复验.md` 以及 `reports/raw/p3-20261126/RC11-验收矩阵.json`。该批数据来自 Windows 11 build 26300、单屏 2560×1440 / 96 DPI 的开发机。同包预览 p95 为 117.364 ms。历史记录中曾要求双屏或干净系统的行保留其原始观察；现在申报时从[当前矩阵](../agent/验收与测试.md)选取证据。
 
-**Windows 版本覆盖。** WinUI 项目声明最低 build 17763，产品目标为 Windows 10/11 x64。此次核实的候选运行记录来自 Windows 11 build 26300，早期 Windows 10（含 17763）仍缺普通系统上的运行证据。新矩阵已移除干净断网系统和实体双屏要求。维护者应在发布说明列出实测 build，并单列最低版本覆盖限制。取得相应普通系统后可用同包验证启动、实时框选备用捕获路径及退出，是否调整对外最低版本由产品负责人决定。[工程声明](../../desktop/ScreenTrigger/ScreenTrigger.csproj) · [技术决策](../decisions/技术决策.md)
+**Windows 版本覆盖。** WinUI 项目声明最低 build 17763，产品目标为 Windows 10/11 x64。此次核实的候选运行记录来自 Windows 11 build 26300，早期 Windows 10（含 17763）仍缺普通系统上的运行证据。新矩阵已移除干净断网系统和实体双屏要求。维护者应在发布说明列出实测 build，并单列最低版本覆盖限制。取得相应普通系统后可用同包验证启动、实时框选备用捕获路径及退出，是否调整对外最低版本由产品负责人决定。[工程声明](../../desktop/ScreenTrigger.User/ScreenTrigger.User.csproj) · [技术决策](../decisions/技术决策.md)
 
 ## 修补与复验顺序
 
@@ -57,7 +57,7 @@ RC11 接手记录对应本地 `reports/raw/closeout-20261126/verification.json`�
 
 ### 源码核对位置
 
-- 主窗普通导航会复用同会话页面。主窗退出路径直接释放宿主；脚本和目标的替换提示提供放弃与取消。[导航与导入](../../desktop/ScreenTrigger/MainWindow.Workspace.cs) · [主窗退出](../../desktop/ScreenTrigger/MainWindow.xaml.cs) · [脚本换稿](../../desktop/ScreenTrigger/Scripts/ScriptsPage.xaml.cs) · [目标换稿](../../desktop/ScreenTrigger/Targets/TargetsPage.xaml.cs) · [确认框](../../desktop/ScreenTrigger/WorkspaceCommands.cs)
-- 图像导入可以解码、显示并提供目标样本，Lua OCR 也可对局部 ROI 取像。主窗缺将导入图按用户框选范围剪成新图的命令和控件。[截图与导入页](../../desktop/ScreenTrigger/MainWindow.xaml) · [图像命令](../../backend/image/commands.py)
-- 设置页向用户显示模型目录将在重启后生效；视觉装配只把数据根传给目录解析器。Lua OCR 在未显式传入模型时会查执行快照的 `ocr_model_id`，`find_text` 则直接采用默认最低置信度。正式选择窗以固定 100 ms 周期预览。[设置](../../desktop/ScreenTrigger/Settings/SettingsPage.xaml.cs) · [视觉装配](../../backend/vision/registry.py) · [目录解析](../../backend/vision/providers/ocr_models.py) · [Lua 识别 API](../../backend/script/api/vision.py) · [覆盖层](../../desktop/ScreenTrigger/Selection/OverlayWindow.xaml.cs)
+- 主窗普通导航会复用同会话页面。主窗退出路径直接释放宿主；脚本和目标的替换提示提供放弃与取消。
+- 图像导入可以解码、显示并提供目标样本，Lua OCR 也可对局部 ROI 取像。主窗缺将导入图按用户框选范围剪成新图的命令和控件。[当前用户端的裁剪对话框](../../desktop/ScreenTrigger.User/Import/CropDialog.cs) · [图像命令](../../backend/image/commands.py)
+- 设置页向用户显示模型目录将在重启后生效；视觉装配只把数据根传给目录解析器。Lua OCR 在未显式传入模型时会查执行快照的 `ocr_model_id`，`find_text` 则直接采用默认最低置信度。正式选择窗以固定 100 ms 周期预览。[设置](../../desktop/ScreenTrigger.User/SettingsPage.xaml.cs) · [视觉装配](../../backend/vision/registry.py) · [目录解析](../../backend/vision/providers/ocr_models.py) · [Lua 识别 API](../../backend/script/api/vision.py) · [覆盖层](../../desktop/ScreenTrigger.User/Selection/OverlayWindow.xaml.cs)
 - 推理 worker 在新增任务前清理已终止线程记录，但其重启动作仅更改计数，无法回收仍阻塞的原生调用。作业表按 ID 接受查询，当前无终态淘汰策略。[推理执行器](../../backend/vision/worker.py) · [作业表](../../backend/ipc/jobs.py)

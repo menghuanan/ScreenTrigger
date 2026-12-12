@@ -83,4 +83,4 @@ def main(folder, library):
 
 if __name__ == "__main__":
     main(Path(sys.argv[1]), Path(sys.argv[2]) if len(sys.argv) > 2 else
-         Path("dist/desktop/bin/ScreenTrigger/debug_win-x64/screen_trigger_lib.dll"))
+         Path("dist/desktop/bin/ScreenTrigger.User/debug_win-x64/screen_trigger_lib.dll"))

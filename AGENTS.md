@@ -10,7 +10,7 @@
 
 ## 仓库入口
 
-本仓库已有 WinUI 3 客户端、Rust 宿主与 Python 引擎。先读 [执行约定](docs/agent/执行约定.md) 和 [检查与闭环](docs/agent/检查与闭环.md)。日常维护以 [架构](docs/maintenance/architecture.md)、[开发规范](docs/maintenance/development.md) 和 [维护手册](docs/maintenance/operations.md) 为入口。[收尾审查](docs/maintenance/implementation-review.md) 记录实际缺口，[后续规划](docs/maintenance/roadmap.md) 说明功能适配、可视化测试面板、新用户端及独立打包的顺序。新增应用界面使用 WinUI 3。
+本仓库已有 WinUI 3 客户端、Rust 宿主与 Python 引擎。先读 [执行约定](docs/agent/执行约定.md) 和 [检查与闭环](docs/agent/检查与闭环.md)。日常维护以 [架构](docs/maintenance/architecture.md)、[开发规范](docs/maintenance/development.md) 和 [维护手册](docs/maintenance/operations.md) 为入口。[收尾审查](docs/maintenance/implementation-review.md) 记录实际缺口，[后续规划](docs/maintenance/roadmap.md) 说明用户端功能适配、测试与打包的顺序。新增应用界面使用 WinUI 3。
 
 - 原子任务使用 TASK 编号，测试组使用 TEST 编号，A 编号只表示任务组。先核对具体任务卡、硬依赖和决策阻塞。
 - 接手时查看对应版本已有报告、硬依赖、阻塞与历史失败。需要核验业务前置且缺少有效报告时，使用 `python tools/run_acceptance.py audit --scope baseline`，扩展版加 `--version automation-v2`。同一输入复用审计结果。只读清点不生成报告。

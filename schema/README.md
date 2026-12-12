@@ -20,7 +20,7 @@ TASK-031 的 `anchoredPoint` 使用 [共享坐标向量](anchor-cases.json)。Py
   - TASK-006：`backend/tests/test_types_contract.py` 读同一份文件的 `type_validation` 用例驱动 `backend/types/` 的 validate() 纯函数（`config_patch` 用例的执行方为 `test_config_service.py` 与 Rust contract_tests，B2/B3 接入）；
   - 阈值/范围常量一律从用例集读取比对（`shared_*_match_contract_cases` 先例），禁止实现侧硬编码偏离。
 - **Rust**：`native/host/` 继续运行相同用例；Rust 侧只按 `include_str!` 读 thresholds 固定字段与显式挑选的用例 id，**新增 kind/用例/thresholds 键不影响既有断言**（向后兼容约定：只增不改）。
-- **原生前端**：TASK-006 将 `desktop/ScreenTrigger/Contracts/` 中的 C# DTO、字段校验和错误定位与同一套 schema/cases 对齐。
+- **原生前端**：TASK-006 将 `desktop/ScreenTrigger.Client/Contracts/` 中的 C# DTO、字段校验和错误定位与同一套 schema/cases 对齐。
 - 任何一端契约测试失败时，以本目录文件为准仲裁：要么实现错，要么 schema/cases 需按"变更规则"修订。
 
 ## 变更规则

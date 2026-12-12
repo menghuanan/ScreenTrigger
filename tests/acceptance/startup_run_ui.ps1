@@ -23,39 +23,22 @@ function Measure-StartupUi($process, $record, [string]$manifest) {
     $window = Await-Startup { $process.Refresh(); if ($process.MainWindowHandle -ne [IntPtr]::Zero) {
         $ae::FromHandle($process.MainWindowHandle) } } 'WinUI window'
     $record.window_qpc = & $now
-    $nav = Await-Startup {
-        $legacy = Find-StartupControl $window 'NavRun'
-        if ($legacy) { $legacy }
-        elseif ($work = Find-StartupControl $window 'NavWork') { $work }
-        else { Find-StartupControl $window 'NavScripts' }
-    } 'script navigation'
-    $workPage = $nav.Current.AutomationId -eq 'NavWork'
-    $userClient = $workPage -or $nav.Current.AutomationId -eq 'NavScripts'
+    $nav = Await-Startup { Find-StartupControl $window 'NavWork' } 'user work navigation'
     $record.nav_qpc = & $now
     $nav.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
-    $readyLabel=[regex]::Unescape('\u5f15\u64ce\u5c31\u7eea')
     $null = Await-Startup {
-        if ($userClient) {
-            $newScript = Find-StartupControl $window $(if ($workPage) { 'RefreshWindows' } else { 'NewScript' })
-            return $newScript -and $newScript.Current.IsEnabled
-        }
-        $health = Find-StartupControl $window 'ServiceStatus'
-        $health -and $health.Current.Name -eq $readyLabel
+        $refresh = Find-StartupControl $window 'RefreshWindows'
+        $refresh -and $refresh.Current.IsEnabled
     } 'engine ready'
     $record.ready_seen_qpc = & $now
     $go = Await-Startup {
-        if ($userClient -and -not $workPage) {
-            $row = Find-StartupControl $window ("Run_" + $scenario.script_id)
-            if ($row -and $row.Current.IsEnabled) { return $row }
-            return
-        }
-        $button = Find-StartupControl $window $(if ($workPage) { 'StartWork' } else { 'ExecuteScript' })
-        $picker = Find-StartupControl $window $(if ($workPage) { 'WorkScript' } else { 'RunScriptPicker' })
+        $button = Find-StartupControl $window 'StartWork'
+        $picker = Find-StartupControl $window 'WorkScript'
         if ($button -and $picker -and $button.Current.IsEnabled) {
             $selection = $picker.GetCurrentPattern([Windows.Automation.SelectionPattern]::Pattern).Current.GetSelection()
             if ($selection.Count -eq 1 -and $selection[0].Current.Name -eq $scenario.name) { $button }
         }
-    } 'unique selected script and enabled ExecuteScript'
+    } 'unique selected script and enabled StartWork'
     $record.selected_qpc = & $now
     $record.name = $scenario.name
     $previous = ''
@@ -71,22 +54,16 @@ function Measure-StartupUi($process, $record, [string]$manifest) {
             if ($workerProcess.Path -ne $scenario.worker_executable -or $workerProcess.HasExited) { throw 'The model worker exited or changed before the warm request' }
             $warmWorker=[ordered]@{pid=$workerProcess.Id;created=$workerProcess.StartTime.ToUniversalTime().ToString('o');qpc=(& $now)}
         }
-        $null = Await-Startup { $go.Current.IsEnabled -and (-not $workPage -or $go.Current.Name -eq '开始') } 'enabled ExecuteScript'
+        $null = Await-Startup { $go.Current.IsEnabled -and ($go.Current.Name -eq [regex]::Unescape('\u5f00\u59cb')) } 'enabled StartWork'
         $begin = & $now
         $attempt=[ordered]@{index=$i;status='invoking';invoke_qpc=$begin;warm_worker=$warmWorker}
         $record.runs += $attempt
         $go.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
-        $feedback = if (-not $userClient) { Find-StartupControl $window 'RunFeedback' }
         $id = Await-Startup {
-            if ($userClient) {
-                $accepted = @(Get-Content -LiteralPath $scenario.timing -Encoding UTF8 | ForEach-Object { $_ | ConvertFrom-Json } |
-                    Where-Object { $_.event -eq 'execute_accepted' -and $_.script_id -eq $scenario.script_id -and -not $acceptedIds.ContainsKey($_.execution_id) })
-                if ($accepted.Count -gt 1) { throw 'One click created multiple execution IDs' }
-                if ($accepted.Count -eq 1) { return $accepted[0].execution_id }
-                return
-            }
-            $m = [regex]::Match($feedback.Current.Name, '[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}')
-            if ($m.Success -and $m.Value -ne $previous) { $m.Value }
+            $accepted = @(Get-Content -LiteralPath $scenario.timing -Encoding UTF8 | ForEach-Object { $_ | ConvertFrom-Json } |
+                Where-Object { $_.event -eq 'execute_accepted' -and $_.script_id -eq $scenario.script_id -and -not $acceptedIds.ContainsKey($_.execution_id) })
+            if ($accepted.Count -gt 1) { throw 'One click created multiple execution IDs' }
+            if ($accepted.Count -eq 1) { return $accepted[0].execution_id }
         } 'new accepted execution'
         $previous = $id
         $acceptedIds[$id] = $true
