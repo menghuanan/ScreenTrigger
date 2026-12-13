@@ -257,7 +257,7 @@ internal sealed class HostClient : IAsyncDisposable
 
     public async Task<EngineHello> HelloAsync()
     {
-        var data = await RequestAsync("hello", new { }).ConfigureAwait(false);
+        var data = await RequestAsync("hello", new { result_version = 2 }).ConfigureAwait(false);
         foreach (var capability in data.GetProperty("capabilities").EnumerateArray()) WireContracts.Validate("capability", capability);
         foreach (var manifest in data.GetProperty("model_manifests").EnumerateArray()) WireContracts.Validate("modelManifest", manifest);
         var hello = data.Deserialize<EngineHello>(WireContracts.Json)!;

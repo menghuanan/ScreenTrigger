@@ -77,8 +77,11 @@ def register_vision_commands(dispatcher: Any, service: VisionService) -> None:
                 params = {}
             params = dict(params)
             try:
+                if "result_version" in params and (type(params["result_version"]) is not int
+                                                   or params["result_version"] != 2):
+                    raise StorageError("INVALID_PARAMS", "不支持的结果版本", field="result_version")
                 for key in params:
-                    if key not in allowed:
+                    if key != "result_version" and key not in allowed:
                         raise StorageError(
                             "INVALID_PARAMS", "%s 未声明参数: %s" % (command, key), field=key
                         )

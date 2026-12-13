@@ -77,7 +77,7 @@ class InputProxy:
         action_id: str,
         geometry_revision: int,
         action: Dict[str, Any],
-        *, remaining_ms=None,
+        *, remaining_ms=None, require_ack=False,
     ) -> bool:
         """派发一个输入动作；返回 `dispatched`（**仅表示调用完成**）。
 
@@ -112,7 +112,9 @@ class InputProxy:
             },
             timeout_s=timeout_s,
         )
-        return bool(data.get("dispatched", False))
+        if (require_ack or "action_id" in data) and data.get("action_id") != action_id:
+            raise InputProxyError("INPUT_FAILED", "输入确认与请求不匹配", details={"delivery_unknown": True})
+        return data.get("dispatched") is True
 
     # -- 窗口快照（TASK-018 提供；本任务仅转调接口就位） -----------------------
 

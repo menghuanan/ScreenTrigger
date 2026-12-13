@@ -4,6 +4,7 @@ param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$Output,
       [switch]$PointCases, [switch]$SkipUpdateCheck, [string]$DataDirectory, [switch]$PortableReview)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Windows.Forms,System.Drawing
+. (Join-Path $PSScriptRoot 'winui_dialog.ps1')
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -132,6 +133,7 @@ function Screenshot($name) {
 }
 function Start-Client {
     $script:app = Start-Process -FilePath $exeFile.FullName -WorkingDirectory $env:SystemRoot -PassThru -WindowStyle Hidden
+    $null = $script:app.Handle
     $script:root = Wait-For { Find-AppMainWindow } 'first window'
     $null = Wait-For { $b = Find-Control 'RefreshWindows'; $b -and $b.Current.IsEnabled } 'ready work controls'
 }
@@ -276,7 +278,7 @@ function Test-TargetCapture($fixture) {
     $null = Wait-For { Find-Control "$($captured.Width) × $($captured.Height) px" -ByName } 'captured target preview'
     Screenshot 'target-capture'
     Navigate-To 'NavScripts'
-    Click-Name '放弃修改'
+    Invoke-WinUiDialogChoice '保存目标的修改？' 'SecondaryButton' '放弃修改'
     $null = Control 'NewScript'
 }
 function Test-RegionRecording($dataRoot,$scriptId, [switch]$CaptureOnly) {
@@ -425,7 +427,7 @@ try {
         Set-Value 'ScriptName' '取点草稿'
         Test-StepPoints
         Click-Id 'BackScripts'
-        Click-Name '放弃修改'
+        Invoke-WinUiDialogChoice '是否保存并退出？' 'SecondaryButton' '放弃修改'
         $null = Control 'NewScript'
         Close-Client
         $record.status = 'PASS'
@@ -488,13 +490,25 @@ try {
         if ((Control 'InspectModels').Current.IsEnabled) {
             Click-Id 'InspectModels'
             $null = Wait-For {
-                $list = Control 'InstalledModels'
-                -not $list.Current.IsOffscreen -and $list.Current.BoundingRectangle.Height -gt 0 -and $list.Current.Name -match '语言|OCR 模型'
-            } 'visible OCR model manifests'
-            Start-Sleep -Milliseconds 400
-            $record.installed_models = (Control 'InstalledModels').Current.Name
+                $list = Find-Control 'InstalledModels'
+                if ($list -and $list.Current.Name -match '语言|OCR 模型') {
+                    $record.installed_models = $list.Current.Name
+                    return $true
+                }
+            } 'OCR model manifest contents'
+            $null = Wait-For {
+                $list = Find-Control 'InstalledModels'
+                $bounds = $list.Current.BoundingRectangle
+                $record.models_bounds = $bounds.ToString()
+                !$list.Current.IsOffscreen -and $bounds.Height -gt 0 -and
+                    $bounds.Top -ge $root.Current.BoundingRectangle.Top -and $bounds.Bottom -le $root.Current.BoundingRectangle.Bottom
+            } 'OCR model manifests inside window'
             Screenshot 'settings-capabilities'
             Click-Id 'InspectModels'
+            $null = Wait-For {
+                $list = Find-Control 'InstalledModels'
+                (!$list -or !$list.Current.Name) -and (Find-Control 'InspectModels').Current.Name -eq '查看 OCR 模型'
+            } 'model inspection closed'
             Observe 'Engine capabilities list OCR and Lua. The installed-model inspection opens and closes.'
         } else { Observe 'Engine capabilities list OCR and Lua. Model inspection is disabled when OCR is unavailable.' }
         Set-Expanded 'EngineCapabilitiesPanel' $false
@@ -520,10 +534,10 @@ try {
         $original = Read-Value $field
         Set-Value $field 'models-draft'
         Navigate-To 'NavAbout'
-        $null = Wait-For { Find-Control '保存设置的修改？' -ByName } 'settings draft prompt'
-        Send-Owned (Control 'CloseButton') '{ESC}'
-        $null = Wait-For { -not (Find-Control '保存设置的修改？' -ByName) } 'settings draft dialog closed'
-        $null = Wait-For { (Read-Value $field) -eq 'models-draft' } 'cancel navigation preserves draft'
+        Invoke-WinUiDialogChoice '保存设置的修改？' 'CloseButton' '取消' 'CancelSettings'
+        $null = Wait-For {
+            (Find-Control 'CancelSettings').Current.IsEnabled -and (Read-Value $field) -eq 'models-draft'
+        } 'cancel navigation preserves editable draft'
         Click-Id 'CancelSettings'
         Set-Expanded 'SettingGroup_recognition' $true
         if ((Read-Value $field) -ne $original) { throw 'Undo did not restore the model directory' }
@@ -535,8 +549,7 @@ try {
         Set-Expanded 'SettingGroup_recognition' $true
         if ((Read-Value $field) -ne 'models-settings-test') { throw 'Reload did not read the saved setting' }
         Click-Id 'ResetSettings'
-        $null = Wait-For { Find-Control '恢复默认设置？' -ByName } 'reset preview'
-        Send-Owned (Control 'PrimaryButton') '{ENTER}'
+        Invoke-WinUiDialogChoice '恢复默认设置？' 'PrimaryButton' '恢复设置'
         $null = Wait-For { (Control 'SettingsFeedback').Current.Name -match '已恢复默认设置' } 'reset settings'
         Click-Id 'StopEngine'
         $null = Wait-For { (Control 'StartEngine').Current.IsEnabled -and -not (Find-Control 'SaveSettings') } 'stopped engine and disabled configuration'
@@ -585,10 +598,9 @@ try {
     if ((Read-Value 'ScriptSource') -cne $custom) { throw 'Mode switch modified handwritten Lua' }
     Screenshot 'lua'
     Click-Id 'BackScripts'
-    Click-Name '继续编辑'
-    $null = Wait-For { -not (Find-Control '继续编辑' -ByName) } 'closed draft dialog'
+    Invoke-WinUiDialogChoice '是否保存并退出？' 'CloseButton' '继续编辑'
     Click-Id 'BackScripts'
-    Click-Name '保存并退出'
+    Invoke-WinUiDialogChoice '是否保存并退出？' 'PrimaryButton' '保存并退出'
     $edit = Row-Control 'Edit_'
     $rowId = $edit.Current.AutomationId.Substring(5)
     if ((Find-Control "Run_$rowId") -or (Find-Control "Key_$rowId")) { throw 'Library retained a run or hotkey control' }
@@ -638,7 +650,7 @@ try {
     $null = Wait-For { (Read-Value 'ScriptSource') -eq $custom } 'loaded source'
     Set-Value 'ScriptSource' 'return 77'
     Click-Id 'BackScripts'
-    Click-Name '放弃修改'
+    Invoke-WinUiDialogChoice '是否保存并退出？' 'SecondaryButton' '放弃修改'
     Click-Id "Edit_$rowId"
     Set-LuaMode $true
     if ((Read-Value 'ScriptSource') -ne $custom) { throw 'Discard modified stored source' }
@@ -666,12 +678,10 @@ try {
     Click-Id 'CreateBackup'
     $null = Wait-For { (Control 'SettingsFeedback').Current.Name -match '备份已保存' } 'catalog backup created'
     Click-Id 'PreviewRestore'
-    $null = Wait-For { Find-Control '恢复这些目标与脚本？' -ByName } 'backup restore preview'
-    Send-Owned (Control 'CloseButton') '{ESC}'
+    Invoke-WinUiDialogChoice '恢复这些目标与脚本？' 'CloseButton' '取消'
     $null = Wait-For { (Control 'SettingsFeedback').Current.Name -match '已取消恢复' } 'backup restore cancelled'
     Click-Id 'PreviewRestore'
-    $null = Wait-For { Find-Control '恢复这些目标与脚本？' -ByName } 'second backup restore preview'
-    Send-Owned (Control 'PrimaryButton') '{ENTER}'
+    Invoke-WinUiDialogChoice '恢复这些目标与脚本？' 'PrimaryButton' '确认恢复'
     $null = Wait-For { (Control 'SettingsFeedback').Current.Name -match '已恢复，当前 generation' } 'catalog backup restored'
     Observe 'User Settings creates a catalog backup and previews, cancels and confirms its restore.'
     Navigate-To 'NavGroups'

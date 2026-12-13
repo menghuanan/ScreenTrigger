@@ -77,6 +77,42 @@ def build_service(
 
 
 class MatchJobTest(unittest.TestCase):
+    def test_shared_pixels_keep_local_cache_and_distinct_job_frames(self):
+        from backend.tests._vision_condition_fakes import make_frame
+        from backend.vision.providers.base import make_text_block
+        from backend.types.region import Point
+        from unittest.mock import Mock
+        block = make_text_block("确定", .96, [Point(1,2), Point(5,2), Point(5,6), Point(1,6)])
+        provider = FakeProvider(make_manifest("p", condition_types=("ocr",)), text_blocks=[block])
+        emitter = RecordingRecognitionEmitter()
+        service, pixels = build_service(provider, emitter=emitter)
+        self.addCleanup(service.close)
+        service._frames = Mock()
+        for name, offset in (("a", -20), ("b", 80)):
+            pixels.add(name)
+            service._frames.resolve.return_value = make_frame(width=8, height=8, frame_id=name,
+                image_id=name, space="screen_physical", origin_x=offset)
+            job = service.submit("recognize_text", dict(image_id=name, result_version=2))
+            self.assertTrue(wait_until(lambda: settled(service, job)))
+            value = service.jobs.get(job)["result"]
+            self.assertEqual(value, emitter.events[-1]["result"])
+            self.assertEqual((value["frame_id"], value["job_id"]), (name, job))
+            hit = value["matches"][0]
+            self.assertEqual([hit["bbox"]["x"], hit["center"]["x"], hit["polygon"][0]["x"]],
+                             [offset+1, offset+3, offset+1])
+        self.assertEqual(provider.calls, 1)
+
+    def test_structured_cap(self):
+        provider = FakeProvider(make_manifest("p", condition_types=("template",)),
+                                candidates=[make_candidate(i*2, 0, 2, 2, .9) for i in range(101)])
+        service, pixels = build_service(provider)
+        self.addCleanup(service.close)
+        pixels.add("img", width=202)
+        job = service.submit("match_template", dict(image_id="img", template_image_id="img", result_version=2))
+        self.assertTrue(wait_until(lambda: settled(service, job)))
+        result = service.jobs.get(job)["result"]
+        self.assertEqual((result["count"], result["truncated"]), (100, True))
+
     def test_match_completes_with_candidates(self):
         provider = FakeProvider(
             make_manifest("p", condition_types=("template",)),

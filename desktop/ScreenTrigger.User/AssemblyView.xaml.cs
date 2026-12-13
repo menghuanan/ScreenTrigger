@@ -21,11 +21,19 @@ public sealed partial class AssemblyView : UserControl
     private string trailing = "";
     internal Func<Func<Task>, Task> Run { get; set; } = action => action();
     internal string Source { get; private set; } = "";
-    internal bool OnlyCustomLua => steps.Count != 0 && steps.All(s => s.Action == null);
+    internal bool OnlyCustomLua => steps.Count != 0 && steps.All(s => s.Action == null && s.Variable == null);
 
     public AssemblyView()
     {
         InitializeComponent();
+        foreach (var label in new[] { "保存识别结果", "设置变量", "比较与逻辑" })
+        {
+            var button = new Button { Content = label, HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Left };
+            AutomationProperties.SetAutomationId(button, "AddStep_" + label);
+            button.Click += async (_, _) => await Run(() => ConfigureVariable(label));
+            Palette.Children.Add(button);
+        }
         foreach (var group in ScriptAssembly.Actions.GroupBy(a => a.Category))
         {
             Palette.Children.Add(new TextBlock { Text = group.Key, Style = (Style)Application.Current.Resources["CaptionTextBlockStyle"],
@@ -61,6 +69,13 @@ public sealed partial class AssemblyView : UserControl
 
     private void Commit(int index)
     {
+        try { VariableStep.Validate(steps); }
+        catch (FormatException error)
+        {
+            LoadSource(Source, targets);
+            _ = new ContentDialog { XamlRoot = XamlRoot, Title = "无法应用步骤", Content = error.Message, CloseButtonText = "返回" }.ShowAsync();
+            return;
+        }
         Source = ScriptAssembly.Write(steps, trailing);
         steps = ScriptAssembly.Read(Source, out trailing);
         Render(Math.Min(index, steps.Count-1));
@@ -75,7 +90,7 @@ public sealed partial class AssemblyView : UserControl
         bool selected = i >= 0 && i < steps.Count;
         var action = selected ? steps[i].Action : null;
         EditStep.IsEnabled = selected && (action == null || action.Fields.Length > 0);
-        EditStep.Content = selected && action == null ? "编辑 Lua" : "编辑";
+        EditStep.Content = selected && action == null && steps[i].Variable == null ? "编辑 Lua" : "编辑";
         bool CanSwap(int j) => selected && j >= 0 && j < steps.Count && !steps[i].Boundary && !steps[j].Boundary
             && steps[i].Depth == steps[j].Depth && steps[i].Label != "返回结果" && steps[j].Label != "返回结果";
         Up.IsEnabled = CanSwap(i-1);
@@ -103,6 +118,11 @@ public sealed partial class AssemblyView : UserControl
         var action = (AssemblyAction)((Button)s).Tag;
         var step = await Configure(action, null);
         if (step == null) return;
+        Insert(step);
+    });
+
+    private void Insert(ScriptStep step)
+    {
         int at = steps.FindIndex(s => s.Depth == 0 && s.Label == "返回结果");
         if (at < 0) at = steps.Count;
         string prefix;
@@ -119,10 +139,16 @@ public sealed partial class AssemblyView : UserControl
         }
         steps.Insert(at, step with { Prefix = prefix });
         Commit(at);
-    });
+    }
     private async void Edit(object s, RoutedEventArgs e) => await Run(async () => {
         int i = Steps.SelectedIndex;
         if (i < 0) return;
+        if (steps[i].Variable is { } variable)
+        {
+            await ConfigureVariable(variable.Query ? "保存识别结果" :
+                VariableStep.Tests.Contains(variable.Operation) ? "比较与逻辑" : "设置变量", i);
+            return;
+        }
         if (steps[i].Action is not { } action)
         {
             var raw = new TextBox { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinWidth = 320, MaxHeight = 280 };

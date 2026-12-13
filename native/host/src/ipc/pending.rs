@@ -371,6 +371,15 @@ impl PendingMap {
         self.control_inflight
     }
 
+    pub(super) fn command_for(&self, id: &str) -> Option<&str> {
+        self.entries.get(id).map(|e| e.command.as_str())
+    }
+
+    pub(super) fn matches_job(&self, id: &str, job: &str) -> bool {
+        self.entries.get(id).is_some_and(|e| e.fingerprint ==
+            fingerprint("get_job", &serde_json::json!({"job_id": job})))
+    }
+
     pub fn pending_len(&self) -> usize {
         self.entries.len()
     }

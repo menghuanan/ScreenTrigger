@@ -180,6 +180,7 @@ internal sealed class AssemblyAction
 
 internal sealed record ScriptStep(AssemblyAction? Action, string[] Values, string Source)
 {
+    internal VariableStep? Variable { get; init; }
     internal string Prefix { get; init; } = "";
     internal string Label { get; init; } = "Lua 代码";
     internal int Depth { get; init; }
@@ -189,6 +190,7 @@ internal sealed record ScriptStep(AssemblyAction? Action, string[] Values, strin
     public string Title => Action?.Name ?? Label;
     internal string Summary(Func<string, string?> targetName)
     {
+        if (Variable is { } v) return $"{v.Operation} · {v.Input} {v.Field} {v.Right}".Trim();
         if (Action == null) return Source.Split(['\r','\n'],2)[0];
         if (Action.Name == "OCR 识别") return "将识别文字写入运行日志";
         if (Action.Name == "OCR 导出") return "将识别文字写入所选 TXT 文件";
@@ -270,6 +272,8 @@ internal static class ScriptAssembly
             }
             int start = doc.Tokens[node.First].Start, last = doc.Tokens[node.After-1].End;
             string label = !node.Boundary && node.Label.StartsWith("调用 ") && Matchers[first].FirstOrDefault() is { } action ? action.Name + "（表达式）" : node.Label;
+            if (step == null && !node.Boundary && VariableStep.Read(source[start..last]) is { } variable)
+                step = variable.Row();
             step ??= new(null, [], source[start..last]) { Label = label, Boundary = node.Boundary };
             rows.Add(step with { Prefix = source[end..start], Depth = depth });
             end = last;
@@ -316,14 +320,20 @@ internal static class ScriptAssembly
         return inner with { Policy = policy, Source = doc.Source[tokens[first].Start..tokens[after - 1].End], Slots = null };
     }
 
+    internal static bool UsesResults(string source) => LuaSyntax.Lex(source).Any(t =>
+        t.Text is "find_target_v2" or "ocr_v2" or "find_text_v2" or "find_color_v2" or "get_pixel_color_v2"
+            or "capture_screen_v2" or "click_target_v2" or "move_to_target_v2" or "wait_for_target_v2"
+            or "wait_for_any_target_v2" or "wait_for_all_targets_v2" or "wait_until_target_disappear_v2");
+
     internal static (bool NeedsModel, bool Export) OcrUsage(string source)
     {
-        if (!source.Contains("ocr", StringComparison.Ordinal)) return (false,false);
+        if (!source.Contains("ocr", StringComparison.Ordinal) && !source.Contains("find_text", StringComparison.Ordinal)) return (false,false);
         var tokens = LuaSyntax.Lex(source);
         bool needsModel = false, export = false;
         for (int i = 0; i+1 < tokens.Count; i++)
         {
-            if (tokens[i].Text != "ocr" || tokens[i+1].Text != "(" || i > 0 && tokens[i-1].Text is "." or ":" or "function") continue;
+            if (tokens[i].Text is not ("ocr" or "ocr_v2" or "find_text" or "find_text_v2") || tokens[i+1].Text != "(" || i > 0 && tokens[i-1].Text is "." or ":" or "function") continue;
+            if (tokens[i].Text is "find_text" or "find_text_v2") { needsModel = true; continue; }
             int nesting = 0, argument = 1, begin = i+2;
             bool defaultModel = true;
             for (int j = begin; j < tokens.Count; j++)

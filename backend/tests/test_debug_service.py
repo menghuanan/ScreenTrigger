@@ -1,5 +1,7 @@
 """Debugger integration with pinned Lua, real source hashes and detached frame values."""
 import unittest
+from unittest.mock import Mock
+from backend.script.controller import ExecutionController
 
 from backend.debug.lines import executable_lines
 from backend.storage.errors import StorageError
@@ -7,6 +9,9 @@ from backend.tests import test_execution_runtime as fixtures
 
 
 class DebugTests(unittest.TestCase):
+    vision: Mock
+    input: fixtures.Input
+    controller: ExecutionController
     setUp = fixtures.ExecutionRuntime.setUp
     cleanup_roots = fixtures.ExecutionRuntime.cleanup_roots
     save = fixtures.ExecutionRuntime.save
@@ -21,6 +26,23 @@ class DebugTests(unittest.TestCase):
 
     def command(self, name, run, **rest):
         return self.controller.command(name, dict(execution_id=run, **rest))
+
+    def test_observation_at_breakpoint(self):
+        self.vision.run_sync.return_value = dict(blocks=[dict(text="确定", confidence=.96, model_id="m",
+            language="zh", polygon=[dict(x=x,y=y) for x,y in ((0,0),(10,0),(10,4),(0,4))])])
+        script = self.save('local r=find_text_v2("确定")\nlocal ok=r.found and r.matches[1].confidence>=.9\n'
+                           'return {ok,r.matches[1].text,r.matches[1].center.x}')
+        self.breakpoint(script, 3)
+        run = self.run_debug(script)
+        self.await_state(run, "debug_paused")
+        frame = self.command("get_stack", run)["frames"][0]
+        page = self.command("get_variables", run, frame_id=frame["frame_id"])
+        variable = next(row for row in page["variables"] if row["name"] == "r")
+        self.assertEqual(variable["result_preview"]["count"], 1)
+        self.command("continue_execution", run)
+        self.assertEqual(self.await_state(run, "completed")["result"], [True,"确定",105])
+        self.assertEqual(self.vision.run_sync.call_count, 1)
+        self.assertFalse(self.input.actions)
 
     def test_compile_only_and_stale_breakpoint(self):
         script = self.save('-- comment\nlocal function nested(a)\n return a+1\nend\nreturn nested(2)')

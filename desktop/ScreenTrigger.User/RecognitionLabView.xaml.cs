@@ -1,4 +1,5 @@
 using System.Text.Json;
+using ScreenTrigger.Contracts;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -23,7 +24,8 @@ public sealed partial class RecognitionLabView : UserControl
     private (int X, int Y) renderedSceneOrigin;
     private (string Label, Dictionary<string, object?> Draft)? attachedDraft;
     private string? pendingTargetId, lastOcrText, lastOcrModelId;
-    private Func<string, object, Task>? onPushCondition;
+    private string? lastOcrPreview;
+    private Func<string, object, string?, Task>? onPushCondition;
 
     internal RecognitionLabView(UserSession session, WorkspaceSurface surface)
     {
@@ -34,7 +36,7 @@ public sealed partial class RecognitionLabView : UserControl
         InitializeComponent();
     }
 
-    internal void SetConditionReceiver(Func<string, object, Task> callback) => onPushCondition = callback;
+    internal void SetConditionReceiver(Func<string, object, string?, Task> callback) => onPushCondition = callback;
 
     internal async Task ReloadAsync()
     {
@@ -91,7 +93,7 @@ public sealed partial class RecognitionLabView : UserControl
             sceneGeneration++;
             renderedSceneImageId = curImg?.ImageId;
             renderedSceneOrigin = curOrigin;
-            lastOcrText = null;
+            lastOcrText = lastOcrPreview = null;
             lastOcrModelId = null;
             SendOcrToTarget.Visibility = Visibility.Collapsed;
             ResultEntries.ItemsSource = null;
@@ -315,7 +317,7 @@ public sealed partial class RecognitionLabView : UserControl
         runningJob = true;
         cancelRequested = false;
         activeJob = null;
-        lastOcrText = null;
+        lastOcrText = lastOcrPreview = null;
         lastOcrModelId = null;
         SendOcrToTarget.Visibility = Visibility.Collapsed;
         ResultEntries.ItemsSource = null;
@@ -333,10 +335,20 @@ public sealed partial class RecognitionLabView : UserControl
         try
         {
             ResultSummary.Text = "正在提交识别任务…";
-            var accepted = await session.Call(command, parameters);
+            var host = session.Host!;
+            bool structured = (await host.HelloAsync()).ResultVersion == 2;
             if (!StillCurrent()) return null;
-
+            var request = JsonSerializer.SerializeToNode(parameters)!.AsObject();
+            if (structured) request["result_version"] = 2;
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            var accepted = await host.RequestCheckedAsync(startSession, command, request);
             string jobId = accepted.GetProperty("job_id").GetString()!;
+            if (!StillCurrent())
+            {
+                if (host.Events.Session == startSession)
+                    await host.RequestCheckedAsync(startSession, "cancel_job", new { job_id = jobId });
+                return null;
+            }
             activeJob = jobId;
             if (cancelRequested)
             {
@@ -350,15 +362,17 @@ public sealed partial class RecognitionLabView : UserControl
 
             while (StillCurrent())
             {
-                var state = await session.Call("get_job", new { job_id = jobId });
+                var state = await host.RequestCheckedAsync(startSession, "get_job", new { job_id = jobId });
                 if (!StillCurrent()) return null;
                 switch (state.GetProperty("status").GetString())
                 {
-                    case "completed": return state.GetProperty("result").Clone();
-                    case "cancelled": ResultSummary.Text = "已取消识别。"; return null;
+                    case "completed": return RecognitionView.Read(state.GetProperty("result"), structured, jobId, command);
+                    case "cancelled":
                     case "error":
-                        var err = state.GetProperty("error");
-                        ResultSummary.Text = $"{err.GetProperty("code")} · {err.GetProperty("message")}";
+                        var terminal = RecognitionView.Terminal(state, command, jobId, timer.ElapsedMilliseconds);
+                        ResultSummary.Text = terminal.TryGetProperty("error", out var err)
+                            ? $"{err.GetProperty("code")} · {err.GetProperty("message")} · {err.GetProperty("details")}" + RecognitionView.Detail(terminal)
+                            : "已取消识别。";
                         return null;
                 }
                 await Task.Delay(80);
@@ -498,7 +512,7 @@ public sealed partial class RecognitionLabView : UserControl
             if (res is not { } data) return;
             if (sceneGeneration != startSceneGen || sceneSlot.Current?.ImageId != startImageId || sceneSlot.Origin != startOrigin) return;
             var rows = new List<string>();
-            var blocks = data.GetProperty("blocks");
+            var blocks = data.TryGetProperty("blocks", out var legacy) ? legacy : data.GetProperty("matches");
             var texts = new List<string>();
             foreach (var b in blocks.EnumerateArray())
             {
@@ -507,12 +521,15 @@ public sealed partial class RecognitionLabView : UserControl
                 double conf = b.GetProperty("confidence").GetDouble();
                 string lang = b.TryGetProperty("language", out var l) && l.ValueKind == JsonValueKind.String ? l.GetString()! : "";
                 rows.Add($"「{text}」 · 置信度 {conf:0.###}" + (lang.Length > 0 ? $" · {lang}" : ""));
+                if (b.TryGetProperty("bbox", out var box))
+                    rows[^1] += $" · 框 ({box.GetProperty("x")}, {box.GetProperty("y")}) {box.GetProperty("width")}×{box.GetProperty("height")}";
                 DrawPolygon(b.GetProperty("polygon"), b.GetProperty("space").GetString() == "screen_physical");
             }
+            lastOcrPreview = string.Join("\n", rows);
             lastOcrText = string.Join(" ", texts).Trim();
             lastOcrModelId = model.Id;
             SendOcrToTarget.Visibility = !string.IsNullOrEmpty(lastOcrText) && onPushCondition != null ? Visibility.Visible : Visibility.Collapsed;
-            ResultSummary.Text = $"OCR 完成 · 共 {blocks.GetArrayLength()} 段文字";
+            ResultSummary.Text = $"OCR 完成 · 共 {blocks.GetArrayLength()} 段文字" + RecognitionView.Detail(data);
             ResultEntries.ItemsSource = rows;
         }
         catch (Exception ex)
@@ -603,14 +620,14 @@ public sealed partial class RecognitionLabView : UserControl
     private async void PushOcrCondition(object s, RoutedEventArgs e)
     {
         if (onPushCondition == null || runningJob || string.IsNullOrEmpty(lastOcrText) || string.IsNullOrEmpty(lastOcrModelId)) return;
-        try { await onPushCondition("ocr", new { text = lastOcrText, model_id = lastOcrModelId, match_mode = "contains", min_confidence = 0.7, case_sensitive = false }); }
+        try { await onPushCondition("ocr", new { text = lastOcrText, model_id = lastOcrModelId, match_mode = "contains", min_confidence = 0.7, case_sensitive = false }, lastOcrPreview); }
         catch (Exception ex) { session.Error(ex); }
     }
 
     private async void PushColorCondition(object s, RoutedEventArgs e)
     {
         if (onPushCondition == null) return;
-        try { await onPushCondition("color", BuildColorParams()); }
+        try { await onPushCondition("color", BuildColorParams(), null); }
         catch (Exception ex) { session.Error(ex); }
     }
 
@@ -618,7 +635,7 @@ public sealed partial class RecognitionLabView : UserControl
     {
         var matches = res.GetProperty("matches");
         int count = matches.GetArrayLength();
-        string elapsed = !simple && res.TryGetProperty("elapsed_ms", out var ms) ? $" · 耗时 {ms.GetDouble():0.##} ms" : "";
+        string elapsed = RecognitionView.Detail(res);
         ResultSummary.Text = count == 0 ? $"本次未命中{elapsed}" : $"命中 {count} 处{elapsed}";
         var rows = new List<string>();
         int idx = 1;
@@ -689,6 +706,24 @@ public sealed partial class RecognitionLabView : UserControl
                 pt.GetProperty("y").GetInt32() - (physical ? sceneSlot.Origin.Y : 0)));
         }
         FrameCanvas.Children.Add(poly);
+    }
+
+    internal async Task LeaveAsync()
+    {
+        jobTicket++;
+        var job = activeJob;
+        activeJob = null;
+        runningJob = cancelRequested = false;
+        if (job != null && session.Ready)
+        {
+            try { await session.Call("cancel_job", new { job_id = job }); }
+            catch (Exception ex) { session.Error(ex); }
+        }
+        await sceneSlot.ReleaseAsync();
+        await patchSlot.ReleaseAsync();
+        RefreshSceneUi();
+        PatchLabel.Text = "尚未选择模板样本";
+        UpdateJobControls();
     }
 
     internal async void EndEngineSession()

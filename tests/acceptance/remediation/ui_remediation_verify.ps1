@@ -7,12 +7,14 @@ param(
     [Parameter(Mandatory)][string]$Output
 )
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
+. (Join-Path $PSScriptRoot '../winui_dialog.ps1')
 Add-Type -Path (Join-Path $PSScriptRoot '../../../tools/probes/windows/PickerFixture.cs')
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class UiRemProbe {
+    [DllImport("kernel32.dll", SetLastError=true)] public static extern bool GetExitCodeProcess(IntPtr process, out int code);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr dc, uint flags);
@@ -149,8 +151,16 @@ function Assert-Catalog([string]$label, [string[]]$arguments) {
 }
 
 function Set-Switch($id, [bool]$on) {
-    $toggle = (Control $id).GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
+    $ready = Wait-For { $el = Find-Id $id; if ($el -and $el.Current.IsEnabled) { $el } } "$id enabled"
+    $toggle = $ready.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
     if (($toggle.Current.ToggleState -eq [Windows.Automation.ToggleState]::On) -ne $on) { $toggle.Toggle() }
+    $null = Wait-For {
+        $el = Find-Id $id
+        if ($el -and $el.Current.IsEnabled) {
+            $live = $el.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
+            ($live.Current.ToggleState -eq [Windows.Automation.ToggleState]::On) -eq $on
+        }
+    } "$id switched to $on"
 }
 
 function Find-OfType($container, $kind, $name) {
@@ -279,12 +289,48 @@ function Test-Assembly {
         Assert-Catalog $phase @('assembly',"$rev",$phase)
         Open-Script $row
         Set-Switch 'ScriptMode' $true
-        $expected = $record.checks[$phase] -join [Environment]::NewLine
-        if (((Read-IdValue 'ScriptSource') -replace '\r\n?',[Environment]::NewLine).TrimEnd() -cne ($expected -replace '\r\n?',[Environment]::NewLine).TrimEnd()) {
+        $expected = ($record.checks[$phase] | ConvertFrom-Json).source
+        $reopened = Read-IdValue 'ScriptSource'
+        if (($reopened -replace '\r\n?',"`n") -cne ($expected -replace '\r\n?',"`n")) {
             throw 'Reopened Lua differs from committed source'
         }
         Click-Id 'BackScripts'
     }
+    # Managed variables are syntax-checked and reopened without executing the fixture's input.
+    Open-Script $row
+    Set-Switch 'ScriptMode' $false
+    Click-Id 'AddStep_保存识别结果'
+    Set-IdValue 'VariableDisplay' '确定按钮'
+    Set-IdValue 'VariableName' 'buttonResult'
+    Set-IdValue 'VariableInput' '确定'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'VariableName') } 'result variable added'
+    Click-Id 'AddStep_比较与逻辑'
+    Set-IdValue 'VariableName' 'highScore'
+    Select-Combo (Named-Combo '操作') '大于等于'
+    Set-IdValue 'VariableInput' 'buttonResult.matches[1].confidence'
+    Set-IdValue 'VariableRight' '0.9'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'VariableName') } 'comparison added'
+    Set-Switch 'ScriptMode' $true
+    $source = Read-IdValue 'ScriptSource'
+    if ([regex]::Matches($source,'find_text_v2\(').Count -ne 1 -or $source -notmatch 'local highScore =') {
+        throw 'Missing variable or duplicated OCR'
+    }
+    Click-Id 'CheckLua'
+    $null = Wait-For { Find-Name '语法检查通过' } 'variable syntax valid'
+    Save-Script $row ($rev + 1)
+    Open-Script $row
+    Set-Switch 'ScriptMode' $true
+    if ((Read-IdValue 'ScriptSource') -cne $source) { throw 'Managed source changed after reopening' }
+    Set-Switch 'ScriptMode' $false
+    Select-Row 'AssemblySteps' 'highScore'
+    Click-Id 'EditStep'
+    if ((Read-IdValue 'VariableInput') -cne 'buttonResult.matches[1].confidence') { throw 'Variable path lost' }
+    Screenshot 'managed-fields'
+    Click-Id 'CloseButton'
+    Click-Id 'BackScripts'
+    Observe 'variables' 'One find_text_v2 call, saved comparison and reopened field path'
 }
 
 function Open-Target($label) {
@@ -292,37 +338,118 @@ function Open-Target($label) {
     $null = Wait-For { (Read-IdValue 'TargetName') -eq ($label -split '　')[-1] } $label
 }
 
+function Set-TargetEditorScroll([double]$percent) {
+    $viewer = Control 'TargetEditorScroll'
+    $scroll = $viewer.GetCurrentPattern([Windows.Automation.ScrollPattern]::Pattern)
+    if ($scroll.Current.VerticallyScrollable) {
+        $scroll.SetScrollPercent([Windows.Automation.ScrollPattern]::NoScroll, $percent)
+        $null = Wait-For {
+            !$scroll.Current.VerticallyScrollable -or [Math]::Abs($scroll.Current.VerticalScrollPercent - $percent) -lt 1
+        } "target form at $percent percent"
+    }
+}
+
+function Test-TemplateFocus($id) {
+    if ([UiRemProbe]::GetForegroundWindow() -ne [IntPtr]$script:root.Current.NativeWindowHandle) { return $false }
+    $node = $ae::FocusedElement
+    while ($node -and $node.Current.ProcessId -eq $script:app.Id) {
+        if ($node.Current.AutomationId -eq $id) { return $true }
+        $node = [Windows.Automation.TreeWalker]::RawViewWalker.GetParent($node)
+    }
+    return $false
+}
+
+function Set-TemplateNumber($id, [string]$text) {
+    # The NumberBox peer is a spinner. Only its inner text editor takes focus.
+    $box = Wait-For {
+        $el = Find-Id $id
+        if ($el -and $el.Current.IsEnabled -and !$el.Current.IsOffscreen) { $el }
+    } "$id visible in target form"
+    $edit = if ($box.Current.ControlType -eq [Windows.Automation.ControlType]::Edit) {
+        $box
+    } else {
+        $box.FindFirst($scope, [Windows.Automation.PropertyCondition]::new(
+            $ae::ControlTypeProperty, [Windows.Automation.ControlType]::Edit))
+    }
+    if ($edit -and $edit.Current.IsKeyboardFocusable -and !$edit.Current.IsOffscreen) {
+        try { $edit.SetFocus() }
+        catch [System.InvalidOperationException] { Observe $id 'Text peer rejected focus, using form tab order' }
+    }
+    if (!(Test-TemplateFocus $id)) {
+        # Some WinUI peers hide the TextBox. Traverse the real form tab order,
+        # stopping at the requested field, never typing into a different one.
+        (Control 'ConditionLeafId').SetFocus()
+        $null = Wait-For { Test-TemplateFocus 'ConditionLeafId' } 'condition ID focused'
+        for ($i = 0; $i -lt 8 -and !(Test-TemplateFocus $id); $i++) {
+            if ([UiRemProbe]::GetForegroundWindow() -ne [IntPtr]$script:root.Current.NativeWindowHandle -or
+                $ae::FocusedElement.Current.ProcessId -ne $script:app.Id) { throw "Lost focus before $id" }
+            $previous = $ae::FocusedElement
+            [Windows.Forms.SendKeys]::SendWait('{TAB}')
+            $null = Wait-For { ![Windows.Automation.Automation]::Compare($ae::FocusedElement, $previous) } 'field focus changed'
+        }
+    }
+    $null = Wait-For { Test-TemplateFocus $id } "$id keyboard focus"
+    # Submit through the decimal text parser. RangeValue.SetValue loses precision.
+    if ($text -notmatch '^-?[0-9]+([.][0-9]+)?$') { throw 'Expected a decimal number' }
+    [Windows.Forms.SendKeys]::SendWait("^a$text{ENTER}")
+    $range = $null
+    if ($box.TryGetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern, [ref]$range)) {
+        Observe $id "typed=$text, UIA=$($range.Current.Value)"
+    }
+}
+
+function Wait-CleanTargetTransition($nextId) {
+    $null = Wait-For {
+        if (Find-Name '保存目标的修改？') {
+            throw "Unexpected target prompt before $nextId on an unchanged draft"
+        }
+        $next = Find-Id $nextId
+        if ($next -and $next.Current.IsEnabled) {
+            $nextId -ne 'TargetName' -or $next.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value -eq ''
+        }
+    } "unchanged target -> $nextId"
+}
+
 function Test-Conditions {
     Navigate-To 'NavGroups'
     Open-Target '#1　T056-MultiLeaf'
     foreach ($phase in 'threshold','scale','discard') {
         Select-Row 'ConditionNodesList' 'leaf_tpl\b'
+        $null = Wait-For { (Read-IdValue 'ConditionLeafId') -eq 'leaf_tpl' } 'template leaf selected'
+        Set-TargetEditorScroll 100
         switch ($phase) {
-            'threshold' { Set-Field '相似度阈值 (0–1)' '0.81' }
+            'threshold' { Set-TemplateNumber 'TplThreshold' '0.81' }
             'scale' {
-                Set-Field '最小缩放 (0–1)' '0.02'
-                Set-Field '最大缩放 (0–1)' '0.9'
+                Set-TemplateNumber 'TplScaleMin' '0.02'
+                Set-TemplateNumber 'TplScaleMax' '0.9'
             }
-            'discard' { Set-Field '最小缩放 (0–1)' '-0.2' }
+            'discard' { Set-TemplateNumber 'TplScaleMin' '-0.2' }
         }
-        (Control 'TargetName').SetFocus()
+        if ($phase -eq 'threshold') {
+            $null = Wait-For {
+                List-Items 'ConditionNodesList' | Where-Object { (Item-Text $_) -match 'leaf_tpl\b.*模板\(0[.,]81' } |
+                    Select-Object -First 1
+            } 'template condition updated before saving'
+        }
         if ($phase -eq 'discard') {
             $null = Wait-For {
                 $script:root.FindAll($scope, [Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty,[Windows.Automation.ControlType]::Text)) |
                     Where-Object { $_.Current.Name -match '缩放区间.*0 到 1' } | Select-Object -First 1
             } 'inline error'
             Screenshot 'invalid-scale'
+            Set-TargetEditorScroll 0
             Click-Id 'NewTarget'
-            Click-Name '放弃修改'
+            Invoke-WinUiDialogChoice '保存目标的修改？' 'SecondaryButton' '放弃修改'
             $null = Wait-For { (Read-IdValue 'TargetName') -eq '' } 'discarded'
         } else {
+            Set-TargetEditorScroll 0
             Click-Id 'SaveTarget'
             $rev = if ($phase -eq 'threshold') { 2 } else { 3 }
             $null = Wait-For {
                 ((Read-CatalogJson | ConvertFrom-Json).targets | Where-Object id -eq $seedSummary.t056.id).revision -eq $rev
             } "target revision $rev"
             Click-Id 'NewTarget'
-            $null = Wait-For { (Read-IdValue 'TargetName') -eq '' } 'reset target'
+            Wait-CleanTargetTransition 'TargetName'
             Open-Target '#1　T056-MultiLeaf'
         }
         if ($phase -eq 'threshold') { Assert-Catalog $phase @('conditions','2','0.81','0.05','1') }
@@ -398,17 +525,19 @@ function Test-Navigation {
     Screenshot 'draft'
     Set-IdValue 'TargetName' 'unsaved OCR draft'
     Navigate-To 'NavRecognition'
-    Click-Name '继续编辑'
-    $null = Wait-For { !(Find-Name '继续编辑') -and (Read-IdValue 'TargetName') -eq 'unsaved OCR draft' } 'draft retained'
+    Invoke-WinUiDialogChoice '保存目标的修改？' 'CloseButton' '继续编辑' 'TargetName'
+    $null = Wait-For { (Find-Id 'TargetName').Current.IsEnabled -and (Read-IdValue 'TargetName') -eq 'unsaved OCR draft' } 'draft retained'
     Observe 'draft-focus' ($ae::FocusedElement.Current.AutomationId)
     Navigate-To 'NavRecognition'
-    Click-Name '放弃修改'
-    $null = Control 'LabImportImage'
+    Invoke-WinUiDialogChoice '保存目标的修改？' 'SecondaryButton' '放弃修改'
+    Wait-CleanTargetTransition 'LabImportImage'
     if ((Read-CatalogJson) -cne $original) { throw 'OCR draft persisted before save' }
 
     Navigate-To 'NavGroups'
     Open-Target '#2　T054-SlowScale'
     Navigate-To 'NavRecognition'
+    Wait-CleanTargetTransition 'LabImportImage'
+    if ((Read-CatalogJson) -cne $original) { throw 'Opening and leaving a saved target changed the catalog' }
     Set-Switch 'LabModeSwitch' $true
     Select-Combo (Control 'LabAtomicTool') '颜色检测 (detect_color)'
     Click-Name '生成颜色条件'
@@ -416,8 +545,8 @@ function Test-Navigation {
     if ((Read-CatalogJson) -cne $original) { throw 'Color draft persisted before save' }
     Screenshot 'color-draft'
     Navigate-To 'NavLogs'
-    Click-Id 'PrimaryButton'
-    $null = Control 'RefreshLogs'
+    Invoke-WinUiDialogChoice '保存目标的修改？' 'PrimaryButton' '保存'
+    $null = Wait-For { (Find-Id 'RefreshLogs').Current.IsEnabled } 'log page after target save'
     Assert-Catalog 'saved-color' @('backfill')
     Click-Id 'BarStopButton'
     Wait-Roots 0 1
@@ -451,18 +580,20 @@ function Test-Cancel {
                 $null = Wait-For { (Find-Id 'PatchLabel').Current.Name -match '150\s*×\s*100' } 'patch imported'
             }
         }
-        $button = Control $tools[$tool]
-        $cancel = Control 'LabCancelJob'
         $old = (Control 'LabResultSummary').Current.Name
-        Click-El $button
-        $null = Wait-For { $cancel.Current.IsEnabled -or (Control 'LabResultSummary').Current.Name -ne $old } 'new job'
+        Click-Id $tools[$tool]
+        $null = Wait-For { (Find-Id 'LabCancelJob').Current.IsEnabled -or (Find-Id 'LabResultSummary').Current.Name -ne $old } 'new job'
+        $cancel = Control 'LabCancelJob'
         $requested = $cancel.Current.IsEnabled
         if ($requested) {
             try { Click-El $cancel } catch [Windows.Automation.ElementNotEnabledException] { $requested = $false }
         }
         $summary = Wait-For {
-            $s = (Control 'LabResultSummary').Current.Name
-            if ($button.Current.IsEnabled -and !$cancel.Current.IsEnabled -and $s -match '^(已取消识别|OCR 完成|本次未命中|命中 )') { $s }
+            if ((Find-Id $tools[$tool]).Current.IsEnabled -and !(Find-Id 'LabCancelJob').Current.IsEnabled) {
+                $s = (Control 'LabResultSummary').Current.Name
+                if ($s -match '^(已取消识别|OCR 完成|本次未命中|命中 )') { return $s }
+                if ($s -and $s -notmatch '^正在') { throw "Unexpected terminal result ($tool): $s" }
+            }
         } "terminal status $tool" 90
         if ($tool -eq 'target' -and (!$requested -or $summary -notmatch '^已取消识别')) { throw 'Target cancellation not observed' }
         Observe $tool "cancel requested=$requested, $summary"
@@ -554,6 +685,9 @@ function Test-Picker {
 try {
     $script:app = Start-Process -WindowStyle Normal -FilePath $exeFile.FullName -WorkingDirectory $env:SystemRoot -PassThru `
         -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog
+    # Windows PowerShell loses ExitCode for a redirected Start-Process without a retained handle.
+    $processHandle = $script:app.Handle
+    if (!$processHandle) { throw 'Cannot retain the test process handle' }
     $script:root = Wait-For { Find-AppMainWindow } 'WinUI main window'
     $null = Wait-For { $b = Find-Id 'RefreshWindows'; $b -and $b.Current.IsEnabled } 'WorkView ready'
     $script:root.GetCurrentPattern([Windows.Automation.TransformPattern]::Pattern).Resize(1280, 860)
@@ -576,7 +710,13 @@ try {
     }
     Screenshot 'final'
     $script:root.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close()
-    if (!$script:app.WaitForExit(15000) -or $script:app.ExitCode -ne 0) { throw 'Application did not close normally' }
+    if (!$script:app.WaitForExit(15000)) { throw 'Application did not close within 15 seconds' }
+    $exitCode = 0
+    if (![UiRemProbe]::GetExitCodeProcess($processHandle, [ref]$exitCode)) {
+        throw "Cannot read the exit code of the test process: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+    }
+    $record['app_exit_code'] = $exitCode
+    if ($exitCode -ne 0) { throw "Application closed with exit code $exitCode" }
     $record.status = if ($record.unobserved.Count) { 'PARTIAL' } else { 'COMPLETED' }
 } catch {
     $record.status = 'FAIL'
@@ -587,8 +727,20 @@ try {
 } finally {
     if ($script:app -and -not $script:app.HasExited) {
         try {
+            # A failed case can still have a dirty target. Never save it while closing the isolated fixture.
+            if (Find-Name '保存目标的修改？') {
+                Invoke-WinUiDialogChoice '保存目标的修改？' 'SecondaryButton' '放弃修改'
+                $null = Wait-For { (Find-Id 'NavGroups').Current.IsEnabled } 'target dialog cleanup'
+            }
             $script:root.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close()
-            if (-not $script:app.WaitForExit(10000)) { Stop-Process -Id $script:app.Id -Force }
+            $grace = [Diagnostics.Stopwatch]::StartNew()
+            while (!$script:app.WaitForExit(100) -and $grace.Elapsed.TotalSeconds -lt 10) {
+                if (Find-Name '保存目标的修改？') {
+                    Invoke-WinUiDialogChoice '保存目标的修改？' 'SecondaryButton' '放弃修改'
+                    break
+                }
+            }
+            if (!$script:app.WaitForExit(1500)) { Stop-Process -Id $script:app.Id -Force }
         } catch {
             Stop-Process -Id $script:app.Id -Force -ErrorAction SilentlyContinue
         }

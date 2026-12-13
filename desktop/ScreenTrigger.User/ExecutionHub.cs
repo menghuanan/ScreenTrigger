@@ -33,6 +33,7 @@ internal sealed class ActiveExecution
     public double? EffectiveHz { get; set; }
     public bool Throttled { get; set; }
     public string? MatchSummary { get; set; }
+    public string? LastFrame { get; set; }
     public string? ErrorCode { get; set; }
     public string? ErrorMessage { get; set; }
     public long? WrittenBytes { get; set; }
@@ -186,7 +187,12 @@ internal sealed class ExecutionHub(UserSession session)
                         item.EffectiveHz = hz.GetDouble();
                     if (payload.TryGetProperty("throttled", out var th) && th.ValueKind is JsonValueKind.True or JsonValueKind.False)
                         item.Throttled = th.GetBoolean();
-                    if (payload.TryGetProperty("last_found", out var found) && found.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                    if (payload.TryGetProperty("result_v2", out var view) && RecognitionView.IsValid(view))
+                    {
+                        item.LastFrame = view.GetProperty("frame_id").GetString();
+                        item.MatchSummary = $"命中 {view.GetProperty("count")} 处" + RecognitionView.Detail(view);
+                    }
+                    else if (payload.TryGetProperty("last_found", out var found) && found.ValueKind is JsonValueKind.True or JsonValueKind.False)
                         item.MatchSummary = found.GetBoolean() ? "已命中" : "未命中";
                     StateUpdated?.Invoke(item);
                     Changed?.Invoke();
@@ -199,7 +205,9 @@ internal sealed class ExecutionHub(UserSession session)
                 {
                     if (result.TryGetProperty("sample_no", out var sno) && sno.ValueKind == JsonValueKind.Number)
                         item.SampleNo = sno.GetInt64();
-                    item.MatchSummary = RunFeedback.Match(result);
+                    if (item.LastFrame != null && result.TryGetProperty("frame_id", out var frame)
+                        && frame.GetString() != item.LastFrame) break;
+                    item.MatchSummary = RunFeedback.Match(result) + RecognitionView.Detail(result);
                     StateUpdated?.Invoke(item);
                     Changed?.Invoke();
                 }

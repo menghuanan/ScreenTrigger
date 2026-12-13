@@ -1,18 +1,23 @@
 """Select the acceptance catalogue and its writable namespace."""
 from pathlib import Path
+from typing import Any
 
 import check_model
 
 
 FIRST = "v1"
 AUTOMATION = "automation-v2"
-VERSIONS = (FIRST, AUTOMATION)
+SCRIPT = "script-automation-v3"
+VERSIONS = (FIRST, AUTOMATION, SCRIPT)
 RC16_SHA256 = "2654243c6cb4d0f9c89b1fd609d1e7e6d94829259dda932abd4ca99c71ad0a10"
 
 
-def catalog(root, version):
+def catalog(root: Path, version: str) -> dict[str, Any]:
     if version == FIRST:
         return check_model.build(root)
+    if version == SCRIPT:
+        from script_catalog import build
+        return build(root)
     if version != AUTOMATION:
         raise ValueError(f"Unknown acceptance version: {version}")
     from automation_catalog import build

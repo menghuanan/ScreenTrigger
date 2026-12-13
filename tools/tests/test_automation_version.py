@@ -37,7 +37,7 @@ class AutomationVersionTests(unittest.TestCase):
         ignore = shutil.ignore_patterns("__pycache__", "target", "obj", "bin", "check-state.json")
         for name in ("docs", "tools", "tests", "backend", "desktop", "native", "schema", "manifest"):
             shutil.copytree(ROOT / name, self.root / name, ignore=ignore)
-        for name in ("AGENTS.md", "README.md"):
+        for name in ("AGENTS.md", "README.md", "本次待测项目.cmd"):
             shutil.copy2(ROOT / name, self.root / name)
         self.reports = self.root / "reports"
         self.version_reports = self.reports / VERSION
@@ -82,6 +82,45 @@ class AutomationVersionTests(unittest.TestCase):
                                     opened_at=datetime.now(timezone.utc).isoformat(),
                                     dependencies=task["dependencies"], tests=task["tests"],
                                     allowed_modules=["tools/tests/"], expected=[task["deliverable"]])
+
+    def test_script_automation_isolation(self):
+        version = "script-automation-v3"
+        old = self.ledger.read_bytes()
+        self.cli("init", version=version)
+        folder = self.reports / version
+        self.cli("catalog", version=version)
+        model = read(folder / "check-catalog.json")
+        self.assertEqual((len(model["tasks"]), len(model["tests"])), (69, 6))
+        self.assertEqual(model["tasks"]["TASK-060"]["dependencies"], ["TASK-058", "TASK-059"])
+        key = "TASK-059.DESIGN"
+        raw = folder / "raw/synthetic.log"
+        raw.parent.mkdir()
+        raw.write_text("synthetic receipt only", encoding="utf8")
+
+        def audit():
+            self.cli("audit", "--task", "TASK-059", version=version, code=1)
+            pointer = read(folder / "latest-audit.json")
+            report = read(self.root / pointer["path"] / "result.json")
+            self.assertFalse(report["errors"])
+            self.assertNotEqual(report["tasks"]["TASK-059"]["acceptance"], "VERIFIED")
+            return report["checks"][key]["status"]
+
+        self.assertEqual(audit(), "NOT_RUN")
+        draft, record = self.reviewed_draft(key, raw, version)
+        self.cli("submit", draft, version=version)
+        self.assertEqual(audit(), "PASS")
+        with (self.root / "tools/check_docs.py").open("a", encoding="utf8") as file:
+            file.write("\n# synthetic baseline change\n")
+        self.assertEqual(audit(), "STALE")
+        draft, record = self.reviewed_draft(key, raw, version)
+        record.update(status="FAIL", actual="synthetic failure")
+        write(draft, record)
+        self.cli("submit", draft, version=version)
+        self.assertEqual(audit(), "BLOCKED")
+        draft, _ = self.reviewed_draft(key, raw, version)
+        self.cli("submit", draft, version=version)
+        self.assertEqual(audit(), "BLOCKED")
+        self.assertEqual(self.ledger.read_bytes(), old)
 
     def test_catalog_ledger_and_report_isolation(self):
         self.assertEqual(len(self.legacy_tasks), 29)

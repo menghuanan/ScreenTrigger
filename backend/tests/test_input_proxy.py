@@ -78,6 +78,14 @@ class AcquireLeaseTest(unittest.TestCase):
 
 
 class DispatchActionTest(unittest.TestCase):
+    def test_structured_ack_has_to_match(self):
+        for data in ({"dispatched": True}, {"action_id": "wrong", "dispatched": True}):
+            host = FakeHostClient({"input_action": {"success": True, "data": data}})
+            with self.assertRaises(InputProxyError) as raised:
+                InputProxy(host).dispatch_action("run", "lease", "a", 0, {"kind": "click"}, require_ack=True)
+            self.assertTrue(raised.exception.details["delivery_unknown"])
+            self.assertEqual(len(host.calls), 1)
+
     def test_dispatch_sends_full_params(self):
         host = FakeHostClient({"input_action": {"success": True, "data": {"action_id": "a1", "dispatched": True}}})
         proxy = InputProxy(host)

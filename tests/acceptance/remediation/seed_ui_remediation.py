@@ -118,8 +118,10 @@ def main() -> None:
             },
         })
 
-        # Multi-scale target with very fine scale step against 1920x1080 so cancel-before-complete deterministically hits cancelled
-        ref_slow = images.put(make_bgr_patch(160, 120, (12, 34, 56)), "png")
+        # TM_CCOEFF_NORMED rejects constant templates before the cancellable scale loop.
+        # Keep contrast even at the smallest scale, and use a repeatable texture.
+        texture = random.Random(54).randbytes(160 * 120 * 3)
+        ref_slow = images.put(RawImage(160, 120, texture), "png")
         t054 = targets.create_target({
             "name": "T054-SlowScale",
             "image_id": ref_slow.image_id,

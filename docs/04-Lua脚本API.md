@@ -169,3 +169,15 @@ return {clicked = click_target(hit.target_id)}
 在运行设置中绑定窗口并选择后台读取后，`capture_screen`、`get_pixel_color`、OCR 和目标监控从所选窗口的客户区取像。客户区 ROI 继续使用绑定坐标，`get_pixel_color(x,y)` 继续接收屏幕物理坐标。运行使用启动时选定的模式。最小化会暂停执行，还原后由用户恢复。
 显式选择绑定窗口后台模式时，点击、左拖、滚轮、常规按键和组合键沿用现有 Lua 调用。鼠标位置及无参数位置查询来自该租约的虚拟指针。后台动作仅对目标声明并支持的消息类型派发，保留焦点和真实指针。
 用户端从「开始工作」指定范围和脚本并启动执行。「编辑脚本」的装配台生成普通 Lua，手写代码和录制草稿均可在 Lua 模式维护。
+
+## 单值识别接口（结果格式 2）
+
+旧签名、默认值、返回次序与 nil 见上表。旧 find_target、find_text、find_color 解构布尔及数组，旧 ocr 返回块，像素和截图返回对象，等待取首项、映射或布尔，目标动作返回布尔。旧调用丢失的来源、计时、截断、最终观察及动作确认见[新字段](02-数据结构.md)。
+
+在原函数名后加 _v2，参数顺序不变，单值 table 返回。提供 find_target_v2、find_text_v2、find_color_v2、ocr_v2、get_pixel_color_v2、capture_screen_v2、wait_for_target_v2、wait_for_any_target_v2、wait_for_all_targets_v2、wait_until_target_disappear_v2、click_target_v2 和 move_to_target_v2。只有 ocr_v2 第四参数明确为 true 且已授权才写 TXT。截图仍须 release_image(r.data.image)。空数组沿用 json_array，显式空值为 json_null，缺省字段为 nil。旧 API_VERSION 不变。
+
+```lua
+local r = find_text_v2("确定")
+local hit = r.found and r.matches[1].confidence >= 0.9
+return {hit=hit, matches=r.matches}
+```

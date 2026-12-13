@@ -9,6 +9,8 @@ CARD_GROUPS = {
     "049": "018 020 025", "050": "013 025", "051": "005 008 025", "052": "013 025",
     "053": "007 016 025", "054": "004 025", "055": "007 025", "056": "003 004 025",
     "057": "018 025",
+    **{f"{n:03}": "026" for n in (58, 60, 61, 62, 63, 64)},
+    **{f"{n:03}": "027" for n in (65, 66, 67)},
 }
 EXTRA_GROUPS = {
     "portable-shell": "001 003 007 012 013 017 018 022 025",
@@ -25,7 +27,7 @@ EXPECTED = {
     "migration": "所选迁移场景保持目标互斥、恢复可核实或源库不变",
     "input": "专窗接收正确，停止后无新增输入，崩溃释放持键",
     "recording": "窗口、区域、显示器三种录制均能结束、取消并返回原桌面",
-    "assembly-ui": "策略增改删后 Lua 可重开，调用外源码字节不变",
+    "assembly-ui": "策略增改删后原源码保留，单次识别和字段比较可保存重开",
     "properties": "只保存指定字段，精确保留其余参数，取消不改修订",
     "conditions": "阈值及缩放分步保存，其他叶和锚点不变，无效修改可放弃",
     "navigation": "回填只追加一项，显式保存前不写库，日志可跳转并返回",
@@ -47,7 +49,7 @@ EXPECTED = {
 
 def links(items, name, groups):
     # A directly selected driver still belongs to its repair cards. A card selection narrows it.
-    cards = [c for c in CARD_GROUPS if name in groups.get(c, ()) and (c in items or name in items)]
+    cards = [c for c in CARD_GROUPS if name in groups.get(c, ()) and (c in items or (name in items and int(c) < 58))]
     numbers = {n for c in cards for n in CARD_GROUPS[c].split()}
     numbers.update(EXTRA_GROUPS.get(name, "").split())
     return cards, ["TEST-" + n for n in sorted(numbers)]

@@ -515,3 +515,11 @@ mod tests {
         assert!(parse_capabilities(&json!([])).is_empty());
     }
 }
+
+#[test]
+fn recognition_v2_vectors() {
+    let vectors: Value = serde_json::from_str(include_str!("../../../../schema/recognition-v2.cases.json")).unwrap();
+    for case in vectors.as_array().unwrap() {
+        assert_eq!(super::recognition::valid_result(&case["value"]), case["expect"]["valid"].as_bool().unwrap(), "{}", case["id"]);
+    }
+}

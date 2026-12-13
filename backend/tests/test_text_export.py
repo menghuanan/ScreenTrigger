@@ -1,6 +1,7 @@
 """Exact export bytes, same-frame delivery and idempotent retry through the Lua runtime."""
 import unittest
 from unittest.mock import Mock
+from backend.script.controller import ExecutionController
 
 from backend.storage.errors import StorageError
 from backend.tests import test_execution_runtime as runtime
@@ -26,6 +27,8 @@ class Layout(unittest.TestCase):
 
 
 class ScriptDelivery(unittest.TestCase):
+    vision: Mock
+    controller: ExecutionController
     setUp = runtime.ExecutionRuntime.setUp
     cleanup_roots = runtime.ExecutionRuntime.cleanup_roots
     save = runtime.ExecutionRuntime.save
@@ -64,6 +67,15 @@ class ScriptDelivery(unittest.TestCase):
         state = self.await_state(self.start(self.save("ocr(nil,nil,nil,true)")), "failed")
         self.assertEqual(state["error"]["code"], "INVALID_PARAMS")
         self.vision.run_sync.assert_not_called()
+
+    def test_structured_reads_do_not_inherit_output(self):
+        self.vision.run_sync.return_value = {"blocks": [dict(block("确定", 1, 1), model_id="fixture", language="zh")]}
+        dispatch = self.controller.text_output = Mock(return_value={})
+        script = self.save('local r=ocr_v2(); local t=find_text_v2("确定"); return {r.count,t.found}')
+        result = self.await_state(self.start(script, output_token="fixture"), "completed")
+        self.assertEqual(result["result"], [1, True])
+        self.assertEqual([c.args[0] for c in dispatch.call_args_list], ["bind", "close"])
+        self.assertEqual(self.vision.run_sync.call_count, 2)
 
     def test_write_error_terminates_root_without_replaying(self):
         self.vision.run_sync.return_value = {'blocks': [block('B', 0, 0)]}

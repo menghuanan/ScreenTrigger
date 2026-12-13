@@ -26,6 +26,13 @@ PS = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Re
 UI = ("assembly-ui", "properties", "conditions", "navigation", "cancel", "stop", "hotkeys", "picker")
 MODES = ("assembly", "execution", "config", "protocol", "types", "faults", "points", "updates")
 ENGINE_MODULES = {
+    "058": ("recognition_v2", "vision_contract", "ipc_contract"),
+    "060": ("vision_jobs", "vision_cache", "vision_worker_cancel", "vision_registry", "vision_providers_degrade"),
+    "061": ("vision_condition_evaluator", "vision_condition_serializer"),
+    "062": ("execution_runtime", "text_export"),
+    "063": ("execution_runtime", "input_proxy"),
+    "064": ("debug_service", "monitor_scheduler", "vision_jobs"),
+
     "050": ("targets_service", "vision_condition_serializer", "vision_jobs"),
     "051": ("execution_runtime", "monitor_scheduler"),
     "053": ("execution_runtime", "monitor_scheduler"),
@@ -54,7 +61,7 @@ JOBS = {
     "input": Job("专窗实际输入、焦点、停止及热键", "约 1–5 分钟", 900, True),
     "recording": Job("切换隔离桌面，三种范围录制及取消", "约 1–5 分钟", 900, True),
     **{name: Job(title, "约 1–3 分钟", 480, True) for name, title in zip(UI, (
-        "装配台策略增改删与保存重开", "脚本属性逐字段保存与取消", "目标多叶、锚点和缩放",
+        "装配台策略、识别变量和比较保存重开", "脚本属性逐字段保存与取消", "目标多叶、锚点和缩放",
         "日志跳转、OCR 和颜色回填", "目标及单项工具取消与换图", "识别期间多根停止",
         "字母及功能键模拟重复", "取消录制程序选择器"), strict=True)},
     "user-shell": Job("用户端导航、设置、取点、框选、导入与执行", "约 3–10 分钟", 1200, True),
@@ -83,6 +90,11 @@ GROUPS = {
     "055": ["engine", "properties"],
     "056": ["engine", "conditions"],
     "057": ["picker", "recording"],
+    "058": ["engine", "native", "execution", "protocol"],
+    "060": ["engine"], "061": ["engine", "conditions", "navigation"],
+    "062": ["engine", "assembly"], "063": ["engine", "stop", "input"],
+    "064": ["engine", "execution", "cancel", "navigation", "user-shell"],
+    "065": ["assembly", "assembly-ui"], "066": ["assembly", "assembly-ui"], "067": ["assembly", "assembly-ui"],
 }
 LIMITS = {
     "migration": "调试宿主与可控故障，未验证正式包迁移或系统级源写入审计。",

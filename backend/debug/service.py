@@ -70,6 +70,14 @@ def variable(item):
     if item["type"] == "table" and value is not None:
         value = [variable(value[i]) for i in range(1, len(value) + 1)]
     row = dict(name=item["name"], type=item["type"], value=value, truncated=bool(item["truncated"]))
+    if isinstance(value, list):
+        # Only project scalar fields already captured within the debugger budget.
+        preview = {child["name"]: child["value"] for child in value
+                   if child["name"] in ("version", "kind", "status", "frame_id", "count", "elapsed_ms",
+                                        "found", "truncated", "condition_met", "attempts")
+                   and not child["truncated"] and not isinstance(child["value"], list)}
+        if preview.get("version") == 2 and "kind" in preview and "status" in preview:
+            row["result_preview"] = preview
     if item["reference_id"] is not None:
         row["reference_id"] = item["reference_id"]
     return row

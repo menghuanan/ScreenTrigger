@@ -13,6 +13,13 @@ internal sealed class LuaSyntax
         "<", ">", "<=", ">=", "==", "~=", "and", "or"];
     private static readonly HashSet<string> Keywords = ["and","break","do","else","elseif","end","false","for","function","goto","if",
         "in","local","nil","not","or","repeat","return","then","true","until","while"];
+    internal static bool Identifier(string name) =>
+        Regex.IsMatch(name, @"\A[A-Za-z_][A-Za-z0-9_]*\z", RegexOptions.CultureInvariant)
+        && !Keywords.Contains(name) && !name.EndsWith("_v2", StringComparison.Ordinal)
+        && name is not ("_ENV" or "_G" or "args" or "json_null" or "json_array" or "type" or "string" or "table"
+            or "tostring" or "tonumber" or "math" or "log" or "ocr" or "click_target" or "find_target" or "find_text"
+            or "find_color" or "wait" or "type_text" or "click_at" or "move_to" or "release_image" or "call_script");
+
     internal string Source { get; }
     internal List<LuaToken> Tokens { get; }
     private int pos, depth;

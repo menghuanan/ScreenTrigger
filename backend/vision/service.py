@@ -30,6 +30,7 @@ from .cancel import CancelFlag, CancelledError, JobBoundCancelToken
 from .emitter import NullRecognitionEmitter, RecognitionEmitter
 from .nms import IOU_THRESHOLD, MAX_CANDIDATES, cap_candidates, nms
 from .ports import IdentityFrameResolver
+from .observation import locate, provider_view, target_view
 from .registry import CAPABILITY_CONDITION_TYPES, ProviderRegistry
 from .types import (
     RecognitionError,
@@ -102,6 +103,7 @@ class VisionService:
         self._deadline_ms = int(deadline_ms)
         self._lock = threading.Lock()
         self._active: Set[object] = set()
+        self._cancel_notified: Set[str] = set()
         self._closed = False
 
     # -- 访问器 --------------------------------------------------------------
@@ -229,6 +231,7 @@ class VisionService:
                 models.unpin(admission)
             with self._lock:
                 self._active.discard(job_id)
+                self._cancel_notified.discard(job_id)
             self._jobs.fail(job_id, RecognitionError("RECOGNITION_FAILED", "推理工作线程未启动").to_dict())
             raise
         return job_id
@@ -263,10 +266,13 @@ class VisionService:
                 if token.timed_out():
                     self._conclude_timeout(job_id)  # 协作式 provider 于 deadline 后返回 → 丢弃结果
                 else:
+                    if params.get("result_version") == 2:
+                        normalized = dict(normalized, job_id=job_id)
                     self._conclude_completed(job_id, normalized)
         finally:
             with self._lock:
                 self._active.discard(job_id)
+                self._cancel_notified.discard(job_id)
 
     def run_sync(self, command, params, cancel, *, catalog=None, timing=None):
         """Use the job execution path with a bounded wait on the script thread."""
@@ -333,6 +339,7 @@ class VisionService:
     # -- provider 分派路径 ----------------------------------------------------
 
     def _execute_provider(self, command: str, params: Dict[str, Any], token: Any) -> Dict[str, Any]:
+        started = time.monotonic()
         condition_type = CONDITION_OF_COMMAND[command]
         provider = self._registry.require_provider(condition_type)
         manifest = self._registry.manifest_for(provider)
@@ -345,12 +352,12 @@ class VisionService:
                                        field="model_id")
         # TASK-014 §7：match_* 额外把**模板内容 sha256** 折入缓存参数（模板内容变 → 键变，
         # 防误命中；template_image_id 仍保留用于会话去重）。读模板像素失败 → IMAGE_EXPIRED。
-        cache_params: Dict[str, Any] = params
+        cache_params = {k: v for k, v in params.items() if k not in ("image_id", "result_version")}
+        cache_params["image_size"] = [raw.width, raw.height]
         if command in ("match_template", "match_contour"):
             template_image_id = params.get("template_image_id")
             if isinstance(template_image_id, str) and template_image_id:
                 template_raw = self._pixels.read(template_image_id)
-                cache_params = dict(params)
                 cache_params["template_sha256"] = template_raw.sha256
         # TASK-015 §9：OCR 把**模型内容 hash + 语言**折入缓存参数（不新增 cache_key 形参，
         # 对齐 TASK-014 的 template_sha256 手法）。Provider 可选暴露 ``cache_fingerprint``。
@@ -376,14 +383,17 @@ class VisionService:
         cached = self._cache.get(key)
         if startup_timing.enabled():
             startup_timing.operation("ocr_cache", hit=cached is not None)
-        if cached is not None:
-            return cached
-        token.throw_if_cancelled()
-        provider_result = self._call_provider(provider, manifest, frame, params, token)
-        token.throw_if_cancelled()
-        normalized = self._normalize_provider_result(condition_type, provider_result)
-        self._cache.put(key, normalized)
-        return normalized
+        if cached is None:
+            token.throw_if_cancelled()
+            provider_result = self._call_provider(provider, manifest, frame, params, token)
+            token.throw_if_cancelled()
+            cached = self._normalize_provider_result(condition_type, provider_result)
+            self._cache.put(key, cached)
+        if params.get("result_version") == 2:
+            return provider_view(command, cached, round((time.monotonic() - started) * 1000),
+                                 frame.space, frame.origin.x, frame.origin.y,
+                                 frame.geometry_revision, frame_id=frame.frame_id)
+        return cached
 
     def _call_provider(self, provider: Any, manifest: Any, frame: Any,
                        params: Dict[str, Any], token: Any) -> Any:
@@ -405,10 +415,17 @@ class VisionService:
     # -- 条件树求值路径（TASK-016 提供 evaluator） ----------------------------
 
     def _execute_evaluator(self, command: str, params: Dict[str, Any], token: Any) -> Dict[str, Any]:
+        started = time.monotonic()
         if self._evaluator is None:
             raise RecognitionError("CAPABILITY_DENIED", "条件树求值能力未提供（TASK-016）")
         raw = self._pixels.read(params.get("image_id"))
         frame = self._frames.resolve(self._image_ref(raw))
+        value = self._evaluate_frame(command, params, token, raw, frame, started)
+        if params.get("result_version") == 2:
+            return target_view(value, command, geometry_revision=frame.geometry_revision, space=frame.space)
+        return value
+
+    def _evaluate_frame(self, command, params, token, raw, frame, started):
         force_draft = command == "test_recognition"
         if force_draft:
             snapshot: Any = params.get("draft")
@@ -424,8 +441,8 @@ class VisionService:
                 snapshot = self._targets.from_catalog(catalog, params.get("target_id"))
             cache_params = {"target_id": params.get("target_id")}
             condition_revision = getattr(snapshot, "revision", None)
-        cache_params = dict(cache_params, origin=[frame.origin.x, frame.origin.y],
-                            binding_id=frame.binding_id)
+        cache_params = dict(cache_params, image_size=[raw.width, raw.height], origin=[frame.origin.x, frame.origin.y],
+                            binding_id=frame.binding_id, result_version=params.get("result_version"))
         models = getattr(self._registry, "managed_ocr", None)
         if models is not None:
             cache_params["model_revision"] = models.revision()
@@ -444,7 +461,7 @@ class VisionService:
         )
         cached = self._cache.get(key)
         if cached is not None:
-            return dict(cached, frame_id=frame.frame_id)
+            return dict(cached, frame_id=frame.frame_id, elapsed_ms=round((time.monotonic() - started) * 1000))
         token.throw_if_cancelled()
         conditions = (snapshot.get("conditions") if isinstance(snapshot, dict)
                       else getattr(snapshot, "conditions", None))
@@ -468,6 +485,11 @@ class VisionService:
             raise
         token.throw_if_cancelled()
         normalized = self._normalize_result(result, frame.frame_id, force_draft=force_draft)
+        if params.get("result_version") == 2 and isinstance(result, RecognitionResult):
+            for match, wire in zip(result.matches, normalized["matches"]):
+                if match.anchor_block:
+                    wire.update(locate(match.anchor_block.to_dict(), frame.space, frame.origin.x,
+                                       frame.origin.y, frame.geometry_revision))
         self._cache.put(key, normalized)
         return normalized
 
@@ -536,12 +558,16 @@ class VisionService:
             return  # 其它终态已赢得竞态，不发 cancelled
         if status in ("pending", "running"):
             self._jobs.cancel(job_id)
-        self._emitter.emit_cancelled(job_id=job_id)
+        self._emit_cancelled_if_terminal(job_id)
 
     def _emit_cancelled_if_terminal(self, job_id: str) -> bool:
         """若当前终态为 ``cancelled`` → 发 ``recognition_cancelled``（返回是否发送）。"""
         snapshot = self._jobs.get(job_id)
         if isinstance(snapshot, dict) and snapshot.get("status") == "cancelled":
+            with self._lock:
+                if job_id not in self._active or job_id in self._cancel_notified:
+                    return True
+                self._cancel_notified.add(job_id)
             self._emitter.emit_cancelled(job_id=job_id)
             return True
         return False

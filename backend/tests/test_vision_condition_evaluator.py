@@ -73,6 +73,24 @@ def _text_block(text, conf=0.95):
 
 
 class AnchorAndMatchTest(unittest.TestCase):
+    def test_ocr_anchor_filters_before_suppression(self):
+        def block(text, x, score):
+            return make_text_block(text, score, [Point(x, 2), Point(x+8, 2), Point(x+8, 6), Point(x, 6)])
+        blocks = [block("Cancel", 1, 1), block("Save", 1, .96), block("SAVE", 21, .95),
+                  block("Save", 31, .2), block("Save as", 41, .91), block("Sava", 61, .9)]
+        for mode, expected in (("exact", ["Save", "SAVE"]), ("contains", ["Save", "SAVE", "Save as"]),
+                               ("fuzzy", ["Save", "SAVE", "Sava"])):
+            with self.subTest(mode=mode):
+                leaf = _leaf("ocr", "ocr", dict(text="Save", model_id="m1", match_mode=mode,
+                             case_sensitive=False, min_confidence=.8, fuzzy_threshold=.75))
+                provider = provider_returning("ocr", text_blocks=blocks)
+                result = _evaluator({"builtin.ocr": provider}).evaluate(
+                    make_frame(origin_x=-20), _draft(leaf, "ocr"), _NullCancel())
+                self.assertEqual([m.evidence[0].text for m in result.matches], expected)
+                self.assertEqual(result.matches[0].bbox.x, -19)
+                self.assertEqual(result.matches[0].evidence[0].confidence, .96)
+                self.assertEqual(result.matches[0].anchor_block, blocks[1])
+
     def test_single_anchor_leaf_multi_object_not_merged(self):
         from backend.vision.providers.base import make_candidate
         color = provider_returning("color", candidates=(

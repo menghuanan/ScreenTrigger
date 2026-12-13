@@ -29,7 +29,8 @@ def check_source(root, row, seed, phase):
         assert "delay_ms={" + delay + "}" in call.replace(" ", ""), call
         assert re.fullmatch(r'action_with_policy\(\{[^"]+\},"click_at",10,20,"left",1\)',
                             call.replace(" ", "")), call
-    print(source.decode("utf8"))
+    # A single ASCII JSON line preserves literal CRLF across Windows stdout.
+    print(json.dumps({"source": source.decode("utf8")}))
 
 
 def main():

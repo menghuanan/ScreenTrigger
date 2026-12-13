@@ -1,6 +1,8 @@
 """Single-flight monitor strategy. The root supplies an active clock and cancellable wait."""
 import math
 
+from ..vision.observation import legacy_target, target_view
+
 from ..script.call_stack import arguments
 from ..scripts import domain
 from ..storage.errors import StorageError
@@ -53,6 +55,11 @@ def run_monitor(root, sample):
         started = root.active_time()
         if started < deadline:
             result = sample(config.target_id)
+            if result.get("version") == 2:
+                view = dict(result, kind="find_target")
+                result = legacy_target(view)
+            else:
+                view = target_view(result) if "frame_id" in result else None
             root.gate.checkpoint()
             now = root.active_time()
             if now < deadline:
@@ -67,7 +74,8 @@ def run_monitor(root, sample):
                 root.throttled = root.effective_hz < root.frequency * .95
                 previous_sample = now
                 root.controller.emit("recognition_stats", dict(execution_id=root.id, effective_hz=root.effective_hz,
-                                     throttled=root.throttled, last_found=found))
+                                     throttled=root.throttled, last_found=found,
+                                     result_v2=view))
                 trigger = now >= next_action and found and (config.trigger == "every_match" or not previous_found)
                 previous_found = found
                 if found:

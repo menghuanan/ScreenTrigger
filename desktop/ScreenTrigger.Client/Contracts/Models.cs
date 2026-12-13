@@ -68,7 +68,7 @@ internal sealed record ModelManifest(string ProviderId, int ApiVersion, string P
     string[] ModelIds, string[] SupportedLanguages, bool ThreadSafe, bool Offline, string License, string Source,
     string Sha256, string[] SupportedCharsets);
 internal sealed record EngineHello(int ProtocolVersion, string EngineVersion, string? LuaVersion, int SchemaVersion,
-    Capability[] Capabilities, ModelManifest[] ModelManifests);
+    Capability[] Capabilities, ModelManifest[] ModelManifests, int? ResultVersion = null);
 internal sealed record ProtocolError(string Code, string Message, JsonElement Details, bool Retryable);
 
 internal sealed record ConfigDocument(int SchemaVersion, long Revision, GeneralConfig General, RecognitionConfig Recognition,

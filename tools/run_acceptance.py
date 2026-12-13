@@ -17,7 +17,7 @@ import uuid
 
 from check_docs import ROOT, digest, validate as validate_docs
 from acceptance_version import (
-    AUTOMATION, FIRST, VERSIONS, candidate_ref, catalog, ledger_path, raw_ref, report_path,
+    AUTOMATION, FIRST, SCRIPT, VERSIONS, candidate_ref, catalog, ledger_path, raw_ref, report_path,
 )
 
 STATE = "docs/agent/check-state.json"
@@ -194,7 +194,7 @@ def record_errors(root, record, model, historical_sources=None, archived_files=N
     elif not record.get("steps"):
         errors.append("manual reproduction steps required")
     evidence = record.get("evidence", [])
-    if version == AUTOMATION and isinstance(evidence, list):
+    if version != FIRST and isinstance(evidence, list):
         if not all(raw_ref(root, version, ref) for ref in evidence):
             errors.append("evidence must be in this version's raw directory")
         if record.get("artifact") is not None and not candidate_ref(root, version, record["artifact"]):
@@ -228,7 +228,7 @@ def validate_state(state, model):
     for tid, entry in state.get("tasks", {}).items():
         if entry.get("implementation") not in ("NOT_STARTED", "IN_PROGRESS", "IMPLEMENTED") or not entry.get("owner"):
             errors.append(f"{tid}: invalid implementation state/owner")
-        if model.get("version") == AUTOMATION:
+        if model.get("version", FIRST) != FIRST:
             if "acceptance" in entry:
                 errors.append(f"{tid}: acceptance is computed by the checker")
             if entry.get("implementation") != "NOT_STARTED" and tid in model["tasks"]:
@@ -285,9 +285,9 @@ def matches_retired_receipt(root, path, record, item, sources, archived):
 
 
 def evaluate(root, scope="baseline", task_id=None, version=FIRST, test_id=None):
-    if version == AUTOMATION and scope not in ("baseline", "release"):
+    if version != FIRST and scope not in ("baseline", "release"):
         raise ValueError(f"{scope} is a first-version phase")
-    if version == AUTOMATION and task_id and scope != "baseline":
+    if version != FIRST and task_id and scope != "baseline":
         raise ValueError("select an automation task or a release scope")
     if test_id and (version == FIRST or task_id or scope != "baseline"):
         raise ValueError("select one automation test group with --test")
@@ -296,7 +296,7 @@ def evaluate(root, scope="baseline", task_id=None, version=FIRST, test_id=None):
     if state.get("version", FIRST) != version:
         errors.append("ledger belongs to a different version")
     artifact = state.get("release_artifact")
-    if version == AUTOMATION and artifact is not None and not candidate_ref(root, version, artifact):
+    if version != FIRST and artifact is not None and not candidate_ref(root, version, artifact):
         errors.append("ledger candidate must belong to the automation version and have its own digest")
     docs = validate_docs(root, version)
     errors += docs["errors"]
@@ -312,7 +312,7 @@ def evaluate(root, scope="baseline", task_id=None, version=FIRST, test_id=None):
             artifact_results[key] = verify_file(folder, ref)
         return artifact_results[key]
 
-    if version == AUTOMATION and artifact is not None and not verify_shared_artifact(root, artifact):
+    if version != FIRST and artifact is not None and not verify_shared_artifact(root, artifact):
         errors.append("ledger candidate missing or hash mismatch")
     retired = receipt_retirements(root, state, model) if version == FIRST else {}
     seen_retired = set()
@@ -328,7 +328,7 @@ def evaluate(root, scope="baseline", task_id=None, version=FIRST, test_id=None):
             invalid = record_errors(root, record, model, current["files"] if previous else None,
                                     archived_manifests.get(old_baseline), verify_shared_artifact)
             rid = record.get("run_id")
-            if version == AUTOMATION and path.stem != rid:
+            if version != FIRST and path.stem != rid:
                 invalid.append("receipt filename must match run_id")
             if rid in retired and previous and invalid in ([], ["evidence missing or hash mismatch"]):
                 if matches_retired_receipt(root, path, record, retired[rid], current["files"], archived_manifests.get(old_baseline)):
@@ -367,7 +367,7 @@ def evaluate(root, scope="baseline", task_id=None, version=FIRST, test_id=None):
         if last and (last["baseline"] != current["sha256"] or last["spec_sha256"] != spec_hash(model["checks"][key]) or
                      (key in invalidated and stamp(last["started_at"]) <= invalidated[key])):
             status, reason = "STALE", "Source/specification changed or evidence explicitly invalidated; rerun required"
-        if (version == AUTOMATION and status in ("PASS", "N/A")
+        if (version != FIRST and status in ("PASS", "N/A")
                 and (model["checks"][key].get("requires_artifact") or last.get("artifact") is not None)
                 and (artifact is None or last.get("artifact") != artifact)):
             status, reason = "STALE", "Evidence must reference the current version's candidate"
@@ -475,6 +475,8 @@ def evaluate(root, scope="baseline", task_id=None, version=FIRST, test_id=None):
         groups = [definition["test"]] if definition.get("test") else model["successes"].get(key, {}).get("tests", [])
         if groups:
             return [t for t, item in model["tasks"].items() if set(item["tests"]) & set(groups)]
+        if version == SCRIPT:
+            return list(model["tasks"])
         return ["TASK-044" if version == AUTOMATION else "TASK-029"]
 
     # Known global regressions reopen their contributing tasks, then the dependency graph.
@@ -485,7 +487,7 @@ def evaluate(root, scope="baseline", task_id=None, version=FIRST, test_id=None):
 
     # Scope changes are recorded, not counted as test passes or automatic waivers.
     for change in state.get("scope_changes", []):
-        if version == AUTOMATION and (change.get("version") != version or change.get("retired_inventory")
+        if version != FIRST and (change.get("version") != version or change.get("retired_inventory")
                                       or not raw_ref(root, version, change.get("confirmation"))):
             errors.append("Scope decision must be authorized for the selected version")
         for field in ("id", "reason", "approved_by", "approved_at", "version", "expires_at", "confirmation", "affected_checks"):
@@ -513,6 +515,19 @@ def evaluate(root, scope="baseline", task_id=None, version=FIRST, test_id=None):
         )
 
     task_rows = {}
+    legacy_reports = {}
+
+    def legacy_status(dep):
+        # Recompute once per version only when a card could otherwise pass.
+        previous = FIRST if int(dep[-3:]) <= 29 else AUTOMATION
+        if previous not in legacy_reports:
+            try:
+                report = evaluate(root, version=previous)
+                legacy_reports[previous] = report["tasks"] if report["baseline"] == current["sha256"] else {}
+            except (OSError, ValueError, KeyError):
+                legacy_reports[previous] = {}
+        return legacy_reports[previous].get(dep, {}).get("acceptance", "BLOCKED")
+
 
     def task_status(tid, visiting=None):
         if tid in task_rows:
@@ -523,6 +538,10 @@ def evaluate(root, scope="baseline", task_id=None, version=FIRST, test_id=None):
         visiting.add(tid)
         item = model["tasks"][tid]
         prerequisites = {dep: task_status(dep, visiting) for dep in item["dependencies"]}
+        if version == SCRIPT:
+            complete = all(accepted(k) for k in item["checks"]) and not errors
+            for dep in item["legacy_dependencies"]:
+                prerequisites[dep] = legacy_status(dep) if complete else "PENDING"
         visiting.remove(tid)
         gates = [k for k, d in model["decisions"].items() if tid in d["tasks"]]
         implementation = state.get("tasks", {}).get(tid, {}).get("implementation", "NOT_STARTED")
@@ -557,7 +576,7 @@ def evaluate(root, scope="baseline", task_id=None, version=FIRST, test_id=None):
         selected_tasks = set()
     else:
         phase = "P3" if scope == "release" else scope
-        selected_tasks = (set(model["tasks"]) if version == AUTOMATION else
+        selected_tasks = (set(model["tasks"]) if version != FIRST else
                           {t for t, item in model["tasks"].items() if item["stage"] <= phase})
     selected_checks = {c for t in selected_tasks for c in model["tasks"][t]["checks"]}
     selected_checks |= {k for k, d in model["decisions"].items() if set(d["tasks"]) & selected_tasks}
@@ -646,7 +665,7 @@ def template(root, key, artifact=None, version=FIRST):
     if key not in model["checks"]:
         raise ValueError(f"unknown check {key}")
     current = baseline(root)
-    if version == AUTOMATION and artifact is not None and not candidate_ref(root, version, artifact):
+    if version != FIRST and artifact is not None and not candidate_ref(root, version, artifact):
         raise ValueError("artifact does not belong to this version")
     return dict(schema_version=1, **({"version": version} if version != FIRST else {}),
                 run_id=uuid.uuid4().hex, check_id=key,
@@ -686,7 +705,7 @@ def main(argv=None):
     version = args.version
     try:
         if args.action == "init":
-            if version != AUTOMATION:
+            if version == FIRST:
                 raise ValueError("init requires an explicit automation version")
             model = catalog(root, version)
             path = ledger_path(root, version)
@@ -709,7 +728,7 @@ def main(argv=None):
             record = load(args.file)
             model = catalog(root, version)
             errors = record_errors(root, record, model)
-            if version == AUTOMATION and record.get("status") in ("PASS", "N/A"):
+            if version != FIRST and record.get("status") in ("PASS", "N/A"):
                 check = model["checks"].get(record.get("check_id"), {})
                 if check.get("requires_artifact") or record.get("artifact") is not None:
                     candidate = load(ledger_path(root, version)).get("release_artifact")

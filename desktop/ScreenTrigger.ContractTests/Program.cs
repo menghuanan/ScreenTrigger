@@ -28,6 +28,13 @@ internal static class Program
         if (args[0] == "updates") await ReleaseCases();
         if (args[0] == "execution")
         {
+            using var vectors = JsonDocument.Parse(File.ReadAllBytes("schema/recognition-v2.cases.json"));
+            foreach (var vector in vectors.RootElement.EnumerateArray())
+                await Check("058/" + vector.GetProperty("id").GetString(), () => {
+                    bool valid = RecognitionView.IsValid(vector.GetProperty("value"));
+                    Require(valid == vector.GetProperty("expect").GetProperty("valid").GetBoolean(), "识别契约不一致");
+                    return Task.FromResult<object?>(valid);
+                });
             await Check("051/stop-selected-and-all", ExecutionCases.Stop);
             foreach (var kind in new[] { "script", "monitor" })
                 await Check($"053/{kind}/late-response", () => ExecutionCases.Late(kind));
@@ -98,6 +105,42 @@ internal static class Program
             var point = RecordingPoint.Parse("region relative 101 51 0 0");
             Require(point.FromScreen(-100,75,-200,25,201,101) == (50,25), "Scaled point with negative desktop origin");
             return Task.FromResult<object?>(new { titles = steps.Select(s => s.Title), path = drag.Values[0], keys = key.Values[1] });
+        });
+        await Check("assembly/065-067", () => {
+            VariableStep[] items = [
+                new("r", "按钮", "文字定位", "确定"),
+                new("caption", "文字", "引用字段", "r.matches[1].text"),
+                new("center", "坐标", "引用字段", "r.matches[1].center.x"),
+                new("score", "分数", "大于等于", "r.matches[1].confidence", Right:"0.9"),
+                new("ok", "已命中", "并且", "r.found", Right:"score", RightType:"引用字段"),
+                new("n", "零", "数值", "0"), new("n", "修改", "数值", "2", Assign:true),
+                new("less", "大小", "小于", "n", Right:"10"),
+                new("flag", "假", "布尔", "false"), new("nothing", "空", "文本"),
+                new("array", "数组", "空数组"), new("quoted", "引号", "文本", sample)
+            ];
+            string source = "-- r 注释\n" + string.Join("\n", items.Select(v => v.Source())) + "\ncustom('r')";
+            var rows = ScriptAssembly.Read(source, out string tail);
+            VariableStep.Validate(rows);
+            Require(rows.Take(items.Length).Select(r => r.Variable).SequenceEqual(items), "Variable metadata lost");
+            Require(ScriptAssembly.Write(rows, tail) == source && source.Split("find_text_v2(").Length == 2, "Duplicate OCR");
+            VariableStep.Rename(rows, "r", "button");
+            string changed = ScriptAssembly.Write(rows, tail);
+            Require(changed.Contains("-- r 注释") && changed.EndsWith("custom('r')") &&
+                    rows[1].Variable?.Input == "button.matches[1].text", "Unsafe rename");
+            void Reject(Action edit)
+            {
+                try { edit(); } catch (FormatException) { return; }
+                throw new InvalidOperationException("Invalid managed edit accepted");
+            }
+            Reject(() => (items[0] with { Name="end" }).Source());
+            Reject(() => VariableStep.Validate([items[1].Row()]));
+            Reject(() => VariableStep.Validate([items[0].Row(), (items[1] with { Input="r.matches.text" }).Row()]));
+            Reject(() => VariableStep.Validate([new VariableStep("n", "文字", "文本", "2").Row(), items[7].Row()]));
+            Reject(() => VariableStep.Validate([items[0].Row() with { Depth=1 }]));
+            Reject(() => VariableStep.Rename(ScriptAssembly.Read(source+"\nlog(r)"), "r", "other"));
+            Require(ScriptAssembly.OcrUsage(source) == (true,false) &&
+                    ScriptAssembly.OcrUsage("ocr_v2(nil,nil,nil,true)") == (true,true), "Incorrect TXT detection");
+            return Task.FromResult<object?>(new { source, changed });
         });
         await Check("assembly/ocr-output-detection", () => {
             Require(ScriptAssembly.OcrUsage("-- ocr(nil,nil,nil,true)\nlog('ocr(nil,nil,nil,true)')") == (false,false), "Read OCR from comment or string");

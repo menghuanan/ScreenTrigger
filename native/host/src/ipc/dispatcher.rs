@@ -16,6 +16,7 @@ use std::sync::mpsc::Sender as OneshotSender;
 use serde_json::{Value, json};
 
 use crate::sidecar::protocol::ProtocolEnvelope;
+use crate::sidecar::recognition::valid_result;
 
 use super::Router;
 use super::pending::{Dedup, RequestState, Waiter, NORMAL_INFLIGHT_LIMIT, fingerprint};
@@ -36,6 +37,15 @@ impl Router {
             );
             return;
         }
+        if envelope.msg_type == "event" && envelope.name.as_deref() == Some("recognition_completed") {
+            if let Some(payload) = &envelope.payload {
+                let result = &payload["result"];
+                if result.get("version").is_some()
+                    && (!valid_result(result) || !payload["job_id"].is_string() || result["job_id"] != payload["job_id"]) {
+                    return;
+                }
+            }
+        }
         match envelope.msg_type.as_str() {
             "response" => self.handle_response(envelope),
             "event" | "host_request" => self.events.on_frame(&envelope),
@@ -49,7 +59,21 @@ impl Router {
         let Some(id) = envelope.id.clone() else {
             return; // 解析层保证 response 必有 id（B3 扩展必填集），防御性丢弃
         };
-        let result = envelope_response_result(&envelope);
+        let result = envelope_response_result(&envelope).and_then(|data| {
+            match self.pending.command_for(&id) {
+                Some("hello") if data.get("result_version").is_some_and(|v| v != 2) =>
+                    return Err(IpcError::protocol_error("不支持的识别结果版本")),
+                Some("get_job") if data["result"].get("version").is_some()
+                    && data["result"].get("kind").is_some() => {
+                    let r = &data["result"];
+                    if !valid_result(r) || !r["job_id"].as_str().is_some_and(|job| self.pending.matches_job(&id, job)) {
+                        return Err(IpcError::protocol_error("识别结果或作业关联无效"));
+                    }
+                }
+                _ => {}
+            }
+            Ok(data)
+        });
         if !self.pending.complete(&id, &result) {
             self.pending.write_cache_only(&id, result);
         }

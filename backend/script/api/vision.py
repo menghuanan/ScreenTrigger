@@ -3,18 +3,20 @@ from contextlib import contextmanager
 from dataclasses import asdict
 import time
 from uuid import uuid4
+from typing import Any, Never
 from ... import startup_timing
 
 from ...capture.geometry import rect_within
 from ...capture.ports import RawImage
 from ...storage.errors import StorageError
 from ...types.conditions import _validate_color_params
-from ...types.region import validate_region
+from ...types.region import Rect, validate_region
+from ...vision.observation import observation, provider_view, validate
 from ...vision.textmatch import DEFAULT_MIN_CONFIDENCE, MATCH_MODES, match_text
 from ..hostapi import EnvNative
 
 
-def fail(field, message):
+def fail(field, message) -> Never:
     raise StorageError("INVALID_PARAMS", message, field=field)
 
 
@@ -35,11 +37,13 @@ class ScreenApi:
             raise StorageError("CAPABILITY_DENIED", "捕获服务不可用")
         config = self.root.config
         area = self.capture.run_region(config.display_id, config.binding_id, **self.capture_options)
+        def rect(value):
+            return Rect(value.x, value.y, value.width, value.height)
         for narrower in (config.region, validate_region(value) if value is not None else None):
             if narrower is None:
                 continue
             if (area.space, area.display_id, area.binding_id) != (
-                    narrower.space, narrower.display_id, narrower.binding_id) or not rect_within(narrower, area):
+                    narrower.space, narrower.display_id, narrower.binding_id) or not rect_within(rect(narrower), rect(area)):
                 raise StorageError("INVALID_REGION", "区域超出当前识别范围或空间不符", field="region")
             area = narrower
         return area
@@ -104,18 +108,23 @@ class ScreenApi:
             raise Resample()
         return result
 
-    def target(self, target_id, image_id):
+    def target(self, target_id, image_id, *, structured=False):
         if not isinstance(target_id, str) or not target_id:
             fail("target_id", "目标 ID 必须为非空字符串")
         self.root.reference(target_id)
-        return self.infer("evaluate_target_conditions", image_id, target_id=target_id)
+        return self.infer("evaluate_target_conditions", image_id, target_id=target_id,
+                          **({"result_version": 2} if structured else {}))
 
     def find_target(self, target_id, region=None):
         with self.frame(region) as frame:
             result = self.target(target_id, frame.image_ref.image_id)
             return result["found"], result["matches"]
 
-    def poll(self, mode, ids, timeout, interval=None):
+    def find_target_v2(self, target_id, region=None) -> dict[str, Any]:
+        with self.frame(region) as frame:
+            return dict(self.target(target_id, frame.image_ref.image_id, structured=True), kind="find_target")
+
+    def poll(self, mode, ids, timeout, interval=None, *, structured=False):
         from . import number
         timeout = number(timeout, "timeout", minimum=0, default=30)
         if interval is not None:
@@ -124,6 +133,8 @@ class ScreenApi:
                 or any(not isinstance(i, str) or not i for i in ids) or len(set(ids)) != len(ids)):
             fail("target_ids", "需要 1 到 100 个不同的目标 ID")
         start = self.root.active_time()
+        if structured:
+            return self._observe_wait(mode, ids, start, timeout, interval)
         while True:
             self.root.gate.checkpoint()
             matches = {}
@@ -149,6 +160,71 @@ class ScreenApi:
                     return {"one": (False, nil), "any": (nil, nil), "all": (False, {}), "gone": False}[mode]
                 delay = min(delay, remaining)
             self.root.wait(delay)
+
+    def _observe_wait(self, mode, ids, start, timeout, interval):
+        kind = {"one": "wait_for_target", "gone": "wait_until_target_disappear",
+                "any": "wait_for_any_target", "all": "wait_for_all_targets"}[mode]
+        attempts = 0
+        while True:
+            self.root.gate.checkpoint()
+            generation = self.root.pause_generation
+            try:
+                with self.frame() as frame:
+                    rows = []
+                    for item in ids:
+                        self.root.gate.checkpoint()
+                        if generation != self.root.pause_generation:
+                            raise Resample()
+                        raw = self.target(item, frame.image_ref.image_id, structured=True)
+                        rows.append(dict(raw, kind="find_target"))
+                self.root.gate.checkpoint()
+                if generation != self.root.pause_generation:
+                    continue
+            except Resample:
+                continue
+            except Exception as exc:
+                if getattr(exc, "code", None) != "WINDOW_UNAVAILABLE":
+                    raise
+                self.root.suspend_window()
+                continue
+            attempts += 1
+            elapsed = self.root.active_time() - start
+            hits = sum(row["found"] for row in rows)
+            met = {"one": hits == 1, "gone": hits == 0, "all": hits == len(ids), "any": hits > 0}[mode]
+            if met or timeout and elapsed >= timeout:
+                fields: dict[str, Any] = dict(kind=kind, elapsed_ms=round(elapsed * 1000), attempts=attempts,
+                              condition_met=met, status="completed" if met else "timeout")
+                if mode in ("one", "gone"):
+                    return validate(dict(rows[0], sample_elapsed_ms=rows[0]["elapsed_ms"], **fields))
+                return observation(matches=[m for row in rows for m in row["matches"]],
+                                   results=rows, frame_id=frame.frame_id,
+                                   truncated=any(row["truncated"] for row in rows), **fields)
+            delay = interval if interval is not None else 1 / self.root.frequency
+            self.root.wait(min(delay, timeout - elapsed) if timeout else delay)
+
+    def capture_screen_v2(self, region=None):
+        start = time.monotonic()
+        frame = self.capture_frame(region)
+        ref = asdict(frame.image_ref)
+        try:
+            result = observation("capture_screen", round((time.monotonic() - start) * 1000),
+                                 data=dict(image=ref, origin=asdict(frame.origin)), frame_id=frame.frame_id,
+                                 geometry_revision=frame.geometry_revision, space=frame.space)
+            self.root.gate.checkpoint()
+            self.root.images[ref["image_id"]] = ref
+            return result
+        except BaseException:
+            self.capture.release_image(ref["image_id"])
+            raise
+
+    def get_pixel_color_v2(self, x, y):
+        start = time.monotonic()
+        generation = self.root.pause_generation
+        rgb = self.get_pixel_color(x, y)
+        if generation != self.root.pause_generation:
+            raise Resample()
+        return observation("get_pixel_color", round((time.monotonic() - start) * 1000),
+                           space="screen_physical", data=dict(rgb=rgb, point=dict(x=x, y=y)))
 
     def get_pixel_color(self, x, y):
         from . import integer
@@ -181,7 +257,19 @@ class ScreenApi:
         finally:
             self.capture.release_image(ref.image_id)
 
-    def ocr(self, image=None, region=None, model_id=None, export=None):
+    def ocr_v2(self, image=None, region=None, model_id=None, export=None):
+        return self.ocr(image, region, model_id, export, kind="ocr")
+
+    def find_text_v2(self, text, match_mode=None, region=None):
+        mode = "exact" if match_mode is None else match_mode
+        if not isinstance(text, str) or not text or mode not in MATCH_MODES:
+            fail("text", "文本或匹配模式无效")
+        minimum = self.root.settings.get("recognition", {}).get("ocr_min_confidence", DEFAULT_MIN_CONFIDENCE)
+        return self.ocr(None, region, kind="find_text", select=lambda b:
+                        b["confidence"] >= minimum and match_text(b["text"], text, mode=mode) is not None)
+
+    def ocr(self, image=None, region=None, model_id=None, export=None, *, kind=None, select=None):
+        started = time.monotonic()
         if export is not None and not isinstance(export, bool):
             fail("export", "OCR 导出选项必须为布尔值")
         authorized = getattr(self.root, "export_enabled", False)
@@ -197,13 +285,24 @@ class ScreenApi:
             startup_timing.mark("lua_ocr_request", qpc_ns=entered_ns, **timing)
         with self.ocr_image(image, region) as (image_id, space, x, y, revision):
             blocks = self.infer("recognize_text", image_id, model_id=model_id, timing=timing)["blocks"]
-            if authorized and export is not False:
+            result = None
+            if kind:
+                meta = self.capture.image_store.get_frame(self.owned(image) if image else image_id)
+                source = {"frame_id": meta.frame_id} if meta else {}
+                if image:
+                    source["image_id"] = image["image_id"]
+                selected = [b for b in blocks if select(b)] if select else blocks
+                result = provider_view(kind, {"blocks": selected}, round((time.monotonic() - started) * 1000),
+                                       space, x, y, revision, **source)
+            if authorized and (export is True or kind is None and export is not False):
                 binding = self.root.config.binding_id
                 if binding and revision is not None:
                     snapshot = self.root.controller.input.window_snapshot(binding)
                     if snapshot["geometry_revision"] != revision:
                         raise Resample()
                 self.root.export_blocks(blocks)
+            if result is not None:
+                return result
             return [dict(block, space=space, polygon=[{"x": p["x"] + x, "y": p["y"] + y}
                          for p in block["polygon"]]) for block in blocks]
 
@@ -216,6 +315,14 @@ class ScreenApi:
         blocks = [b for b in self.ocr(None, region) if b["confidence"] >= minimum
                   and match_text(b["text"], text, mode=mode) is not None]
         return bool(blocks), blocks
+
+    def find_color_v2(self, params, region=None):
+        if not isinstance(params, dict):
+            fail("params", "颜色参数必须为对象")
+        _validate_color_params(params)
+        with self.frame(region) as frame:
+            result = self.infer("detect_color", frame.image_ref.image_id, params=params, result_version=2)
+            return dict(result, kind="find_color")
 
     def find_color(self, params, region=None):
         if not isinstance(params, dict):

@@ -306,13 +306,29 @@ public sealed partial class SettingsView : UserControl
             ModelList.Text = models;
             ModelList.Visibility = Visibility.Visible;
             ModelsButton.Content = "收起模型列表";
-            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
-            {
-                if (ModelList.Visibility == Visibility.Visible) ModelList.StartBringIntoView();
-            });
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, RevealModelList);
         }
         catch (Exception ex) { if (version == engineVersion) session.Error(ex); }
         finally { readingModels = false; UpdateButtons(); }
+    }
+
+    private void RevealModelList()
+    {
+        if (!IsLoaded || !CapabilitiesPanel.IsExpanded || ModelList.Visibility != Visibility.Visible) return;
+
+        // The expander may still be animating when the model query returns. Measure
+        // its final layout in scroll-content coordinates, outside the animated child.
+        SettingsScroll.UpdateLayout();
+        double viewport = SettingsScroll.ViewportHeight;
+        if (viewport <= 0 || ModelList.ActualHeight <= 0) return;
+        double panelTop = CapabilitiesPanel.TransformToVisual(SettingsContent).TransformPoint(default).Y;
+        double bottom = panelTop + CapabilitiesPanel.ActualHeight;
+        double offset = SettingsScroll.VerticalOffset;
+        if (bottom > offset + viewport || bottom - ModelList.ActualHeight < offset)
+        {
+            double target = Math.Min(bottom - viewport, bottom - ModelList.ActualHeight - 24);
+            SettingsScroll.ChangeView(null, Math.Clamp(target, 0, SettingsScroll.ScrollableHeight), null, true);
+        }
     }
 
     private async void ToggleDiagnostics(object sender, RoutedEventArgs args)

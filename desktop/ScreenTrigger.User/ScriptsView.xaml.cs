@@ -561,6 +561,8 @@ public sealed partial class ScriptsView : UserControl
     {
         if (string.IsNullOrWhiteSpace(ScriptName.Text)) throw new InvalidOperationException("请填写脚本名称。");
         string source = Draft;
+        if (source.Contains("--[[ScreenTrigger.v2:", StringComparison.Ordinal))
+            VariableStep.Validate(ScriptAssembly.Read(source));
         string? targetHotkey = draftHotkey;
         bool needsDocumentSave = editing == null || recordingDraft || originalName != ScriptName.Text ||
             originalSource != source || paramsTouched || policyTouched;
@@ -873,7 +875,8 @@ public sealed partial class ScriptsView : UserControl
     {
         var items = variableData.GetProperty("variables");
         DebugVariables.Text = string.Join("\n", items.EnumerateArray().Skip(variablePage * 10).Take(10)
-            .Select(v => $"{v.GetProperty("name")} ({v.GetProperty("type")}) = {v.GetProperty("value")}")) +
+            .Select(v => $"{v.GetProperty("name")} ({v.GetProperty("type")}) = " +
+                (v.TryGetProperty("result_preview", out var p) ? p.ToString() + "\n" : "") + v.GetProperty("value"))) +
             (variableData.GetProperty("truncated").GetBoolean() ? "\n已达快照预算，部分变量已截断。" : "");
         PrevVars.IsEnabled = variablePage > 0;
         NextVars.IsEnabled = (variablePage + 1) * 10 < items.GetArrayLength();

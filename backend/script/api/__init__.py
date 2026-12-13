@@ -3,8 +3,10 @@ import math
 import random
 import time
 from uuid import uuid4
+from typing import Any
 
 from ...storage.errors import StorageError
+from ...input_proxy.proxy import InputProxy
 from ...types.anchor import AnchoredPoint
 from ...types.action_policy import effective_policy, validate_policy
 from ..cancel import CheckpointCancelled
@@ -14,7 +16,7 @@ from .vision import Resample, ScreenApi, fail
 def number(value, field, minimum=None, maximum=None, default=None):
     if value is None:
         value = default
-    if (type(value) not in (int, float) or not math.isfinite(value)
+    if (value is None or type(value) not in (int, float) or not math.isfinite(value)
             or minimum is not None and value < minimum or maximum is not None and value > maximum):
         fail(field, "数值不在允许范围内")
     return value
@@ -40,6 +42,9 @@ class ScriptApi:
         self.override = {}
 
     def dispatch(self, kind, revision=None, **action):
+        return self._dispatch(kind, revision, action)
+
+    def _dispatch(self, kind, revision, action, *, receipt=False, generation=None):
         root = self.root
         proxy = root.controller.input
         if proxy is None or not root.lease:
@@ -49,6 +54,8 @@ class ScriptApi:
             if root.config.binding_id:
                 revision = proxy.window_snapshot(root.config.binding_id)["geometry_revision"]
         root.gate.checkpoint()
+        if generation is not None and generation != root.pause_generation:
+            raise Resample()
         action_id = str(uuid4())
         stack = getattr(root, "stack", ())
         defaults = root.scripts[stack[-1][0]].get("action_policy", {}) if stack else {}
@@ -56,8 +63,11 @@ class ScriptApi:
         if len(active)>1:
             action["policy"] = active
         try:
-            proxy.dispatch_action(root.id, root.lease, action_id, revision, dict(action, kind=kind),
-                                  remaining_ms=root.gate.remaining_ms())
+            options = {"require_ack": True} if receipt and isinstance(proxy, InputProxy) else {}
+            confirmed = proxy.dispatch_action(root.id, root.lease, action_id, revision, dict(action, kind=kind),
+                                              remaining_ms=root.gate.remaining_ms(), **options)
+            if receipt and confirmed is not True:
+                raise StorageError("INPUT_FAILED", "宿主未确认派发", details={"delivery_unknown": True})
         except Exception as exc:
             root.log("error", "input_action", "输入动作失败", action_id=action_id, kind=kind,
                      error_code=getattr(exc, "code", "INPUT_FAILED"), sample_no=root.sample_no)
@@ -69,7 +79,7 @@ class ScriptApi:
             raise
         root.log("info", "input_action", "输入已派发", action_id=action_id, kind=kind,
                  dispatched=True, sample_no=root.sample_no)
-        return ()
+        return dict(action_id=action_id, dispatched=True) if receipt else ()
 
     def pointer(self):
         proxy = self.root.controller.input
@@ -113,16 +123,25 @@ class ScriptApi:
         end = {"x": integer(to_x, "to_x"), "y": integer(to_y, "to_y")}
         return self.dispatch("drag", **{"from": start, "to": end}, duration_ms=milliseconds(duration, 1))
 
-    def target_action(self, kind, target_id, ox=None, oy=None, option=None):
+    def target_action(self, kind, target_id, ox=None, oy=None, option=None, *, structured=False):
         ox = integer(0 if ox is None else ox, "offset_x")
         oy = integer(0 if oy is None else oy, "offset_y")
         for attempt in range(2):
             try:
                 generation = self.root.pause_generation
-                found, matches = self.screen.find_target(target_id)
+                result: dict[str, Any] = {}
+                if structured:
+                    result = self.screen.find_target_v2(target_id)
+                    result["kind"] = "click_target" if kind == "click" else "move_to_target"
+                    result["dispatch"] = {"dispatched": False}
+                    found, matches = result["found"], result["matches"]
+                else:
+                    found, matches = self.screen.find_target(target_id)
                 if not found:
-                    return False
+                    return result if structured else False
                 hit = matches[0]
+                if hit.get("space") == "image_pixel":
+                    fail("space", "图内坐标不能派发输入")
                 point = dict(x=hit["center"]["x"] + ox, y=hit["center"]["y"] + oy)
                 if kind == "move":
                     point["duration_ms"] = self.move_ms if option is None else milliseconds(option, .2)
@@ -131,9 +150,16 @@ class ScriptApi:
                 self.root.gate.checkpoint()
                 if generation != self.root.pause_generation:
                     raise Resample()
-                self.dispatch(kind, hit["geometry_revision"], **point)
+                receipt = self._dispatch(kind, hit["geometry_revision"], point,
+                                         generation=generation, receipt=structured)
+                if structured:
+                    result["dispatch"] = receipt
+                    return result
                 return True
             except Exception as exc:
+                details = getattr(exc, "details", {}) or {}
+                if details.get("partially_dispatched") or details.get("delivery_unknown"):
+                    raise StorageError("INPUT_FAILED", str(exc), details=details) from exc
                 if attempt or getattr(exc, "code", None) != "STALE_FRAME":
                     raise
 
@@ -227,6 +253,17 @@ class ScriptApi:
     def install(self, vm):
         s = self.screen
         functions = {
+            "find_target_v2": s.find_target_v2, "find_text_v2": s.find_text_v2,
+            "find_color_v2": s.find_color_v2, "ocr_v2": s.ocr_v2,
+            "capture_screen_v2": s.capture_screen_v2, "get_pixel_color_v2": s.get_pixel_color_v2,
+            "wait_for_target_v2": lambda id, timeout=None, interval=None:
+                s.poll("one", [id], timeout, interval, structured=True),
+            "wait_for_any_target_v2": lambda ids, timeout=None: s.poll("any", ids, timeout, structured=True),
+            "wait_for_all_targets_v2": lambda ids, timeout=None: s.poll("all", ids, timeout, structured=True),
+            "wait_until_target_disappear_v2": lambda id, timeout=None:
+                s.poll("gone", [id], timeout, structured=True),
+            "move_to_target_v2": lambda *args: self.target_action("move", *args, structured=True),
+            "click_target_v2": lambda *args: self.target_action("click", *args, structured=True),
             "find_target": s.find_target,
             "wait_for_target": lambda id, timeout=None, interval=None: s.poll("one", [id], timeout, interval),
             "wait_for_any_target": lambda ids, timeout=None: s.poll("any", ids, timeout),

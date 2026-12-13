@@ -28,6 +28,9 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+from dataclasses import dataclass
+
+from .observation import bounds
 
 import time
 from typing import Any, Dict, List, Mapping, Optional, Tuple
@@ -64,6 +67,13 @@ from .types import (
 #: 与 ``targets.domain`` 的 ``draft-placeholder`` 手法一致）。
 _DRAFT_MATCH_TARGET_ID = "draft-placeholder"
 _DRAFT_MATCH_SAMPLE_NO = 1
+
+
+@dataclass(frozen=True)
+class TextCandidate:
+    bbox: Rect
+    confidence: float
+    block: Any
 
 
 class _LeafContext:
@@ -202,7 +212,8 @@ class ConditionTreeEvaluator:
     ) -> Tuple[bool, Tuple[EvidenceLeaf, ...]]:
         context = _LeafContext(candidate.bbox, frame, template_image_id, cancel)
         # anchor 叶恒 matched=true（候选即由其整帧检测产生），never skipped。
-        context.results[spec.anchor.condition_id] = (True, None, None)
+        block = getattr(candidate, "block", None)
+        context.results[spec.anchor.condition_id] = (True, block.confidence, block.text) if block else (True, None, None)
         matched = self._eval_node(spec.root, spec, context)
         evidence = self._build_evidence(spec, context)
         return matched, evidence
@@ -225,7 +236,6 @@ class ConditionTreeEvaluator:
     def _eval_leaf_node(self, leaf: LeafSpec, spec: ConditionSpec,
                         context: _LeafContext) -> bool:
         if leaf.is_anchor:
-            context.results[leaf.condition_id] = (True, None, None)
             context.executed.add(leaf.condition_id)
             return True
         context.cancel.throw_if_cancelled()
@@ -251,13 +261,6 @@ class ConditionTreeEvaluator:
         evidence: List[EvidenceLeaf] = []
         for leaf in spec.leaves:
             result = context.results.get(leaf.condition_id)
-            if leaf.is_anchor:
-                # 锚点恒已执行（整帧命中），不 skipped。
-                evidence.append(EvidenceLeaf(
-                    condition_id=leaf.condition_id, matched=True, confidence=None,
-                    text=None, skipped=False,
-                ))
-                continue
             if result is None:
                 # 短路未执行：skipped=true, matched=null（不伪造分数）
                 evidence.append(EvidenceLeaf(
@@ -278,25 +281,31 @@ class ConditionTreeEvaluator:
                              template_image_id: Optional[str], cancel: Any,
                              roi: Any) -> Tuple[Any, ...]:
         provider_result = self._invoke_provider(leaf, frame, template_image_id, cancel, roi)
+        if leaf.type == "ocr":
+            candidates = []
+            for block in provider_result.text_blocks:
+                cancel.throw_if_cancelled()
+                score, _ = self._match_ocr(leaf, [block])
+                if score is not None:
+                    candidates.append(TextCandidate(bounds(block.to_dict()["polygon"]), block.confidence, block))
+            return tuple(candidates)
         return tuple(getattr(provider_result, "candidates", ()) or ())
+
+    @staticmethod
+    def _match_ocr(leaf, blocks):
+        params = leaf.params or {}
+        return match_text_block_text(
+            blocks, params.get("text", ""), mode=params.get("match_mode", "exact"),
+            case_sensitive=bool(params.get("case_sensitive", True)),
+            fuzzy_threshold=float(params.get("fuzzy_threshold", DEFAULT_FUZZY_THRESHOLD)),
+            min_confidence=float(params.get("min_confidence", DEFAULT_MIN_CONFIDENCE)),
+        )
 
     def _run_leaf(self, leaf: LeafSpec, frame: Any, template_image_id: Optional[str],
                   cancel: Any, roi: Any) -> Tuple[bool, Optional[float], Optional[str]]:
         provider_result = self._invoke_provider(leaf, frame, template_image_id, cancel, roi)
         if leaf.type == "ocr":
-            params = leaf.params or {}
-            mode = params.get("match_mode", "exact")
-            case_sensitive = bool(params.get("case_sensitive", True))
-            fuzzy = float(params.get("fuzzy_threshold", DEFAULT_FUZZY_THRESHOLD))
-            min_conf = float(params.get("min_confidence", DEFAULT_MIN_CONFIDENCE))
-            score, block = match_text_block_text(
-                getattr(provider_result, "text_blocks", ()) or (),
-                params.get("text", ""),
-                mode=mode,
-                case_sensitive=case_sensitive,
-                fuzzy_threshold=fuzzy,
-                min_confidence=min_conf,
-            )
+            score, block = self._match_ocr(leaf, provider_result.text_blocks)
             if score is None:
                 return (False, None, None)  # 未命中
             matched_text = getattr(block, "text", None)
@@ -354,6 +363,7 @@ class ConditionTreeEvaluator:
             confidence=float(getattr(candidate, "confidence", 0.0)),
             geometry_revision=int(frame.geometry_revision),
             evidence=evidence,
+            anchor_block=getattr(candidate, "block", None),
         )
 
     def _log(self, message: str) -> None:

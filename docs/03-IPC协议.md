@@ -272,3 +272,7 @@ Windows 鼠标来源是可见录制时段内的鼠标事件。键盘来源 `focu
 `get_window_input_capabilities({binding_id})` 返回绑定、`input.{click,drag,scroll,key,hotkey}` 和 `reason`。各项为 `available`、`unknown` 或 `unavailable`。目标可用 Windows 注册消息 `ScreenTrigger.BackgroundInput.Capabilities.v1` 声明其已实现的消息处理能力。查询的两个参数为零，返回值为 0x53540000 加上五项低位掩码（依次为 1、2、4、8、16）。无声明的普通窗口展示待验证；目标最小化、隐藏、拒绝访问或无响应时展示原因。
 
 执行的 `window_mode: "background"` 由受理时的窗口绑定和输入租约锁定。`input_action` 沿用已有动作。鼠标消息使用该目标或同进程子控件的客户区物理坐标，滚轮消息使用屏幕物理坐标。键盘消息只定位到该目标线程的焦点后代或虚拟落点所在控件。成功回执仍为 `dispatched:true`，程序内业务效果由接收方确认。超时报告 `INPUT_FAILED` 和 `details.delivery_unknown:true`，相同动作 ID 不重发。后台脚本查询位置时，宿主 `query_pointer` 另收该执行的 `execution_id` 和 `lease_id`，返回本租约的虚拟落点。
+
+## 显式选择识别结果 v2
+
+hello 请求可传 result_version=2，支持的引擎在 data 回显同值。缺失时客户端提示升级，旧请求、七类能力及 IPC 主版本保持原样。六条识别作业命令可加 result_version=2，完成事件和查询按同一 job_id 返回相同结构化 result。错误、取消沿用原通道，客户端投影 status=error 或 cancelled。宿主按会话、请求、作业关联，透传业务错误和字段，不根据命中触发输入。监控 recognition_stats 可带 result_v2，旧 target_detected.result 和注入参数不变。调试局部变量按原快照预算展示。

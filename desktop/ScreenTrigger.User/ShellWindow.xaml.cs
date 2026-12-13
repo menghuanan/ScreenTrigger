@@ -31,6 +31,7 @@ public sealed partial class ShellWindow : Window
     private readonly Task connecting;
     private NavigationViewItem current;
     private int navigationRequest;
+    private bool resolvingNavigation;
     private IDisposable? subscription;
     private bool closing, drained, selecting, updatingRunsBar, restartOnExit, windowActive = true;
     private bool changingEngine, polling;
@@ -370,8 +371,8 @@ public sealed partial class ShellWindow : Window
         _ = JumpToAsync(RecognitionNav, leaveGroups: true);
     }
 
-    private Task ReceiveConditionFromLabAsync(string type, object paramsObj)
-        => JumpToAsync(GroupsNav, () => groups.ApplyExternalConditionAsync(type, paramsObj), leaveGroups: false);
+    private Task ReceiveConditionFromLabAsync(string type, object paramsObj, string? preview)
+        => JumpToAsync(GroupsNav, () => groups.ApplyExternalConditionAsync(type, paramsObj, preview), leaveGroups: false);
 
     private Task OpenScriptFromLogsAsync(string scriptId)
         => JumpToAsync(ScriptsNav, () => scripts.OpenScriptByIdAsync(scriptId));
@@ -379,6 +380,8 @@ public sealed partial class ShellWindow : Window
     private async Task JumpToAsync(NavigationViewItem target, Func<Task>? afterSwitch = null, bool leaveGroups = true)
     {
         int request = ++navigationRequest;
+        bool trace = Environment.GetEnvironmentVariable("ST_IPC_TRACE") == "1";
+        if (trace) Console.Error.WriteLine($"[navigation] {request} {current.Tag} -> {target.Tag}");
         while (session.Busy && !closing && request == navigationRequest) await session.WhenIdle;
         if (closing || request != navigationRequest) return;
         bool switched = false;
@@ -387,10 +390,17 @@ public sealed partial class ShellWindow : Window
         {
             if (current != target)
             {
-                bool left = await scripts.LeaveEditor();
-                if (left && leaveGroups && current == GroupsNav) left = await groups.Leave();
-                if (left && current == SettingsNav) left = await ResolveSettingsDraft();
-                if (!left) { cancelledLeave = true; return; }
+                // SelectionChanged may fire again during a UIA selection. Never queue
+                // a second prompt behind the first, including when the user cancels.
+                resolvingNavigation = true;
+                try
+                {
+                    bool left = await scripts.LeaveEditor();
+                    if (left && leaveGroups && current == GroupsNav) left = await groups.Leave();
+                    if (left && current == SettingsNav) left = await ResolveSettingsDraft();
+                    if (!left) { cancelledLeave = true; return; }
+                }
+                finally { resolvingNavigation = false; }
                 if (request != navigationRequest || closing) return;
             }
             await ApplyNavigationAsync(target);
@@ -398,6 +408,7 @@ public sealed partial class ShellWindow : Window
             if (afterSwitch != null) await afterSwitch();
         });
         SelectItem(current);
+        if (trace) Console.Error.WriteLine($"[navigation] {request} current={current.Tag} switched={switched} cancelled={cancelledLeave}");
         if (closing) return;
         if (cancelledLeave) RestoreCurrentPageFocus();
         else if (switched) RestoreCurrentPageFocus(preferConditionTree: target == GroupsNav && afterSwitch != null);
@@ -418,30 +429,17 @@ public sealed partial class ShellWindow : Window
 
     private async void Navigate(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
-        if (selecting || current == null || args.SelectedItem is not NavigationViewItem next) return;
-        int request = ++navigationRequest;
-        if (next == current) return;
-        SelectItem(current);
-        while (session.Busy && !closing && request == navigationRequest) await session.WhenIdle;
-        if (closing || request != navigationRequest) return;
-        bool switched = false;
-        bool cancelledLeave = false;
-        await session.Run(async () => {
-            bool left = await scripts.LeaveEditor();
-            if (left && current == GroupsNav) left = await groups.Leave();
-            if (left && current == SettingsNav) left = await ResolveSettingsDraft();
-            if (!left) { cancelledLeave = true; return; }
-            if (request != navigationRequest || closing) return;
-            await ApplyNavigationAsync(next);
-            switched = true;
-        });
-        SelectItem(current);
-        if (closing) return;
-        if (cancelledLeave || switched) RestoreCurrentPageFocus();
+        if (selecting || resolvingNavigation || closing || current == null ||
+            args.SelectedItem is not NavigationViewItem next || next == current || sender.SelectedItem as NavigationViewItem != next) return;
+
+        // Let NavigationView finish selecting. JumpToAsync restores the original
+        // selection only after a rejected leave, outside this selection change.
+        await JumpToAsync(next);
     }
 
     private async Task ApplyNavigationAsync(NavigationViewItem next)
     {
+        if (current == RecognitionNav && next != current) await recognition.LeaveAsync();
         current = next;
         SelectItem(next);
         Notice.IsOpen = false;
@@ -556,6 +554,8 @@ public sealed partial class ShellWindow : Window
             await session.WhenIdle;
             if (!await scripts.LeaveEditor() || !await groups.Leave() || !await ResolveSettingsDraft()) { closing = false; restartOnExit = false; return; }
             healthTimer.Stop();
+            // A window close bypasses ApplyNavigationAsync. Retire the lab job before its host.
+            if (current == RecognitionNav) await recognition.LeaveAsync();
             settings.Attach(null);
             logs.StopWatching();
             about.Cancel();

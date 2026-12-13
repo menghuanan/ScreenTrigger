@@ -43,6 +43,7 @@
           "description": "探测失败→null，且 capabilities.lua_script=unavailable（用户冻结契约①）"
         },
         "schema_version": {"type": "integer"},
+        "result_version": {"const": 2},
         "capabilities": {"type": "array", "items": {"$ref": "#/definitions/capability"}},
         "model_manifests": {"type": "array"}
       },

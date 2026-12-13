@@ -17,6 +17,7 @@
 
 pub mod job;
 pub mod protocol;
+pub(crate) mod recognition;
 pub mod transport;
 mod writer;
 

@@ -1,0 +1,155 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": [
+    "version",
+    "kind",
+    "status",
+    "elapsed_ms",
+    "found",
+    "count",
+    "matches",
+    "truncated"
+  ],
+  "properties": {
+    "version": {
+      "const": 2
+    },
+    "kind": {
+      "type": "string",
+      "minLength": 1
+    },
+    "status": {
+      "enum": [
+        "completed",
+        "timeout",
+        "error",
+        "cancelled"
+      ]
+    },
+    "elapsed_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "found": {
+      "type": "boolean"
+    },
+    "count": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100
+    },
+    "matches": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "$ref": "#/definitions/match"
+      }
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "frame_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "geometry_revision": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "condition_met": {
+      "type": "boolean"
+    },
+    "attempts": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "results": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 100,
+      "items": {
+        "$ref": "#"
+      }
+    },
+    "data": {
+      "type": "object"
+    },
+    "dispatch": {
+      "type": "object",
+      "required": [
+        "dispatched"
+      ],
+      "properties": {
+        "dispatched": {
+          "type": "boolean"
+        },
+        "action_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "error": {
+      "type": "object",
+      "required": [
+        "code",
+        "message",
+        "details",
+        "retryable"
+      ]
+    }
+  },
+  "definitions": {
+    "match": {
+      "type": "object",
+      "required": [
+        "space",
+        "bbox",
+        "center",
+        "confidence"
+      ],
+      "properties": {
+        "space": {
+          "enum": [
+            "image_pixel",
+            "screen_physical",
+            "window_client_physical"
+          ]
+        },
+        "bbox": {
+          "type": "object",
+          "required": [
+            "x",
+            "y",
+            "width",
+            "height"
+          ]
+        },
+        "center": {
+          "type": "object",
+          "required": [
+            "x",
+            "y"
+          ]
+        },
+        "confidence": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "polygon": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4
+        },
+        "evidence": {
+          "type": "array"
+        }
+      }
+    }
+  }
+}

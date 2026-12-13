@@ -15,7 +15,8 @@ public sealed partial class GroupsView : UserControl
     private List<CatalogItem> groups = [];
     private CatalogItem? editing, activeGroup;
     private string? originalGroup;
-    private string originalName = "", originalConditionsSnapshot = "", originalStorageMode = "original";
+    private string originalName = "", originalStorageMode = "original";
+    private JsonElement originalConditionsSnapshot;
     private bool fillingFilters;
     private readonly Dictionary<string, TreeViewNode> groupNodes = [], targetNodes = [];
     private const string Ungrouped = "";
@@ -290,7 +291,7 @@ public sealed partial class GroupsView : UserControl
         return imageSlot.Current != null || storageChanged ||
             originalName != TargetName.Text ||
             originalGroup != (TargetGroup.SelectedItem as CatalogItem)?.Id ||
-            originalConditionsSnapshot != ConditionsEditor.SnapshotJson();
+            !JsonElement.DeepEquals(originalConditionsSnapshot, ConditionsEditor.SnapshotJson());
     }
 
     private async void TestTarget(object s, RoutedEventArgs e) => await session.Run(async () =>
@@ -332,9 +333,9 @@ public sealed partial class GroupsView : UserControl
         throw new InvalidOperationException("请先框选屏幕、导入图片或打开一个已保存的目标。");
     });
 
-    internal Task ApplyExternalConditionAsync(string type, object paramsObj)
+    internal Task ApplyExternalConditionAsync(string type, object paramsObj, string? preview)
     {
-        ConditionsEditor.AppendLeaf(type, paramsObj);
+        ConditionsEditor.AppendLeaf(type, paramsObj, preview);
         RestoreFocus(toConditions: true);
         return Task.CompletedTask;
     }

@@ -40,6 +40,7 @@ public sealed partial class ConditionTreeEditor : UserControl
         public string Type { get; set; } = "template";
         public JsonObject Params { get; set; } = new() { ["threshold"] = 0.85 };
         public JsonObject? Roi { get; set; }
+        public string? Preview { get; init; }
         public string? ValidationError { get; set; }
     }
     private sealed record RowItem(CNode Node, int Depth, string Text);
@@ -58,6 +59,7 @@ public sealed partial class ConditionTreeEditor : UserControl
     public ConditionTreeEditor()
     {
         InitializeComponent();
+        TplThreshold.NumberFormatter = TemplateFormatter;
         TplScaleMin.NumberFormatter = TemplateFormatter;
         TplScaleMax.NumberFormatter = TemplateFormatter;
         TplStep.NumberFormatter = TemplateFormatter;
@@ -112,13 +114,13 @@ public sealed partial class ConditionTreeEditor : UserControl
         RefreshAll(notify);
     }
 
-    internal void AppendLeaf(string type, object paramsObj)
+    internal void AppendLeaf(string type, object paramsObj, string? preview = null)
     {
         var leaves = AllLeaves();
         if (leaves.Count >= 10) throw new InvalidOperationException("每个目标最多支持 10 个条件叶子。");
         string nextId = NextLeafId(leaves);
         var node = JsonNode.Parse(JsonSerializer.Serialize(paramsObj))!.AsObject();
-        var leaf = new CLeaf { Id = nextId, Type = type, Params = node, Parent = root };
+        var leaf = new CLeaf { Id = nextId, Type = type, Params = node, Parent = root, Preview = preview };
         root.Children.Add(leaf);
         selected = leaf;
         RefreshAll();
@@ -178,7 +180,12 @@ public sealed partial class ConditionTreeEditor : UserControl
         return doc.RootElement.Clone();
     }
 
-    internal string SnapshotJson() => JsonSerializer.Serialize(new { anchor = anchorId, conditions = BuildConditionsJson() });
+    internal JsonElement SnapshotJson() => JsonSerializer.SerializeToElement(new
+    {
+        anchor = anchorId,
+        conditions = BuildConditionsJson(),
+        invalid = AllLeaves().Where(l => l.ValidationError != null).Select(l => l.Id)
+    });
 
     private static CNode ParseNode(JsonElement el, CBranch? parent)
     {
@@ -367,6 +374,8 @@ public sealed partial class ConditionTreeEditor : UserControl
                 OrbMaxError.Value = leaf.Params["max_reprojection_error"]?.GetValue<double>() ?? 3.0;
                 break;
             case "ocr":
+                OcrPreview.Text = leaf.Preview ?? "";
+                OcrPreview.Visibility = leaf.Preview == null ? Visibility.Collapsed : Visibility.Visible;
                 OcrText.Text = leaf.Params["text"]?.GetValue<string>() ?? "";
                 OcrModel.Text = leaf.Params["model_id"]?.GetValue<string>() ?? "";
                 var mode = leaf.Params["match_mode"]?.GetValue<string>() ?? "exact";
@@ -669,7 +678,11 @@ public sealed partial class ConditionTreeEditor : UserControl
         RefreshAll();
     }
 
-    private void LeafCommonChanged(object s, TextChangedEventArgs e) => CommitLeafFromForm();
+    private void LeafCommonChanged(object s, TextChangedEventArgs e)
+    {
+        // TextChanged can arrive after PopulateLeafForm has left its updatingUi guard.
+        if (selected is CLeaf leaf && LeafIdBox.Text != leaf.Id) CommitLeafFromForm();
+    }
     private void LeafTypeChanged(object s, SelectionChangedEventArgs e)
     {
         if (updatingUi || selected is not CLeaf leaf || LeafTypeBox.SelectedItem is not ComboBoxItem item) return;
@@ -683,7 +696,11 @@ public sealed partial class ConditionTreeEditor : UserControl
     private void TemplateScaleToggled(object s, RoutedEventArgs e) => CommitLeafFromForm();
     private void TemplateCustomRangeToggled(object s, RoutedEventArgs e) => CommitLeafFromForm();
     private void TemplateCustomStepToggled(object s, RoutedEventArgs e) => CommitLeafFromForm();
-    private void OcrTextChanged(object s, TextChangedEventArgs e) => CommitLeafFromForm();
+    private void OcrTextChanged(object s, TextChangedEventArgs e)
+    {
+        if (selected is CLeaf { Type: "ocr" } leaf && OcrText.Text != (leaf.Params["text"]?.GetValue<string>() ?? ""))
+            CommitLeafFromForm();
+    }
     private void OcrComboChanged(object s, SelectionChangedEventArgs e) => CommitLeafFromForm();
     private void OcrModelSubmitted(ComboBox s, ComboBoxTextSubmittedEventArgs args) => CommitLeafFromForm();
     private void CheckParamClicked(object s, RoutedEventArgs e) => CommitLeafFromForm();

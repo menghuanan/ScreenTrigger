@@ -143,6 +143,7 @@ class Match:
     confidence: float
     geometry_revision: int
     evidence: Tuple[EvidenceLeaf, ...]
+    anchor_block: Optional[TextBlock] = None  # internal, excluded from v1 wire
 
     def to_dict(self) -> Dict[str, Any]:
         return {

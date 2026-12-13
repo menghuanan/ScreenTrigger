@@ -86,7 +86,8 @@ class ExecutionRuntime(unittest.TestCase):
                 state = self.controller.command("get_script_state", dict(execution_id=root_id))["state"]
                 return state if (state["status"] in TERMINAL or state["status"] == status) else None
             state = self.controller.changed.wait_for(wait, timeout=5)
-            self.assertTrue(state, root_id)
+            if state is None:
+                self.fail(f"执行未返回状态 {root_id}")
             if status:
                 self.assertEqual(state["status"], status, state)
             return state
@@ -272,3 +273,46 @@ class ExecutionRuntime(unittest.TestCase):
         self.assertEqual(self.await_state(self.start(self.save(src)), "completed")["result"], [True,7,"b",7,False,True,True])
         self.assertEqual(calls[0][0], calls[1][0])
         self.assertEqual(calls[2][0], calls[3][0])
+
+    def test_structured_read_copy_and_missing(self):
+        block = dict(text="确定", model_id="fixture", language=None, confidence=.96,
+                     polygon=[dict(x=x,y=y) for x,y in ((0,0),(10,0),(10,4),(0,4))])
+        self.vision.run_sync.side_effect = [{"blocks":[block]}, {"blocks":[]}]
+        src = ('local r=find_text_v2("确定"); local m=r.matches[1]; local empty=ocr_v2(); '
+               'local img=capture_screen_v2(); local p=get_pixel_color_v2(120,85); '
+               'release_image(img.data.image); local ok,e=pcall(ocr_v2,img.data.image); '
+               'return {m.text,m.center.x,m.center.y,m.language==json_null,empty.matches,empty.found,'
+               'img.count,p.data.rgb.r,e.code}')
+        result = self.await_state(self.start(self.save(src)), "completed")
+        self.assertEqual(result["result"], ["确定",105,82,True,[],False,0,13,"IMAGE_EXPIRED"])
+        self.assertEqual(self.vision.run_sync.call_count, 2)
+        self.assertFalse(self.input.actions)
+        self.assertEqual(self.store.bytes_used, 0)
+
+    def test_structured_wait_terminal_frame_and_receipt(self):
+        frames = []
+        def infer(command, params, cancel, catalog):
+            image = params["image_id"]
+            if image not in frames:
+                frames.append(image)
+            target = params["target_id"]
+            found = target == "hit" or target == ("a" if len(frames)%2 else "b")
+            match = dict(space="screen_physical", center=dict(x=120,y=85), geometry_revision=0,
+                         bbox=dict(x=119,y=84,width=2,height=2),confidence=.9)
+            frame = self.store.get_frame(image)
+            if frame is None:
+                self.fail("等待轮次丢失帧")
+            return dict(version=2, kind=command, status="completed", found=found, elapsed_ms=2, truncated=False,
+                        target_id=target, count=int(found), frame_id=frame.frame_id,
+                        matches=[match] if found else [])
+        self.vision.run_sync.side_effect = infer
+        src = ('local gone=wait_until_target_disappear_v2("absent"); '
+               'local endFrame=wait_until_target_disappear_v2("hit",.01); '
+               'local both=wait_for_all_targets_v2({"a","b"},.01); '
+               'local no=move_to_target_v2("absent"); local click=click_target_v2("hit"); '
+               'return {gone.condition_met,gone.attempts,gone.found,endFrame.status,endFrame.found,'
+               'endFrame.condition_met,both.condition_met,both.count,no.dispatch.dispatched,click.dispatch.action_id}')
+        result = self.await_state(self.start(self.save(src)), "completed")["result"]
+        self.assertEqual(len(self.input.actions), 1)
+        self.assertEqual(result, [True,1,False,"timeout",True,False,False,1,False,self.input.actions[0][1]])
+        self.assertEqual(self.store.bytes_used, 0)

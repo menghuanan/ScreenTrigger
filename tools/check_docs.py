@@ -8,7 +8,7 @@ import sys
 from urllib.parse import unquote
 
 from check_model import build, ids
-from acceptance_version import AUTOMATION, FIRST, VERSIONS, catalog
+from acceptance_version import AUTOMATION, FIRST, SCRIPT, VERSIONS, catalog
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -44,9 +44,14 @@ def validate(root=ROOT, version=FIRST):
         extension = None
         if version == AUTOMATION or (root / "docs/agent/自动化扩展-开发入口.md").is_file():
             extension = catalog(root, AUTOMATION)
+        script = (catalog(root, SCRIPT) if version == SCRIPT or
+                  (root / "docs/agent/脚本自动化-开发计划.md").is_file() else None)
     except (OSError, ValueError, KeyError, IndexError) as exc:
         return {"status": "FAIL", "errors": [f"Cannot parse check catalogue: {exc}"]}
     known = set(model["tasks"]) | set(model["tests"]) | set(model["checks"])
+    if script:
+        for group in ("tasks", "tests", "checks"):
+            known.update(script[group])
     if extension is not None:
         known.update(extension["tasks"])
         known.update(extension["tests"])
@@ -54,7 +59,9 @@ def validate(root=ROOT, version=FIRST):
     known |= {f"{p}{i:02}" for p, count in (("A", 10), ("U", 19), ("S", 9), ("D", 12), ("R", 11)) for i in range(1, count + 1)}
     counts = {"documents": len(documents), "links": 0, "json_examples": 0,
               "archive_hashes": 0, "checks": len(model["checks"])}
-    if version == AUTOMATION:
+    if version == SCRIPT and script is not None:
+        counts.update(checks=len(script["checks"]), tasks=len(script["tasks"]), tests=len(script["tests"]))
+    if version == AUTOMATION and extension is not None:
         counts.update(checks=len(extension["checks"]), tasks=len(extension["tasks"]), tests=len(extension["tests"]))
     for path, text in texts.items():
         rel = path.relative_to(root).as_posix()

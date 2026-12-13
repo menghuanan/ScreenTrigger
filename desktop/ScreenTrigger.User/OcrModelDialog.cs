@@ -8,6 +8,8 @@ internal static class OcrModelDialog
 {
     internal static async Task<bool> EnsureAsync(UserSession session, XamlRoot xamlRoot, string? source = null)
     {
+        if (source != null && ScriptAssembly.UsesResults(source) && (await session.Host!.HelloAsync()).ResultVersion != 2)
+            throw new InvalidOperationException(ScreenTrigger.Contracts.RecognitionView.Upgrade);
         if (source != null && !ScriptAssembly.OcrUsage(source).NeedsModel) return true;
         var cfg = await session.Host!.GetConfigAsync();
         if (cfg.Recognition.OcrModelId != null) return true;

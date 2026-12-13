@@ -42,7 +42,7 @@
             <StackPanel Spacing="8">
                 <Grid ColumnSpacing="8">
                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="2*"/></Grid.ColumnDefinitions>
-                    <TextBox x:Name="LeafIdBox" Header="条件 ID" TextChanged="LeafCommonChanged"/>
+                    <TextBox x:Name="LeafIdBox" AutomationProperties.AutomationId="ConditionLeafId" Header="条件 ID" TextChanged="LeafCommonChanged"/>
                     <ComboBox Grid.Column="1" x:Name="LeafTypeBox" Header="识别方式" HorizontalAlignment="Stretch" SelectionChanged="LeafTypeChanged">
                         <ComboBoxItem Content="模板匹配 (template)" Tag="template"/>
                         <ComboBoxItem Content="轮廓匹配 (contour)" Tag="contour"/>
@@ -55,14 +55,14 @@
                 <StackPanel x:Name="TemplateForm" Spacing="8" Visibility="Collapsed">
                     <Grid ColumnSpacing="8">
                         <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                        <NumberBox x:Name="TplThreshold" Header="相似度阈值 (0–1)" Minimum="0" Maximum="1" Value="0.85" SmallChange="0.05" ValueChanged="ParamChanged"/>
+                        <NumberBox x:Name="TplThreshold" AutomationProperties.AutomationId="TplThreshold" Header="相似度阈值 (0–1)" Minimum="0" Maximum="1" Value="0.85" SmallChange="0.05" ValueChanged="ParamChanged"/>
                         <CheckBox Grid.Column="1" x:Name="TplAllowScale" Content="启用多尺度匹配" VerticalAlignment="Bottom" Click="TemplateScaleToggled"/>
                     </Grid>
                     <StackPanel x:Name="TplScaleFields" Spacing="6" Visibility="Collapsed">
                         <Grid ColumnSpacing="8">
                             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                            <NumberBox x:Name="TplScaleMin" Header="最小缩放 (0–1)" Value="0.85" SmallChange="0.05" ValueChanged="ParamChanged"/>
-                            <NumberBox Grid.Column="1" x:Name="TplScaleMax" Header="最大缩放 (0–1)" Value="1" SmallChange="0.05" ValueChanged="ParamChanged"/>
+                            <NumberBox x:Name="TplScaleMin" AutomationProperties.AutomationId="TplScaleMin" Header="最小缩放 (0–1)" Value="0.85" SmallChange="0.05" ValueChanged="ParamChanged"/>
+                            <NumberBox Grid.Column="1" x:Name="TplScaleMax" AutomationProperties.AutomationId="TplScaleMax" Header="最大缩放 (0–1)" Value="1" SmallChange="0.05" ValueChanged="ParamChanged"/>
                             <NumberBox Grid.Column="2" x:Name="TplStep" Header="缩放步长 (>0)" Value="0.01" SmallChange="0.01" ValueChanged="ParamChanged"/>
                         </Grid>
                         <StackPanel Orientation="Horizontal" Spacing="16">
@@ -97,6 +97,7 @@
                 </StackPanel>
 
                 <StackPanel x:Name="OcrForm" Spacing="8" Visibility="Collapsed">
+                    <TextBlock x:Name="OcrPreview" Visibility="Collapsed" TextWrapping="Wrap" IsTextSelectionEnabled="True"/>
                     <Grid ColumnSpacing="8">
                         <Grid.ColumnDefinitions><ColumnDefinition Width="2*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                         <TextBox x:Name="OcrText" Header="匹配文字（必填）" PlaceholderText="输入要识别的非空文字" TextChanged="OcrTextChanged"/>

@@ -585,7 +585,7 @@ class SidecarApp:
             hostclient=self.hostclient,
         )
         # 框架命令表：hello/ping 归应用层（版本/时钟在此），dispatcher 托管路由
-        self.dispatcher.register("hello", lambda envelope: self.cmd_hello())
+        self.dispatcher.register("hello", lambda envelope: self.cmd_hello(envelope.get("params", {}).get("result_version")))
         self.dispatcher.register("ping", lambda envelope: self.cmd_ping())
         self.dispatcher.register("set_input_availability", self._set_input_availability)
         self.dispatcher.register("pause_for_selection", self._pause_for_selection)
@@ -829,7 +829,7 @@ class SidecarApp:
 
     # -- 框架命令 handler（经 dispatcher 命令表路由） ---------------------------
 
-    def cmd_hello(self) -> Dict[str, Any]:
+    def cmd_hello(self, result_version=None) -> Dict[str, Any]:
         """hello data：版本/能力/模型列表（03：每会话先调用 hello）。
 
         ``model_manifests``：TASK-013 起据**实际装配**的识别 Provider 已安装模型填写
@@ -846,6 +846,7 @@ class SidecarApp:
             "schema_version": SCHEMA_VERSION,
             "capabilities": self.capabilities(),
             "model_manifests": manifests,
+            **({"result_version": 2} if result_version == 2 else {}),
         }
 
     def cmd_ping(self) -> Dict[str, Any]:

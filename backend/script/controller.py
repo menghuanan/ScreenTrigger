@@ -187,7 +187,7 @@ class Root:
         def sample():
             generation = self.pause_generation
             with self.api.screen.frame() as frame:
-                result = self.api.screen.target(target_id, frame.image_ref.image_id)
+                result = self.api.screen.target(target_id, frame.image_ref.image_id, structured=self.monitor)
                 blocks = None
                 if self.monitor and self.export_enabled:
                     model = self.settings.get("recognition", {}).get("ocr_model_id")

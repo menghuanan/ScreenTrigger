@@ -37,6 +37,19 @@ def detection(found):
 
 
 class MonitorClockTests(unittest.TestCase):
+    def test_same_monitor_sample_supplies_both_formats(self):
+        root = ClockRoot(on_match="run_script", action_script_id="a")
+        hit = dict(target_id="target", sample_no=7, space="screen_physical", bbox=dict(x=1,y=2,width=4,height=4),
+                   center=dict(x=3,y=4), confidence=.9, geometry_revision=0, evidence=[])
+        old = dict(found=True, matches=[hit], target_id="target", sample_no=7, target_revision=3,
+                   frame_id="one", elapsed_ms=5, truncated=False)
+        sample = dict(old, version=2, count=1, status="completed", kind="evaluate_target_conditions")
+        run_monitor(root, lambda _: sample)
+        self.assertEqual(root.calls, [("a", {"match": old})])
+        self.assertEqual(len(root.events), 2)
+        self.assertEqual(root.events[0][1]["result_v2"]["frame_id"], "one")
+        self.assertEqual(root.events[1][1]["result"], old)
+
     def test_first_tick_and_no_backlog_at_four_rates(self):
         for hz in (1, 5, 10, 30):
             with self.subTest(hz=hz):
