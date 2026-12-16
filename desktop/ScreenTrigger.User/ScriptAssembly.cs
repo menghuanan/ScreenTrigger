@@ -181,16 +181,31 @@ internal sealed class AssemblyAction
 internal sealed record ScriptStep(AssemblyAction? Action, string[] Values, string Source)
 {
     internal VariableStep? Variable { get; init; }
+    internal FlowStep? Flow { get; init; }
     internal string Prefix { get; init; } = "";
     internal string Label { get; init; } = "Lua 代码";
     internal int Depth { get; init; }
     internal bool Boundary { get; init; }
+    internal bool IsScaffold => Flow?.IsScaffold ?? false;
     internal ActionPolicySpec? Policy { get; init; }
     internal (int Start,int Length)[]? Slots { get; init; }
-    public string Title => Action?.Name ?? Label;
+    public string Title => Flow?.Title ?? Action?.Name ?? Label;
     internal string Summary(Func<string, string?> targetName)
     {
         if (Variable is { } v) return $"{v.Operation} · {v.Input} {v.Field} {v.Right}".Trim();
+        if (Flow is { } f)
+        {
+            string baseSum = f.Kind switch
+            {
+                FlowKind.WaitTarget => $"{(f.WaitMode == "disappear" ? "等待消失" : "等待出现")} · {(targetName(f.TargetIdInput ?? "") ?? f.TargetIdInput)}",
+                FlowKind.Hotkey => f.Keys is { Length: > 0 } ? $"按下 {string.Join(" → ", f.Keys)}，逆序释放 {string.Join(" → ", f.Keys.Reverse())}" : "",
+                FlowKind.VisualAssert when f.AssertMode == "target" => $"{(targetName(f.TargetIdInput ?? "") ?? f.TargetIdInput)} · 失败提示：{f.Message}",
+                FlowKind.VisualAssert => $"失败提示：{f.Message}",
+                _ => f.Region != null ? $"区域 {f.Region.Describe()}" : ""
+            };
+            if (string.IsNullOrEmpty(baseSum)) baseSum = f.Title;
+            return Policy is { IsAllInherit: false } ? $"{baseSum} · 策略({Policy.SummaryTag})" : baseSum;
+        }
         if (Action == null) return Source.Split(['\r','\n'],2)[0];
         if (Action.Name == "OCR 识别") return "将识别文字写入运行日志";
         if (Action.Name == "OCR 导出") return "将识别文字写入所选 TXT 文件";
@@ -262,20 +277,59 @@ internal static class ScriptAssembly
         void Visit(LuaStatement node, int depth)
         {
             string first = doc.Tokens[node.First].Text;
-            var step = first == "action_with_policy"
-                ? TryReadWithPolicy(doc, node)
-                : Matchers[first].Select(a => a.Read(doc,node)).FirstOrDefault(s => s != null);
+            int start = doc.Tokens[node.First].Start, last = doc.Tokens[node.After - 1].End;
+            string prefix = source[end..start];
+            string detachedB64 = "";
+            var markerMatch = FlowStep.TrailingPrefixMarker.Match(prefix);
+            if (markerMatch.Success && markerMatch.Value.EndsWith(" ", StringComparison.Ordinal))
+            {
+                detachedB64 = markerMatch.Groups[1].Value;
+                prefix = prefix[..markerMatch.Index];
+            }
+
+            string stmtText = source[start..last];
+            ScriptStep? step = null;
+            if (detachedB64.Length > 0 && FlowStep.Read(stmtText, detachedB64) is { } taggedFlow)
+            {
+                string fullSource = $"{FlowStep.MarkerPrefix}{detachedB64}]] {stmtText}";
+                step = taggedFlow.Step.Row(policy: taggedFlow.Policy, fullSourceOverride: fullSource);
+            }
+            if (step == null && node.Parts == null && detachedB64.Length == 0)
+            {
+                step = first == "action_with_policy"
+                    ? TryReadWithPolicy(doc, node)
+                    : Matchers[first].Select(a => a.Read(doc, node)).FirstOrDefault(s => s != null);
+            }
+            else if (step == null && detachedB64.Length == 0)
+            {
+                // Multi-statement built-in macros such as "do local found = find_target(...) ... end"
+                step = Matchers[first].Select(a => a.Read(doc, node)).FirstOrDefault(s => s != null);
+            }
+
             if (step == null && node.Parts != null)
             {
                 foreach (var part in node.Parts) Visit(part, depth + (part.Boundary ? 0 : 1));
                 return;
             }
-            int start = doc.Tokens[node.First].Start, last = doc.Tokens[node.After-1].End;
+
             string label = !node.Boundary && node.Label.StartsWith("调用 ") && Matchers[first].FirstOrDefault() is { } action ? action.Name + "（表达式）" : node.Label;
-            if (step == null && !node.Boundary && VariableStep.Read(source[start..last]) is { } variable)
+            if (step == null && !node.Boundary && VariableStep.Read(stmtText) is { } variable)
                 step = variable.Row();
-            step ??= new(null, [], source[start..last]) { Label = label, Boundary = node.Boundary };
-            rows.Add(step with { Prefix = source[end..start], Depth = depth });
+            if (step == null && FlowStep.Read(stmtText, detachedB64) is { } flowMatch)
+            {
+                string fullSource = detachedB64.Length > 0 ? $"{FlowStep.MarkerPrefix}{detachedB64}]] {stmtText}" : stmtText;
+                step = flowMatch.Step.Row(policy: flowMatch.Policy, fullSourceOverride: fullSource);
+            }
+            if (step == null && detachedB64.Length == 0 && !node.Boundary && TryReadPlainHotkey(doc, node) is { } hotkeyStep)
+                step = hotkeyStep;
+
+            if (step?.Flow == null && detachedB64.Length > 0)
+            {
+                // Marker did not validate; keep exact original bytes intact in Prefix.
+                prefix = source[end..start];
+            }
+            step ??= new(null, [], stmtText) { Label = label, Boundary = node.Boundary };
+            rows.Add(step with { Prefix = prefix, Depth = depth });
             end = last;
         }
         foreach (var node in doc.Statements()) Visit(node,0);
@@ -316,24 +370,77 @@ internal static class ScriptAssembly
         var stmts = innerDoc.Statements();
         if (stmts.Count != 1) return null;
         var inner = Matchers[apiName].Select(a => a.Read(innerDoc, stmts[0])).FirstOrDefault(s => s != null);
+        if (inner == null && apiName == "hotkey") inner = TryReadPlainHotkey(innerDoc, stmts[0]);
         if (inner == null) return null;
         return inner with { Policy = policy, Source = doc.Source[tokens[first].Start..tokens[after - 1].End], Slots = null };
     }
 
-    internal static bool UsesResults(string source) => LuaSyntax.Lex(source).Any(t =>
-        t.Text is "find_target_v2" or "ocr_v2" or "find_text_v2" or "find_color_v2" or "get_pixel_color_v2"
-            or "capture_screen_v2" or "click_target_v2" or "move_to_target_v2" or "wait_for_target_v2"
-            or "wait_for_any_target_v2" or "wait_for_all_targets_v2" or "wait_until_target_disappear_v2");
+    private static ScriptStep? TryReadPlainHotkey(LuaSyntax doc, LuaStatement node)
+    {
+        var tokens = doc.Tokens;
+        int first = node.First, after = node.After;
+        if (after - first < 4 || tokens[first].Text != "hotkey" || tokens[first + 1].Text != "(" || tokens[after - 1].Text != ")")
+            return null;
+        List<string> keys = [];
+        int at = first + 2;
+        while (at < after - 1)
+        {
+            if (!LuaSyntax.IsString(tokens[at].Text)) return null;
+            try { keys.Add(StepField.Unquote(tokens[at].Text)); }
+            catch (FormatException) { return null; }
+            at++;
+            if (at < after - 1)
+            {
+                if (tokens[at].Text != ",") return null;
+                at++;
+                if (at >= after - 1) return null;
+            }
+        }
+        try { FlowStep.ValidateHotkeyKeys(keys); }
+        catch (FormatException) { return null; }
+        string stablePlainId = $"plain_hk_{tokens[first].Start}_{tokens[after - 1].End}";
+        var flow = new FlowStep { Kind = FlowKind.Hotkey, Id = stablePlainId, PlainSource = true,
+            Keys = [.. keys.Select(k => k.ToLowerInvariant())] };
+        string raw = doc.Source[tokens[first].Start..tokens[after - 1].End];
+        return flow.Row(fullSourceOverride: raw);
+    }
+
+    // The emitter passes the API name as a string in argument two. Do not scan
+    // arbitrary string literals (particularly the payload of type_text).
+    private static string? PolicyAction(IReadOnlyList<LuaToken> tokens, int i)
+    {
+        if (tokens[i].Text != "action_with_policy" || i + 2 >= tokens.Count || tokens[i + 1].Text != "("
+            || i > 0 && tokens[i - 1].Text is "." or ":" or "function"
+            || !ActionPolicyCodec.TryParseLuaTable(tokens, i + 2, tokens.Count, out int at, out _)
+            || at + 2 >= tokens.Count || tokens[at].Text != "," || tokens[at + 2].Text != ","
+            || !LuaSyntax.IsString(tokens[at + 1].Text)) return null;
+        try { return StepField.Unquote(tokens[at + 1].Text); }
+        catch (FormatException) { return null; }
+    }
+
+    internal static bool UsesResults(string source)
+    {
+        var tokens = LuaSyntax.Lex(source);
+        return tokens.Any(t =>
+            t.Text is "find_target_v2" or "ocr_v2" or "find_text_v2" or "find_color_v2" or "get_pixel_color_v2"
+            or "capture_screen_v2" or "click_target_v2" or "move_to_target_v2" or "click_text_v2"
+            or "wait_for_target_v2" or "wait_for_any_target_v2" or "wait_for_all_targets_v2"
+            or "wait_until_target_disappear_v2" or "wait_for_text_v2" or "wait_until_text_disappear_v2")
+            || Enumerable.Range(0, tokens.Count).Any(i => PolicyAction(tokens, i) is
+                "click_text_v2" or "click_target_v2" or "move_to_target_v2");
+    }
 
     internal static (bool NeedsModel, bool Export) OcrUsage(string source)
     {
-        if (!source.Contains("ocr", StringComparison.Ordinal) && !source.Contains("find_text", StringComparison.Ordinal)) return (false,false);
+        if (!source.Contains("ocr", StringComparison.Ordinal) && !source.Contains("_text", StringComparison.Ordinal)) return (false,false);
         var tokens = LuaSyntax.Lex(source);
         bool needsModel = false, export = false;
         for (int i = 0; i+1 < tokens.Count; i++)
         {
-            if (tokens[i].Text is not ("ocr" or "ocr_v2" or "find_text" or "find_text_v2") || tokens[i+1].Text != "(" || i > 0 && tokens[i-1].Text is "." or ":" or "function") continue;
-            if (tokens[i].Text is "find_text" or "find_text_v2") { needsModel = true; continue; }
+            if (PolicyAction(tokens, i) == "click_text_v2") { needsModel = true; continue; }
+            if (tokens[i].Text is not ("ocr" or "ocr_v2" or "find_text" or "find_text_v2" or "click_text_v2" or "wait_for_text_v2" or "wait_until_text_disappear_v2")
+                || tokens[i+1].Text != "(" || i > 0 && tokens[i-1].Text is "." or ":" or "function") continue;
+            if (tokens[i].Text != "ocr" && tokens[i].Text != "ocr_v2") { needsModel = true; continue; }
             int nesting = 0, argument = 1, begin = i+2;
             bool defaultModel = true;
             for (int j = begin; j < tokens.Count; j++)
@@ -352,5 +459,619 @@ internal static class ScriptAssembly
             if (needsModel && export) break;
         }
         return (needsModel,export);
+    }
+
+    internal static (int Start, int End) BlockSpan(IReadOnlyList<ScriptStep> steps, int index)
+    {
+        if (index < 0 || index >= steps.Count) return (index, index);
+        var f = steps[index].Flow;
+        if (f?.Kind == FlowKind.WaitUntil && index > 0 && steps[index - 1].Flow is { Kind: FlowKind.WaitInit } init && init.PairId == f.Id)
+        {
+            int end = FlowValidator.FindMatchingClose(steps, index);
+            return end >= index ? (index - 1, end) : (index, index);
+        }
+        if (f?.Kind is FlowKind.While or FlowKind.Repeat && index >= 2 &&
+            steps[index - 1].Flow is { Kind: FlowKind.TimedLoopClock } clk && clk.PairId == f.Id &&
+            steps[index - 2].Flow is { Kind: FlowKind.TimedLoopDo } tdo && tdo.PairId == f.Id)
+        {
+            int end = FlowValidator.FindMatchingClose(steps, index - 2);
+            return end >= index ? (index - 2, end) : (index, index);
+        }
+        if (steps[index].Boundary && f is not { Kind: FlowKind.ElseIf or FlowKind.Else or FlowKind.SwitchCase or FlowKind.SwitchDefault or FlowKind.RepeatUntil }
+            && steps[index].Source.TrimEnd() != "end" && !steps[index].Source.EndsWith("end", StringComparison.Ordinal))
+        {
+            int end = FlowValidator.FindMatchingClose(steps, index);
+            if (end >= index) return (index, end);
+        }
+        return (index, index);
+    }
+
+    internal static (int Start, int End) BranchSpan(IReadOnlyList<ScriptStep> steps, int branchHeaderIndex)
+    {
+        int start = branchHeaderIndex;
+        int depth = 0;
+        for (int i = start + 1; i < steps.Count; i++)
+        {
+            if (steps[i].Boundary)
+            {
+                var first = LuaSyntax.Lex(steps[i].Source).FirstOrDefault().Text;
+                if (first is "if" or "for" or "while" or "repeat" or "do" or "function" || (first == "local" && steps[i].Source.Contains("function", StringComparison.Ordinal)))
+                    depth++;
+                else if (first is "elseif" or "else" && depth == 0)
+                    return (start, i - 1);
+                else if (first is "end" or "until")
+                {
+                    if (depth == 0) return (start, i - 1);
+                    depth--;
+                }
+            }
+        }
+        return (start, start);
+    }
+
+    internal static void CanDeleteRange(IReadOnlyList<ScriptStep> steps, int start, int end, IReadOnlyList<ScriptRow>? scripts = null)
+    {
+        var deletedLabelIds = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = start; i <= end && i < steps.Count; i++)
+            if (steps[i].Flow?.Kind == FlowKind.Label && !string.IsNullOrEmpty(steps[i].Flow!.Id))
+                deletedLabelIds.Add(steps[i].Flow!.Id);
+
+        if (deletedLabelIds.Count > 0)
+        {
+            for (int i = 0; i < steps.Count; i++)
+            {
+                if (i >= start && i <= end) continue;
+                if (steps[i].Flow is { Kind: FlowKind.Goto } g && g.TargetId != null && deletedLabelIds.Contains(g.TargetId))
+                    throw new FormatException($"要删除的标签“{g.LabelName}”正被第 {i + 1} 步跳转引用，请先修改或删除该跳转步骤。");
+            }
+        }
+    }
+
+    internal static List<ScriptStep> DeleteRange(IReadOnlyList<ScriptStep> steps, int start, int end, IReadOnlyList<ScriptRow>? scripts = null)
+    {
+        var next = steps.ToList();
+        if (next[start].Boundary && next[start].Flow?.Kind is FlowKind.ElseIf or FlowKind.Else or FlowKind.SwitchCase or FlowKind.SwitchDefault)
+        {
+            var (bStart, bEnd) = BranchSpan(next, start);
+            start = bStart; end = bEnd;
+        }
+        CanDeleteRange(steps, start, end, scripts);
+        if (next[start].Flow?.Kind is FlowKind.SwitchCase or FlowKind.SwitchDefault)
+        {
+            // Keep SwitchIfEnd only if another branch remains inside the Switch
+            next.RemoveRange(start, end - start + 1);
+            ReconcileSwitchBranches(next);
+        }
+        else
+        {
+            if (start == 0 && end + 1 < next.Count)
+            {
+                string p = next[end + 1].Prefix;
+                if (p.StartsWith("\r\n", StringComparison.Ordinal)) next[end + 1] = next[end + 1] with { Prefix = p[2..] };
+                else if (p.StartsWith('\n')) next[end + 1] = next[end + 1] with { Prefix = p[1..] };
+            }
+            next.RemoveRange(start, end - start + 1);
+        }
+        FlowValidator.Reconcile(next);
+        FlowValidator.ValidateAll(next, scripts);
+        return next;
+    }
+
+    private static void ReconcileSwitchBranches(List<ScriptStep> steps)
+    {
+        for (int i = 0; i < steps.Count; i++)
+        {
+            if (steps[i].Flow?.Kind != FlowKind.Switch) continue;
+            string pid = steps[i].Flow!.Id;
+            int close = FlowValidator.FindMatchingClose(steps, i);
+            if (close <= i) continue;
+            bool hasBranches = false;
+            int ifEndIdx = -1;
+            for (int k = i + 1; k < close; k++)
+            {
+                if (steps[k].Flow?.PairId == pid && steps[k].Flow?.Kind is FlowKind.SwitchCase or FlowKind.SwitchDefault) hasBranches = true;
+                if (steps[k].Flow?.PairId == pid && steps[k].Flow?.Kind == FlowKind.SwitchIfEnd) ifEndIdx = k;
+            }
+            if (!hasBranches && ifEndIdx >= 0) steps.RemoveAt(ifEndIdx);
+        }
+    }
+
+    internal static List<ScriptStep> DuplicateBlock(IReadOnlyList<ScriptStep> steps, int start, int end, IReadOnlyList<ScriptRow>? scripts = null)
+    {
+        var existingIds = steps.Where(s => s.Flow != null).Select(s => s.Flow!.Id).ToHashSet(StringComparer.Ordinal);
+        var existingLabelNames = steps.Where(s => s.Flow?.Kind == FlowKind.Label && s.Flow.LabelName != null)
+            .Select(s => s.Flow!.LabelName!).ToHashSet(StringComparer.Ordinal);
+
+        var idMap = new Dictionary<string, string>(StringComparer.Ordinal);
+        string MapId(string? oldId)
+        {
+            if (string.IsNullOrEmpty(oldId)) return "";
+            if (!idMap.TryGetValue(oldId, out var fresh))
+            {
+                do { fresh = FlowStep.NewId(); } while (!existingIds.Add(fresh));
+                idMap[oldId] = fresh;
+            }
+            return fresh;
+        }
+
+        // Map all internal IDs/PairIds/LoopIds defined inside the copied range first
+        for (int i = start; i <= end; i++)
+        {
+            if (steps[i].Flow is { } f)
+            {
+                MapId(f.Id);
+                if (!string.IsNullOrEmpty(f.LoopId) && steps[i].Boundary && f.Kind is FlowKind.For or FlowKind.While or FlowKind.Repeat or FlowKind.WaitWhile)
+                    MapId(f.LoopId);
+                if (!string.IsNullOrEmpty(f.PairId) && (f.Kind is FlowKind.Switch or FlowKind.WaitUntil || f.PairId == f.Id))
+                    MapId(f.PairId);
+            }
+        }
+
+        var labelNameMap = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (int i = start; i <= end; i++)
+        {
+            if (steps[i].Flow is { Kind: FlowKind.Label } lbl && !string.IsNullOrEmpty(lbl.LabelName))
+            {
+                string baseName = lbl.LabelName!;
+                string candidate = baseName + "_copy";
+                for (int n = 2; !existingLabelNames.Add(candidate); n++) candidate = $"{baseName}_copy{n}";
+                labelNameMap[lbl.Id] = candidate;
+            }
+        }
+
+        var clones = new List<ScriptStep>(end - start + 1);
+        for (int i = start; i <= end; i++)
+        {
+            var src = steps[i];
+            if (src.Flow is not { } f)
+            {
+                clones.Add(src);
+                continue;
+            }
+            string newId = idMap[f.Id];
+            string? newPair = !string.IsNullOrEmpty(f.PairId) && idMap.TryGetValue(f.PairId, out var mp) ? mp : f.PairId;
+            string? newLoop = !string.IsNullOrEmpty(f.LoopId) && idMap.TryGetValue(f.LoopId, out var ml) ? ml : f.LoopId;
+            string? newTargetId = f.Kind == FlowKind.Goto && !string.IsNullOrEmpty(f.TargetId) && idMap.TryGetValue(f.TargetId, out var mt) ? mt : f.TargetId;
+            string? newLabelName = f.Kind == FlowKind.Label && labelNameMap.TryGetValue(f.Id, out var nl) ? nl
+                : f.Kind == FlowKind.Goto && !string.IsNullOrEmpty(f.TargetId) && labelNameMap.TryGetValue(f.TargetId, out var ng) ? ng
+                : f.LabelName;
+
+            var nf = f with { Id = newId, PairId = newPair, LoopId = newLoop, TargetId = newTargetId, LabelName = newLabelName, PlainSource = false };
+            clones.Add(nf.Row(src, policy: src.Policy));
+        }
+
+        if (clones.Count > 0 && !clones[0].Prefix.Contains('\n'))
+        {
+            string nl = steps.Any(s => s.Prefix.Contains("\r\n", StringComparison.Ordinal) || s.Source.Contains("\r\n", StringComparison.Ordinal)) ? "\r\n" : "\n";
+            string indent = new(' ', Math.Max(0, steps[start].Depth) * 2);
+            clones[0] = clones[0] with { Prefix = nl + indent + clones[0].Prefix };
+        }
+
+        var next = steps.ToList();
+        next.InsertRange(end + 1, clones);
+        FlowValidator.Reconcile(next);
+        FlowValidator.ValidateAll(next, scripts);
+        return next;
+    }
+
+    internal static (List<ScriptStep> Steps, int NewIndex) MoveBlock(
+        IReadOnlyList<ScriptStep> steps, int index, int direction, IReadOnlyList<ScriptRow>? scripts = null)
+    {
+        static bool IsBranchSlot(ScriptStep step, string token) =>
+            step.Flow?.Kind is FlowKind.SwitchCase or FlowKind.SwitchDefault ||
+            (step.Boundary && token is "elseif" or "else");
+
+        static void CheckSibling(ScriptStep step, string token)
+        {
+            if (IsBranchSlot(step, token))
+                throw new FormatException("不能将步骤直接跨越分支槽位线；如需跨分支或调整块顺序，请先移出块再重放。");
+        }
+
+        if (direction is not (-1 or 1)) throw new ArgumentOutOfRangeException(nameof(direction));
+        var row = steps[index];
+        var toks = LuaSyntax.Lex(row.Source);
+        string head = toks.Count > 0 ? toks[0].Text : "";
+        if (row.Boundary && head is "end" or "until")
+            throw new FormatException("不能单独移动块结束标记（请选中整块起始行进行移动）。");
+
+        if (IsBranchSlot(row, head))
+            throw new FormatException("分支槽位属于所属条件/Switch 结构，请移动整个外层块或编辑分支。");
+
+        var (start, end) = BlockSpan(steps, index);
+        var list = steps.ToList();
+        var block = list.GetRange(start, end - start + 1);
+        int insertAt;
+        if (direction < 0)
+        {
+            if (start == 0) throw new FormatException("已经在脚本最顶部。");
+            int prev = start - 1;
+            // Skip backwards over invisible scaffolds belonging to sibling/enclosing frame
+            while (prev > 0 && list[prev].IsScaffold && !list[prev].Boundary) prev--;
+            if (list[prev].Boundary)
+            {
+                string pHead = LuaSyntax.Lex(list[prev].Source).FirstOrDefault().Text;
+                CheckSibling(list[prev], pHead);
+                if (pHead is "end" or "until")
+                {
+                    // Find matching opening header of that preceding block: move ABOVE that entire sibling block!
+                    int sibStart = FindMatchingOpen(list, prev);
+                    // Wait: if the previous row was closing an inner timed/wait wrapper, BlockSpan on sibStart expands WaitInit/TimedDo!
+                    var (fullSibStart, _) = BlockSpan(list, sibStart);
+                    insertAt = fullSibStart;
+                }
+                else
+                {
+                    // Moving step OUT above its enclosing container header (or TimedClock/SwitchEval right after container header)!
+                    int targetHeader = prev;
+                    if (list[targetHeader].Flow?.Kind is FlowKind.WaitWhile)
+                    {
+                        // Walk out past WaitClock & WaitUntil (& WaitInit)
+                        targetHeader = Math.Max(0, targetHeader - 2);
+                        var (ws, _) = BlockSpan(list, targetHeader);
+                        targetHeader = ws;
+                    }
+                    else if (list[targetHeader].Flow?.Kind is FlowKind.While or FlowKind.Repeat && targetHeader >= 2 &&
+                             list[targetHeader - 1].Flow?.Kind == FlowKind.TimedLoopClock)
+                    {
+                        var (ts, _) = BlockSpan(list, targetHeader);
+                        targetHeader = ts;
+                    }
+                    insertAt = targetHeader;
+                }
+            }
+            else
+            {
+                insertAt = prev;
+            }
+        }
+        else
+        {
+            if (end >= list.Count - 1) throw new FormatException("已经在脚本最末尾。");
+            int next = end + 1;
+            while (next < list.Count - 1 && list[next].IsScaffold && !list[next].Boundary) next++;
+            if (list[next].Boundary)
+            {
+                string nHead = LuaSyntax.Lex(list[next].Source).FirstOrDefault().Text;
+                CheckSibling(list[next], nHead);
+                if (nHead is "end" or "until")
+                {
+                    // Check if we're leaving WaitWhile -> jump past WaitEnd
+                    int close = next;
+                    if (close + 1 < list.Count && list[close].Flow?.Kind == FlowKind.WaitWhileEnd)
+                    {
+                        while (close < list.Count - 1 && !(list[close].Boundary && !list[close].IsScaffold)) close++;
+                    }
+                    else if (close + 1 < list.Count && list[close + 1].Flow?.Kind == FlowKind.TimedLoopEnd)
+                    {
+                        close++;
+                    }
+                    insertAt = close + 1;
+                }
+                else
+                {
+                    var (_, sibEnd) = BlockSpan(list, next);
+                    insertAt = sibEnd + 1;
+                }
+            }
+            else
+            {
+                insertAt = next + 1;
+            }
+        }
+
+        // Perform atomic relocation of [start .. end] -> insertAt
+        if (insertAt < start)
+        {
+            list.RemoveRange(start, block.Count);
+            list.InsertRange(insertAt, block);
+            NormalizeMoveBoundaryNewlines(list, insertAt, block.Count);
+            FlowValidator.Reconcile(list);
+            FlowValidator.ValidateAll(list, scripts);
+            return (list, insertAt + (index - start));
+        }
+        else
+        {
+            int adjusted = insertAt - block.Count;
+            list.RemoveRange(start, block.Count);
+            list.InsertRange(adjusted, block);
+            NormalizeMoveBoundaryNewlines(list, adjusted, block.Count);
+            FlowValidator.Reconcile(list);
+            FlowValidator.ValidateAll(list, scripts);
+            return (list, adjusted + (index - start));
+        }
+    }
+
+    private static void NormalizeMoveBoundaryNewlines(List<ScriptStep> list, int movedStart, int count)
+    {
+        if (list.Count == 0) return;
+        string nl = list.Any(s => s.Prefix.Contains("\r\n", StringComparison.Ordinal) || s.Source.Contains("\r\n", StringComparison.Ordinal)) ? "\r\n" : "\n";
+        // Remove only the separator at the new head. Additional blank lines and comments belong to the row.
+        if (movedStart == 0)
+        {
+            string first = list[0].Prefix;
+            int strip = first.StartsWith("\r\n", StringComparison.Ordinal) ? 2 : first.StartsWith('\n') ? 1 : 0;
+            list[0] = list[0] with { Prefix = first[strip..] };
+        }
+        if (movedStart > 0 && !list[movedStart].Prefix.Contains('\n'))
+            list[movedStart] = list[movedStart] with { Prefix = nl + list[movedStart].Prefix };
+        int after = movedStart + count;
+        if (after < list.Count && !list[after].Prefix.Contains('\n'))
+            list[after] = list[after] with { Prefix = nl + list[after].Prefix };
+    }
+
+    private static int FindMatchingOpen(IReadOnlyList<ScriptStep> steps, int closeIndex)
+    {
+        int depth = 0;
+        for (int i = closeIndex; i >= 0; i--)
+        {
+            if (!steps[i].Boundary) continue;
+            var head = LuaSyntax.Lex(steps[i].Source).FirstOrDefault().Text;
+            if (head is "end" or "until") depth++;
+            else if (head is "if" or "for" or "while" or "repeat" or "do" or "function"
+                || (head == "local" && steps[i].Source.Contains("function", StringComparison.Ordinal)))
+            {
+                depth--;
+                if (depth == 0) return i;
+            }
+        }
+        return closeIndex;
+    }
+
+    // WinUI normalizes CR/LF. Restore the original bytes outside the edited span.
+    internal static string MergeEditorText(string original, string edited)
+    {
+        string old = original.ReplaceLineEndings("\n"), next = edited.ReplaceLineEndings("\n");
+        if (old == next) return original;
+        int left = 0, right = 0;
+        while (left < Math.Min(old.Length, next.Length) && old[left] == next[left]) left++;
+        while (right < Math.Min(old.Length, next.Length) - left && old[^(right+1)] == next[^(right+1)]) right++;
+        int Offset(int count)
+        {
+            int pos = 0;
+            while (count-- > 0 && pos < original.Length)
+            {
+                if (original[pos++] == '\r' && pos < original.Length && original[pos] == '\n') pos++;
+            }
+            return pos;
+        }
+        string nl = original.Contains("\r\n") ? "\r\n" : "\n";
+        return original[..Offset(left)] + next[left..^right].ReplaceLineEndings(nl) + original[Offset(old.Length-right)..];
+    }
+
+    internal static string DetectNewline(IReadOnlyList<ScriptStep> list, string trailing)
+        => list.Any(s => s.Prefix.Contains("\r\n", StringComparison.Ordinal) || s.Source.Contains("\r\n", StringComparison.Ordinal))
+           || trailing.Contains("\r\n", StringComparison.Ordinal)
+            ? "\r\n"
+            : "\n";
+
+    internal static int InsertSteps(
+        List<ScriptStep> list,
+        ref string candidateTrailing,
+        int rawAt,
+        int depth,
+        IReadOnlyList<ScriptStep> items)
+    {
+        if (items.Count == 0) return Math.Clamp(rawAt, 0, list.Count);
+        int at = Math.Clamp(rawAt, 0, list.Count);
+        string nl = DetectNewline(list, candidateTrailing);
+        string indent = new(' ', Math.Max(0, depth) * 2);
+        string firstPrefix;
+
+        if (at < list.Count)
+        {
+            string orig = list[at].Prefix;
+            int split = orig.LastIndexOf('\n') + 1;
+            if (split > 0 && string.IsNullOrWhiteSpace(orig[split..]))
+            {
+                firstPrefix = orig[..split] + indent;
+                list[at] = list[at] with { Prefix = nl + orig[split..] };
+            }
+            else
+            {
+                firstPrefix = at == 0 ? "" : nl + indent;
+                list[at] = list[at] with { Prefix = nl + orig };
+            }
+        }
+        else if (string.IsNullOrWhiteSpace(candidateTrailing))
+        {
+            firstPrefix = at == 0 ? "" : nl + indent;
+        }
+        else
+        {
+            firstPrefix = candidateTrailing + nl + indent;
+            candidateTrailing = "";
+        }
+
+        for (int k = 0; k < items.Count; k++)
+        {
+            var item = items[k];
+            if (k == 0)
+                item = item with { Prefix = firstPrefix };
+            else if (nl == "\r\n" && item.Prefix.Contains('\n') && !item.Prefix.Contains("\r\n", StringComparison.Ordinal))
+                item = item with { Prefix = item.Prefix.Replace("\n", "\r\n", StringComparison.Ordinal) };
+            list.Insert(at + k, item);
+        }
+        return at;
+    }
+
+    internal static List<ScriptStep> BuildWhileOrRepeatSequence(FlowStep head, int depth, List<ScriptStep> body, string nl = "\n")
+    {
+        var list = new List<ScriptStep>();
+        string ind = new(' ', depth * 2);
+        bool timed = head.TimeoutMs is > 0;
+        int loopDepth = timed ? depth + 1 : depth;
+        string lInd = new(' ', loopDepth * 2);
+        string bInd = lInd + "  ";
+
+        if (timed)
+        {
+            list.Add(new FlowStep { Kind = FlowKind.TimedLoopDo, Id = FlowStep.NewId(), PairId = head.Id }.Row() with { Depth = depth });
+            list.Add(new FlowStep { Kind = FlowKind.TimedLoopClock, Id = FlowStep.NewId(), PairId = head.Id, TimeoutMs = head.TimeoutMs }.Row() with { Depth = loopDepth, Prefix = nl + lInd });
+        }
+
+        list.Add(head.Row() with { Depth = loopDepth, Prefix = timed ? nl + lInd : "" });
+        foreach (var s in body) list.Add(s);
+
+        if (head.IntervalMs is > 0)
+        {
+            list.Add(new FlowStep
+            {
+                Kind = FlowKind.TimedLoopWait, Id = FlowStep.NewId(), PairId = head.Id, LoopId = head.LoopId,
+                Condition = head.Condition, IntervalMs = head.IntervalMs, LoopNegateWait = head.Kind == FlowKind.Repeat
+            }.Row() with { Depth = loopDepth + 1, Prefix = nl + bInd });
+        }
+
+        if (head.Kind == FlowKind.Repeat)
+        {
+            list.Add(new FlowStep
+            {
+                Kind = FlowKind.RepeatUntil, Id = FlowStep.NewId(), PairId = head.Id, LoopId = head.LoopId,
+                Condition = head.Condition, TimeoutMs = head.TimeoutMs
+            }.Row() with { Depth = loopDepth, Prefix = nl + lInd });
+        }
+        else
+        {
+            list.Add(new ScriptStep(null, [], "end") { Label = "结束循环", Boundary = true, Depth = loopDepth, Prefix = nl + lInd });
+        }
+
+        if (timed)
+            list.Add(new FlowStep { Kind = FlowKind.TimedLoopEnd, Id = FlowStep.NewId(), PairId = head.Id }.Row() with { Depth = depth, Prefix = nl + ind });
+
+        return list;
+    }
+
+    internal static List<ScriptStep> BuildWaitUntilSequence(FlowStep wu, int depth, List<ScriptStep> body, string nl = "\n")
+    {
+        var list = new List<ScriptStep>();
+        string ind = new(' ', depth * 2);
+        string ind1 = ind + "  ";
+        string ind2 = ind1 + "  ";
+        if (!string.IsNullOrEmpty(wu.ResultVar) && !wu.ResultAssign)
+        {
+            list.Add(new FlowStep { Kind = FlowKind.WaitInit, Id = FlowStep.NewId(), PairId = wu.Id, ResultVar = wu.ResultVar }
+                .Row() with { Depth = depth });
+        }
+        list.Add(wu.Row() with { Depth = depth, Prefix = list.Count > 0 ? nl + ind : "" });
+        list.Add(new FlowStep { Kind = FlowKind.WaitClock, Id = FlowStep.NewId(), PairId = wu.Id }.Row() with { Depth = depth + 1, Prefix = nl + ind1 });
+        list.Add(new FlowStep { Kind = FlowKind.WaitWhile, Id = FlowStep.NewId(), PairId = wu.Id, LoopId = wu.Id, Condition = wu.Condition, TimeoutMs = wu.TimeoutMs }.Row() with { Depth = depth + 1, Prefix = nl + ind1 });
+        list.Add(new FlowStep { Kind = FlowKind.WaitAttempt, Id = FlowStep.NewId(), PairId = wu.Id }.Row() with { Depth = depth + 2, Prefix = nl + ind2 });
+        foreach (var s in body) list.Add(s);
+        if (wu.IntervalMs is > 0)
+            list.Add(new FlowStep { Kind = FlowKind.WaitPacing, Id = FlowStep.NewId(), PairId = wu.Id, Condition = wu.Condition, IntervalMs = wu.IntervalMs }.Row() with { Depth = depth + 2, Prefix = nl + ind2 });
+        list.Add(new FlowStep { Kind = FlowKind.WaitWhileEnd, Id = FlowStep.NewId(), PairId = wu.Id }.Row() with { Depth = depth + 1, Prefix = nl + ind1 });
+        if (!string.IsNullOrEmpty(wu.ResultVar))
+            list.Add(new FlowStep { Kind = FlowKind.WaitResultSet, Id = FlowStep.NewId(), PairId = wu.Id, ResultVar = wu.ResultVar, Condition = wu.Condition }.Row() with { Depth = depth + 1, Prefix = nl + ind1 });
+        if (wu.OnTimeout == "stop")
+            list.Add(new FlowStep { Kind = FlowKind.WaitTimeoutStop, Id = FlowStep.NewId(), PairId = wu.Id, Condition = wu.Condition, TimeoutReason = wu.TimeoutReason }.Row() with { Depth = depth + 1, Prefix = nl + ind1 });
+        list.Add(new ScriptStep(null, [], "end") { Label = "结束等待", Boundary = true, Depth = depth, Prefix = nl + ind });
+        return list;
+    }
+
+    internal static int RebuildWaitUntilBlock(List<ScriptStep> copy, int editIndex, FlowStep prior, FlowStep wu, string nl = "\n")
+    {
+        var (bs, be) = BlockSpan(copy, editIndex);
+        string pid = prior.PairId ?? prior.Id;
+        int whileStart = copy.FindIndex(bs, be - bs + 1, s => s.Flow?.Kind == FlowKind.WaitWhile && s.Flow.PairId == pid);
+        int attemptIdx = copy.FindIndex(bs, be - bs + 1, s => s.Flow?.Kind == FlowKind.WaitAttempt && s.Flow.PairId == pid);
+        int whileEndIdx = copy.FindIndex(bs, be - bs + 1, s => s.Flow?.Kind == FlowKind.WaitWhileEnd && s.Flow.PairId == pid);
+        if (whileStart < bs || attemptIdx <= whileStart || whileEndIdx <= attemptIdx ||
+            FlowValidator.FindMatchingClose(copy, whileStart) != whileEndIdx)
+            throw new FormatException("等待块内部边界不明确，为避免破坏嵌套结构已取消重建，请在 Lua 模式编辑。");
+
+        int userEnd = whileEndIdx - 1;
+        if (userEnd > attemptIdx && copy[userEnd].Flow?.Kind == FlowKind.WaitPacing && copy[userEnd].Flow?.PairId == pid)
+            userEnd--;
+        // Keep the body, including its tail label, verbatim. Only the known
+        // scaffold for this pair can be replaced. A hand-edited gap is unsafe.
+        var userBody = copy.GetRange(attemptIdx + 1, userEnd - attemptIdx);
+        int d = copy[bs].Depth;
+        var expected = BuildWaitUntilSequence(prior, d, userBody, nl);
+        var old = copy.GetRange(bs, be - bs + 1);
+        if (old.Count != expected.Count || old.Where((s, i) =>
+                s.Flow?.Kind != expected[i].Flow?.Kind ||
+                s.Flow?.PairId != expected[i].Flow?.PairId ||
+                (s.Flow == null && s.Source != expected[i].Source)).Any())
+            throw new FormatException("等待块结构已被手动修改，请在 Lua 模式核对。");
+        var rebuilt = BuildWaitUntilSequence(wu, d, userBody, nl);
+        for (int i = 0; i < old.Count - 1; i++)
+        {
+            if (i > attemptIdx - bs && i <= userEnd - bs) continue;
+            var before = old[i];
+            int target = rebuilt.FindIndex(s => s.Flow?.Kind == before.Flow!.Kind && s.Flow?.PairId == pid);
+            if (target < 0)
+            {
+                if (i != 0 && !string.IsNullOrWhiteSpace(before.Prefix))
+                    throw new FormatException("待删除的等待步骤带有注释或分隔符，请先在 Lua 中调整。");
+                continue;
+            }
+            if (i > 0 && target == 0 && !string.IsNullOrWhiteSpace(before.Prefix))
+                throw new FormatException("等待头带有独立注释，请在 Lua 中调整。");
+            var updated = rebuilt[target].Flow! with { Id = before.Flow!.Id };
+            rebuilt[target] = updated.Row(rebuilt[target]) with
+            {
+                Prefix = i == 0 && target != 0 ? rebuilt[target].Prefix : before.Prefix
+            };
+        }
+        rebuilt[0] = rebuilt[0] with { Prefix = old[0].Prefix };
+        rebuilt[^1] = old[^1];
+        copy.RemoveRange(bs, old.Count);
+        copy.InsertRange(bs, rebuilt);
+        return bs + rebuilt.TakeWhile(s => s.IsScaffold).Count();
+    }
+
+    internal static int RebuildTimedLoopBlock(List<ScriptStep> copy, int editIndex, FlowStep prior, FlowStep headFlow, string nl = "\n")
+    {
+        var (bs, be) = BlockSpan(copy, editIndex);
+        int headerIdx = editIndex;
+        int closeIdx = FlowValidator.FindMatchingClose(copy, headerIdx);
+        if (closeIdx <= headerIdx)
+            throw new FormatException("循环块边界不明确，为避免破坏结构已取消重建。");
+        int bodyStart = headerIdx + 1;
+        int bodyEnd = closeIdx - 1;
+        string pid = prior.PairId ?? prior.Id;
+        bool timed = prior.TimeoutMs is > 0, nextTimed = headFlow.TimeoutMs is > 0;
+        bool paced = prior.IntervalMs is > 0;
+        if (headerIdx - bs != (timed ? 2 : 0) || be - closeIdx != (timed ? 1 : 0) ||
+            (timed && copy[be].Flow != null && (copy[be].Flow?.Kind != FlowKind.TimedLoopEnd || copy[be].Flow?.PairId != pid)) ||
+            (prior.Kind == FlowKind.Repeat && (copy[closeIdx].Flow?.Kind != FlowKind.RepeatUntil || copy[closeIdx].Flow?.PairId != pid)) ||
+            (paced && (bodyEnd < bodyStart || copy[bodyEnd].Flow?.Kind != FlowKind.TimedLoopWait || copy[bodyEnd].Flow?.PairId != pid)))
+            throw new FormatException("循环计时或退出步骤已被手动修改，请先在 Lua 中核对。");
+        if (paced) bodyEnd--;
+        // A ContinueAnchor belongs to the body. Rebuilding just the pacing and clock must not discard its ID or comments.
+        var userBody = copy.GetRange(bodyStart, bodyEnd - bodyStart + 1);
+        var rebuilt = BuildWhileOrRepeatSequence(headFlow, copy[bs].Depth, userBody, nl);
+        int nextHead = nextTimed ? 2 : 0;
+        int nextClose = rebuilt.Count - (nextTimed ? 2 : 1);
+        void Keep(int from, int to)
+        {
+            var old = copy[from];
+            if (to < 0)
+            {
+                if (from != bs && !string.IsNullOrWhiteSpace(old.Prefix))
+                    throw new FormatException("要移除的计时行带有注释或分隔符，请先在 Lua 中调整。");
+                return;
+            }
+            if (from != bs && to == 0 && !string.IsNullOrWhiteSpace(old.Prefix))
+                throw new FormatException("循环头带有独立注释，请先在 Lua 中调整。");
+            if (old.Flow == null) rebuilt[to] = old;
+            else
+            {
+                var updated = rebuilt[to].Flow! with { Id = old.Flow.Id };
+                rebuilt[to] = updated.Row(rebuilt[to]) with { Prefix = from == bs && to > 0 ? rebuilt[to].Prefix : old.Prefix };
+            }
+        }
+        if (timed)
+        {
+            Keep(bs, nextTimed ? 0 : -1);
+            Keep(bs + 1, nextTimed ? 1 : -1);
+            Keep(be, nextTimed ? rebuilt.Count - 1 : -1);
+        }
+        Keep(headerIdx, nextHead);
+        Keep(closeIdx, nextClose);
+        if (paced) Keep(closeIdx - 1, headFlow.IntervalMs is > 0 ? nextClose - 1 : -1);
+        rebuilt[0] = rebuilt[0] with { Prefix = copy[bs].Prefix };
+        copy.RemoveRange(bs, be - bs + 1);
+        copy.InsertRange(bs, rebuilt);
+        return bs + rebuilt.TakeWhile(s => s.IsScaffold).Count();
     }
 }

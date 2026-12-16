@@ -152,7 +152,7 @@ log("监控命中 " .. hit.sample_no)
 return {clicked = click_target(hit.target_id)}
 ```
 
-调试器在宿主中复制变量快照并按深度、总项数和字符串长度截断；相同 table 的后续引用返回 reference_id。调试操作和历史管理通过桌面宿主提供。
+get_stack 返回断点处实际可见的 Lua 用户帧。普通子调用保留父帧和局部变量，Lua 消除尾调用帧时仍保留宿主的逻辑调用链，错误中的 call_stack 按根到子排列。行号按实际保存的用户源码计算。调试器在宿主中复制变量快照并按深度、总项数和字符串长度截断；相同 table 的后续引用返回 reference_id。调试操作和历史管理通过桌面宿主提供。
 
 备份与恢复由设置页或离线管理命令调用。Lua 的能力表保持封闭，活动执行期间宿主拒绝切换目录快照。
 
@@ -174,7 +174,11 @@ return {clicked = click_target(hit.target_id)}
 
 旧签名、默认值、返回次序与 nil 见上表。旧 find_target、find_text、find_color 解构布尔及数组，旧 ocr 返回块，像素和截图返回对象，等待取首项、映射或布尔，目标动作返回布尔。旧调用丢失的来源、计时、截断、最终观察及动作确认见[新字段](02-数据结构.md)。
 
-在原函数名后加 _v2，参数顺序不变，单值 table 返回。提供 find_target_v2、find_text_v2、find_color_v2、ocr_v2、get_pixel_color_v2、capture_screen_v2、wait_for_target_v2、wait_for_any_target_v2、wait_for_all_targets_v2、wait_until_target_disappear_v2、click_target_v2 和 move_to_target_v2。只有 ocr_v2 第四参数明确为 true 且已授权才写 TXT。截图仍须 release_image(r.data.image)。空数组沿用 json_array，显式空值为 json_null，缺省字段为 nil。旧 API_VERSION 不变。
+在原函数名后加 _v2，参数顺序不变，单值 table 返回。提供 find_target_v2、find_text_v2、find_color_v2、ocr_v2、get_pixel_color_v2、capture_screen_v2、wait_for_target_v2、wait_for_any_target_v2、wait_for_all_targets_v2、wait_until_target_disappear_v2、click_target_v2、move_to_target_v2、click_text_v2、wait_for_text_v2 和 wait_until_text_disappear_v2。只有 ocr_v2 第四参数明确为 true 且已授权才写 TXT；find_text_v2、click_text_v2、wait_for_text_v2 与 wait_until_text_disappear_v2 均为只读 OCR，不写入 TXT。截图仍须 release_image(r.data.image)。空数组沿用 json_array，显式空值为 json_null，缺省字段为 nil。旧 API_VERSION 不变。
+
+- `find_text_v2(text, match_mode?, region?, options?)`：options 可传数值 `min_confidence`（0–1）或对象 `{min_confidence?, case_sensitive?, fuzzy_threshold?, match_index?, granularity?}`。命中块按从上到下、从左到右阅读顺序排列；指定 `match_index ≥ 1` 时仅取对应序号项，越界返回空结果而不回落首项。当前仅提供整块文字框（`granularity="block"`，包含/模糊匹配返回所属整块范围；请求子串字符坐标报 `CAPABILITY_DENIED`）。`region` 可传完整 `Region` 或仅含 `{x, y, width, height}` 的运行区子矩形。
+- `click_text_v2(text, match_mode?, offset_x?, offset_y?, button?, options?)`（或 `click_text_v2(text, options)`）：点击的 options.region 限定当前运行区的子矩形，等待和定位使用位置参数传区，不接受 options.region。每次先在新帧只读定位并按 `match_index`（默认 1）选取文字块中心加偏移，再按目标点击的几何修订、租约、越界与停止检查派发；未命中返回 `found=false, dispatch.dispatched=false` 且零输入；未派发遇 `STALE_FRAME` 至多重新识别一次，已部分派发或结果未知不重试。
+- `wait_for_text_v2(text, match_mode?, timeout?, interval?, region?, options?)` 与 `wait_until_text_disappear_v2(text, match_mode?, timeout?, interval?, region?, options?)`：复用文字匹配与结构化等待调度（每轮只采一帧且不写 TXT，timeout 默认 30 秒、0 为无限可取消，暂停期间不消耗等待计时，OCR 缺模型/故障按原错误通道返回，不视作消失）。`wait_until_target_disappear_v2` 亦支持可选第三参数 `interval`。`get_time()` 返回当前执行不含暂停时段的单调秒数，供脚本相对计时使用。
 
 ```lua
 local r = find_text_v2("确定")

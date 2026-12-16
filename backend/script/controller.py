@@ -3,6 +3,7 @@ import copy
 import json
 import threading
 import time
+import os
 from contextlib import contextmanager
 from collections import OrderedDict, deque
 from dataclasses import asdict, replace
@@ -75,12 +76,19 @@ class Root:
         self.output_token = None
         self.images, self.stack, self.logs = {}, [], deque(maxlen=1000)
         self.released_images = OrderedDict()
+        self.trace_stage2 = bool(config.binding_id and os.environ.get("ST_STAGE2_TRACE") == "isolated-window")
         self.api = ScriptApi(self)
         self.debugger = DebugSession(self) if config.debug else None
 
+    def trace(self, phase, **info):
+        if self.trace_stage2:
+            self.log("info", "stage2_trace", phase, monotonic_ns=time.monotonic_ns(),
+                     call_stack=[s for s, _ in self.stack], **info)
+
     def active_time(self):
-        until = self.paused_at if self.paused_at is not None else time.monotonic()
-        return until - self.start - self.paused_total
+        with self.changed:
+            until = self.paused_at if self.paused_at is not None else time.monotonic()
+            return until - self.start - self.paused_total
 
     def reference(self, entity):
         with self.changed:
@@ -110,6 +118,7 @@ class Root:
                 self.controller.archive.log(entry, self.settings.get("logging", {}))
             if self.config.debug and self.status == "debug_paused":
                 self.controller.emit("log_message", {"log": entry})
+            self.changed.notify_all()
 
     def transition(self, status, reason=None):
         # Caller holds the root condition shared by control and completion.
@@ -309,6 +318,7 @@ class Root:
             if self.lease:
                 try:
                     self.controller.input.release_lease(self.id)
+                    self.trace("lease_released")
                 except Exception as exc:
                     error = error or error_data(exc)
             with self.changed:

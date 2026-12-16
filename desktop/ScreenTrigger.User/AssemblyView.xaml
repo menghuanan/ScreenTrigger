@@ -25,11 +25,17 @@
                     <TextBlock x:Name="Empty" Text="从右侧装配台添加第一步" HorizontalAlignment="Center" VerticalAlignment="Center" TextWrapping="Wrap"
                         Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                 </Grid>
-                <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="4">
-                    <Button x:Name="EditStep" Content="编辑" Click="Edit" AutomationProperties.AutomationId="EditStep"/>
-                    <Button x:Name="Up" Click="Move" AutomationProperties.Name="上移" ToolTipService.ToolTip="上移"><SymbolIcon Symbol="Up"/></Button>
-                    <Button x:Name="Down" Click="Move" AutomationProperties.Name="下移" ToolTipService.ToolTip="下移"><FontIcon Glyph="&#xE74B;" FontSize="16"/></Button>
-                    <Button x:Name="RemoveStep" Click="Remove" AutomationProperties.Name="删除步骤" ToolTipService.ToolTip="删除步骤"><SymbolIcon Symbol="Delete"/></Button>
+                <StackPanel Grid.Row="2" Spacing="6">
+                    <StackPanel Orientation="Horizontal" Spacing="4">
+                        <Button x:Name="EditStep" Content="编辑" Click="Edit" AutomationProperties.AutomationId="EditStep"/>
+                        <Button x:Name="Up" Click="Move" AutomationProperties.Name="上移" ToolTipService.ToolTip="上移（整块移动）"><SymbolIcon Symbol="Up"/></Button>
+                        <Button x:Name="Down" Click="Move" AutomationProperties.Name="下移" ToolTipService.ToolTip="下移（整块移动）"><FontIcon Glyph="&#xE74B;" FontSize="16"/></Button>
+                        <Button x:Name="RemoveStep" Click="Remove" AutomationProperties.Name="删除步骤" ToolTipService.ToolTip="删除步骤或整块"><SymbolIcon Symbol="Delete"/></Button>
+                        <Button x:Name="DuplicateButton" Content="复制" Click="Duplicate" AutomationProperties.AutomationId="AssemblyDuplicate" ToolTipService.ToolTip="复制所选步骤或整块"/>
+                        <Button x:Name="CollapseToggle" Content="折叠" Click="ToggleCollapse" AutomationProperties.AutomationId="AssemblyCollapse" ToolTipService.ToolTip="折叠或展开代码块"/>
+                    </StackPanel>
+                    <ToggleButton x:Name="InsertIntoToggle" Content="插入到选中块/分支内" AutomationProperties.AutomationId="AssemblyInsertInto"
+                        ToolTipService.ToolTip="勾选后点击右侧动作将插入当前选中块内；未勾选时插入同级下方或顶层"/>
                 </StackPanel>
             </Grid>
         </Border>

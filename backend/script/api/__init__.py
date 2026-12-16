@@ -1,7 +1,6 @@
 """Bindings for the documented Lua 5.4 host API. All physical input goes through the lease."""
 import math
 import random
-import time
 from uuid import uuid4
 from typing import Any
 
@@ -28,6 +27,37 @@ def integer(value, field):
     return value
 
 
+_NAMED_KEYS = frozenset({
+    "up", "down", "left", "right", "enter", "space", "kana", "convert", "nonconvert",
+    "tab", "backspace", "delete", "esc", "ctrl", "shift", "alt", "win",
+    "home", "end", "pageup", "pagedown", "insert", "printscreen",
+    *(f"f{i}" for i in range(1, 13)),
+})
+
+
+def _is_valid_key_name(name: str) -> bool:
+    lowered = name.lower()
+    if len(lowered) == 1 and (("a" <= lowered <= "z") or ("0" <= lowered <= "9")):
+        return True
+    return lowered in _NAMED_KEYS
+
+
+def validate_hotkey_keys(keys: tuple[Any, ...]) -> list[str]:
+    if not 1 <= len(keys) <= 5:
+        fail("keys", "hotkey 需要 1 到 5 个按键")
+    seen: set[str] = set()
+    out: list[str] = []
+    for key in keys:
+        if not isinstance(key, str) or not key or not _is_valid_key_name(key):
+            fail("keys", f"不支持的按键名称：{key}")
+        norm = key.lower()
+        if norm in seen:
+            fail("keys", f"hotkey 存在重复按键：{norm}")
+        seen.add(norm)
+        out.append(key)
+    return out
+
+
 def milliseconds(value, default):
     return math.ceil(number(value, "duration", 0, 5, default) * 1000)
 
@@ -44,7 +74,7 @@ class ScriptApi:
     def dispatch(self, kind, revision=None, **action):
         return self._dispatch(kind, revision, action)
 
-    def _dispatch(self, kind, revision, action, *, receipt=False, generation=None):
+    def _dispatch(self, kind, revision, action, *, receipt=False, generation=None, diag=None):
         root = self.root
         proxy = root.controller.input
         if proxy is None or not root.lease:
@@ -62,6 +92,11 @@ class ScriptApi:
         active = effective_policy(defaults, self.override, kind)
         if len(active)>1:
             action["policy"] = active
+        if getattr(root, "trace_stage2", False):
+            root.trace("attempt", **self._collect_bounds_diagnostic(proxy, action_id, kind, revision, active, diag))
+            root.gate.checkpoint()
+            if generation is not None and generation != root.pause_generation:
+                raise Resample()
         try:
             options = {"require_ack": True} if receipt and isinstance(proxy, InputProxy) else {}
             confirmed = proxy.dispatch_action(root.id, root.lease, action_id, revision, dict(action, kind=kind),
@@ -69,8 +104,12 @@ class ScriptApi:
             if receipt and confirmed is not True:
                 raise StorageError("INPUT_FAILED", "宿主未确认派发", details={"delivery_unknown": True})
         except Exception as exc:
+            code = getattr(exc, "code", "INPUT_FAILED")
             root.log("error", "input_action", "输入动作失败", action_id=action_id, kind=kind,
-                     error_code=getattr(exc, "code", "INPUT_FAILED"), sample_no=root.sample_no)
+                     error_code=code, sample_no=root.sample_no)
+            if getattr(root, "trace_stage2", False) and code == "REGION_LIMIT_VIOLATION":
+                payload = self._collect_bounds_diagnostic(proxy, action_id, kind, revision, active, diag)
+                root.log("error", "input_bounds_diagnostic", "输入越界现场诊断", **payload)
             if getattr(exc, "code", None) in ("INTERNAL_ERROR", "ENGINE_UNAVAILABLE", "PROTOCOL_ERROR"):
                 if root.gate.deadline_exceeded():
                     raise CheckpointCancelled() from exc
@@ -80,6 +119,33 @@ class ScriptApi:
         root.log("info", "input_action", "输入已派发", action_id=action_id, kind=kind,
                  dispatched=True, sample_no=root.sample_no)
         return dict(action_id=action_id, dispatched=True) if receipt else ()
+
+    def _collect_bounds_diagnostic(self, proxy, action_id, kind, revision, active_policy, diag):
+        info = dict(diag or {})
+        info.update(action_id=action_id, kind=kind, geometry_revision=revision,
+                    policy_offset=active_policy.get("offset"), active_policy=active_policy,
+                    window_mode=getattr(self.root.config, "window_mode", "foreground"),
+                    sampled_policy_offset="unavailable" if active_policy.get("offset") else [0, 0])
+        try:
+            info["cursor_pos"] = proxy.query_pointer(self.root.id, self.root.lease) if getattr(
+                self.root.config, "window_mode", "foreground") == "background" else proxy.query_pointer()
+        except Exception:
+            info["cursor_pos"] = "unavailable"
+        try:
+            if self.root.config.binding_id:
+                info["window_snapshot"] = proxy.window_snapshot(self.root.config.binding_id)
+        except Exception:
+            info["window_snapshot"] = "unavailable"
+        try:
+            if self.screen.capture:
+                info["displays"] = [
+                    {"id": d.id, "rect": {"x": d.rect.x, "y": d.rect.y, "width": d.rect.width, "height": d.rect.height},
+                     "dpi_scale": d.dpi_scale}
+                    for d in self.screen.capture.list_displays()
+                ]
+        except Exception:
+            info["displays"] = "unavailable"
+        return info
 
     def pointer(self):
         proxy = self.root.controller.input
@@ -123,6 +189,26 @@ class ScriptApi:
         end = {"x": integer(to_x, "to_x"), "y": integer(to_y, "to_y")}
         return self.dispatch("drag", **{"from": start, "to": end}, duration_ms=milliseconds(duration, 1))
 
+    def _dispatch_hit(self, kind, hit, ox, oy, option, generation, *, clicks=1, structured=False, diag=None):
+        if hit.get("space") == "image_pixel":
+            fail("space", "图内坐标不能派发输入")
+        point = dict(x=hit["center"]["x"] + ox, y=hit["center"]["y"] + oy)
+        if kind == "move":
+            point["duration_ms"] = self.move_ms if option is None else milliseconds(option, .2)
+        else:
+            button = "left" if option is None else option
+            if button not in ("left", "right", "middle"):
+                fail("button", "鼠标按钮必须为 left、right 或 middle")
+            point.update(button=button, clicks=clicks)
+        self.root.gate.checkpoint()
+        if generation != self.root.pause_generation:
+            raise Resample()
+        merged_diag = dict(diag or {}, space=hit.get("space"), hit_bbox=hit.get("bbox"),
+                           hit_center=hit.get("center"), user_offset={"x": ox, "y": oy},
+                           target_point={"x": point["x"], "y": point["y"]})
+        return self._dispatch(kind, hit["geometry_revision"], point,
+                              generation=generation, receipt=structured, diag=merged_diag)
+
     def target_action(self, kind, target_id, ox=None, oy=None, option=None, *, structured=False):
         ox = integer(0 if ox is None else ox, "offset_x")
         oy = integer(0 if oy is None else oy, "offset_y")
@@ -139,19 +225,7 @@ class ScriptApi:
                     found, matches = self.screen.find_target(target_id)
                 if not found:
                     return result if structured else False
-                hit = matches[0]
-                if hit.get("space") == "image_pixel":
-                    fail("space", "图内坐标不能派发输入")
-                point = dict(x=hit["center"]["x"] + ox, y=hit["center"]["y"] + oy)
-                if kind == "move":
-                    point["duration_ms"] = self.move_ms if option is None else milliseconds(option, .2)
-                else:
-                    point.update(button="left" if option is None else option, clicks=1)
-                self.root.gate.checkpoint()
-                if generation != self.root.pause_generation:
-                    raise Resample()
-                receipt = self._dispatch(kind, hit["geometry_revision"], point,
-                                         generation=generation, receipt=structured)
+                receipt = self._dispatch_hit(kind, matches[0], ox, oy, option, generation, structured=structured)
                 if structured:
                     result["dispatch"] = receipt
                     return result
@@ -162,6 +236,85 @@ class ScriptApi:
                     raise StorageError("INPUT_FAILED", str(exc), details=details) from exc
                 if attempt or getattr(exc, "code", None) != "STALE_FRAME":
                     raise
+
+    def text_action(self, kind, text, match_mode=None, ox=None, oy=None, button=None, options=None):
+        region = None
+        clicks = 1
+        text_opts = None
+        if isinstance(match_mode, dict) and ox is None and oy is None and button is None and options is None:
+            opts = match_mode
+            extra = next((k for k in opts if k not in (
+                "match_mode", "region", "min_confidence", "case_sensitive", "fuzzy_threshold",
+                "match_index", "granularity", "offset_x", "offset_y", "button", "clicks")), None)
+            if extra is not None:
+                fail("options." + str(extra), "存在未声明的文字点击选项")
+            match_mode = opts.get("match_mode")
+            region = opts.get("region")
+            ox = opts.get("offset_x")
+            oy = opts.get("offset_y")
+            button = opts.get("button")
+            clicks = 1 if opts.get("clicks") is None else opts.get("clicks")
+            text_opts = {k: opts[k] for k in ("min_confidence", "case_sensitive", "fuzzy_threshold", "match_index", "granularity") if k in opts}
+        elif options is not None:
+            if not isinstance(options, dict):
+                fail("options", "文字点击选项必须为对象")
+            extra = next((k for k in options if k not in (
+                "region", "min_confidence", "case_sensitive", "fuzzy_threshold",
+                "match_index", "granularity", "clicks")), None)
+            if extra is not None:
+                fail("options." + str(extra), "存在未声明的文字点击选项")
+            region = options.get("region")
+            clicks = 1 if options.get("clicks") is None else options.get("clicks")
+            text_opts = {k: options[k] for k in ("min_confidence", "case_sensitive", "fuzzy_threshold", "match_index", "granularity") if k in options}
+        ox = integer(0 if ox is None else ox, "offset_x")
+        oy = integer(0 if oy is None else oy, "offset_y")
+        button = "left" if button is None else button
+        if button not in ("left", "right", "middle"):
+            fail("button", "鼠标按钮必须为 left、right 或 middle")
+        if type(clicks) is not int or clicks not in (1, 2):
+            fail("clicks", "点击次数必须为 1 或 2")
+        query = self.screen.parse_text_query(text, match_mode, text_opts, default_index=1)
+        clean_opts = {
+            "min_confidence": query["min_confidence"],
+            "case_sensitive": query["case_sensitive"],
+            "fuzzy_threshold": query["fuzzy_threshold"],
+            "match_index": query["match_index"],
+        }
+        # Pausing invalidates a sample, not the STALE_FRAME budget of this Lua call.
+        # Keep the budget here even when the window is temporarily unavailable.
+        attempt = 0
+        while True:
+            self.root.gate.checkpoint()
+            try:
+                generation = self.root.pause_generation
+                result = self.screen.find_text_v2(query["text"], query["mode"], region, clean_opts)
+                self.root.gate.checkpoint()
+                if generation != self.root.pause_generation:
+                    continue
+                result["kind"] = "click_text"
+                result["dispatch"] = {"dispatched": False}
+                if not result["found"]:
+                    return result
+                receipt = self._dispatch_hit(
+                    kind, result["matches"][0], ox, oy, button, generation,
+                    clicks=clicks, structured=True,
+                    diag={"attempt": attempt + 1, "frame_id": result.get("frame_id"), "roi": region},
+                )
+                result["dispatch"] = receipt
+                return result
+            except Resample:
+                continue
+            except Exception as exc:
+                details = getattr(exc, "details", {}) or {}
+                if details.get("partially_dispatched") or details.get("delivery_unknown"):
+                    raise StorageError("INPUT_FAILED", str(exc), details=details) from exc
+                code = getattr(exc, "code", None)
+                if code == "WINDOW_UNAVAILABLE":
+                    self.root.suspend_window()
+                    continue
+                if attempt or code != "STALE_FRAME":
+                    raise
+                attempt += 1
 
     def screen_size(self, display_id=None):
         displays = self.screen.capture.list_displays() if self.screen.capture else ()
@@ -260,10 +413,15 @@ class ScriptApi:
                 s.poll("one", [id], timeout, interval, structured=True),
             "wait_for_any_target_v2": lambda ids, timeout=None: s.poll("any", ids, timeout, structured=True),
             "wait_for_all_targets_v2": lambda ids, timeout=None: s.poll("all", ids, timeout, structured=True),
-            "wait_until_target_disappear_v2": lambda id, timeout=None:
-                s.poll("gone", [id], timeout, structured=True),
+            "wait_until_target_disappear_v2": lambda id, timeout=None, interval=None:
+                s.poll("gone", [id], timeout, interval, structured=True),
+            "wait_for_text_v2": lambda text, match_mode=None, timeout=None, interval=None, region=None, options=None:
+                s.poll_text("appear", text, match_mode, timeout, interval, region, options),
+            "wait_until_text_disappear_v2": lambda text, match_mode=None, timeout=None, interval=None, region=None, options=None:
+                s.poll_text("disappear", text, match_mode, timeout, interval, region, options),
             "move_to_target_v2": lambda *args: self.target_action("move", *args, structured=True),
             "click_target_v2": lambda *args: self.target_action("click", *args, structured=True),
+            "click_text_v2": lambda *args: self.text_action("click", *args),
             "find_target": s.find_target,
             "wait_for_target": lambda id, timeout=None, interval=None: s.poll("one", [id], timeout, interval),
             "wait_for_any_target": lambda ids, timeout=None: s.poll("any", ids, timeout),
@@ -278,18 +436,19 @@ class ScriptApi:
             "press_key": lambda key: self.dispatch("key", key=key, state="tap"),
             "key_down": lambda key: self.dispatch("key", key=key, state="down"),
             "key_up": lambda key: self.dispatch("key", key=key, state="up"),
-            "hotkey": lambda *keys: self.dispatch("hotkey", keys=list(keys)),
+            "hotkey": lambda *keys: self.dispatch("hotkey", keys=validate_hotkey_keys(keys)),
             "type_text": lambda text, interval=None: self.dispatch("text", text=text,
                 interval_ms=self.type_ms if interval is None else milliseconds(interval, .05)),
             "capture_screen": s.capture_screen, "release_image": s.release_image, "ocr": s.ocr,
             "find_text": s.find_text, "find_color": s.find_color, "get_pixel_color": s.get_pixel_color,
             "get_screen_size": self.screen_size, "get_mouse_position": self.pointer,
             "wait": self.wait, "wait_random": self.wait_random, "random": self.random, "beep": self.beep,
-            "get_time": time.monotonic, "log": self.log, "stop_script": self.stop,
+            "get_time": self.root.active_time, "log": self.log, "stop_script": self.stop,
             "should_stop": self.root.gate.is_cancelled, "set_recognition_frequency": self.frequency,
             "call_script": self.root.call,
         }
-        input_names = ("move_to","move_to_target","click","click_at","click_anchor","click_target",
+        input_names = ("move_to","move_to_target","move_to_target_v2","click","click_at","click_anchor",
+                       "click_target","click_target_v2","click_text_v2",
                        "drag","scroll","press_key","key_down","key_up","hotkey","type_text",
                        "drag_anchor","scroll_anchor","recorded_keys")
         def with_policy(options, name, *args):

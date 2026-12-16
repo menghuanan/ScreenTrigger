@@ -36,6 +36,9 @@ internal sealed class ActiveExecution
     public string? LastFrame { get; set; }
     public string? ErrorCode { get; set; }
     public string? ErrorMessage { get; set; }
+    public string? ErrorScriptId { get; set; }
+    public int? ErrorLine { get; set; }
+    public string[]? ErrorCallStack { get; set; }
     public long? WrittenBytes { get; set; }
     public bool IsTerminal => Status is "completed" or "cancelled" or "failed";
     public string ShortId => Id[..Math.Min(8, Id.Length)];
@@ -292,8 +295,17 @@ internal sealed class ExecutionHub(UserSession session)
         {
             item.ErrorCode = err.GetProperty("code").GetString();
             item.ErrorMessage = err.GetProperty("message").GetString();
+            if (err.TryGetProperty("details", out var details) && details.ValueKind == JsonValueKind.Object)
+            {
+                item.ErrorScriptId = details.TryGetProperty("script_id", out var es) && es.ValueKind == JsonValueKind.String ? es.GetString() : null;
+                item.ErrorLine = details.TryGetProperty("line", out var el) && el.ValueKind == JsonValueKind.Number ? el.GetInt32() : null;
+                item.ErrorCallStack = details.TryGetProperty("call_stack", out var cs) && cs.ValueKind == JsonValueKind.Array
+                    ? cs.EnumerateArray().Select(e => e.GetString() ?? "").Where(s => s.Length > 0).ToArray()
+                    : null;
+            }
+            else { item.ErrorScriptId = null; item.ErrorLine = null; item.ErrorCallStack = null; }
         }
-        else { item.ErrorCode = item.ErrorMessage = null; }
+        else { item.ErrorCode = item.ErrorMessage = item.ErrorScriptId = null; item.ErrorLine = null; item.ErrorCallStack = null; }
         if (kind == "monitor" && state.TryGetProperty("result", out var res) && res.ValueKind == JsonValueKind.Object &&
             res.TryGetProperty("last_match", out var lm) && lm.ValueKind == JsonValueKind.Object)
         {
@@ -318,11 +330,15 @@ internal sealed class ExecutionHub(UserSession session)
         Changed?.Invoke();
     }
 
-    internal static string FormatTerminalMessage(ActiveExecution item)
+    internal static string FormatTerminalMessage(ActiveExecution item, Func<string, string?>? scriptNameResolver = null)
     {
         string text = $"「{item.DisplayTitle}」{ScriptRow.StatusText(item.Status)}";
         if (!string.IsNullOrEmpty(item.ErrorMessage))
+        {
             text += $"　{item.ErrorMessage}";
+            string trace = RunFeedback.FormatErrorTrace(item.ErrorScriptId, item.ErrorLine, item.ErrorCallStack, scriptNameResolver);
+            if (trace.Length > 0) text += $"（{trace}）";
+        }
         else if (item.Status == "failed" && item.Reason == "MODEL_UNAVAILABLE")
             text += "　请检查「设置」中的离线 OCR 模型及识别模型 ID。";
         else if (!string.IsNullOrEmpty(item.Reason))

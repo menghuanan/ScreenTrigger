@@ -186,6 +186,8 @@ public sealed partial class WorkView : UserControl
 
     internal Task<(int X, int Y)?> PickPoint(RecordingPoint? anchor) => ScopeCard.PickPointAsync(anchor);
 
+    internal Task<FlowRegion?> PickRect() => ScopeCard.PickRectAsync();
+
     internal Task<Dictionary<string, object?>> BuildDebugContextAsync() => ScopeCard.BuildDebugContextAsync();
 
     internal async Task<(bool Proceed, string? Token)> AcquireDebugOutputTokenAsync(string scriptId, string source)

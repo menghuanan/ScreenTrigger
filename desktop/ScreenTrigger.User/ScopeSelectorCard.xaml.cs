@@ -126,33 +126,48 @@ public sealed partial class ScopeSelectorCard : UserControl
         Changed?.Invoke();
     }
 
+    private async Task<RectInt32?> SelectRectCoreAsync()
+    {
+        if (session == null || surface == null) return null;
+        if (areas.Count == 0) await LoadAreasAsync();
+        var area = Scope.SelectedItem as Area ?? areas.FirstOrDefault(a => !a.Window);
+        if (area == null) throw new InvalidOperationException("找不到可用的显示器。");
+        var before = area.Window ? (await WindowInfoAsync(area)).GetProperty("client_rect") : default;
+        var display = area.Window ? areas.Where(a => !a.Window).MaxBy(a => Intersection(a.Bounds, WorkspaceSurface.Rect(before))) : area;
+        if (display == null) throw new InvalidOperationException("找不到可用的显示器。");
+        var picked = await surface.Select(display.Id);
+        if (picked == null) return null;
+        try
+        {
+            var rect = WorkspaceSurface.Rect(picked.Value.GetProperty("region"));
+            if (area.Window)
+            {
+                var bounds = WorkspaceSurface.Rect((await WindowInfoAsync(area)).GetProperty("client_rect"));
+                if (!bounds.Equals(WorkspaceSurface.Rect(before)) || Intersection(rect, bounds) != (long)rect.Width * rect.Height)
+                    throw new InvalidOperationException("请在所选窗口的客户区内重新框选。");
+                rect.X -= bounds.X; rect.Y -= bounds.Y;
+            }
+            return rect;
+        }
+        finally { await session.Call("release_image", new { image_id = picked.Value.GetProperty("image").GetProperty("image_id").GetString() }); }
+    }
+
+    internal async Task<FlowRegion?> PickRectAsync()
+    {
+        var rect = await SelectRectCoreAsync();
+        return rect is { } r ? new FlowRegion(r.X, r.Y, r.Width, r.Height) : null;
+    }
+
     private async void PickRegion(object sender, RoutedEventArgs e)
     {
-        if (session == null || surface == null) return;
-        await session.Run(async () =>
+        await session!.Run(async () =>
         {
-            if (Scope.SelectedItem is not Area area) return;
-            var before = area.Window ? (await WindowInfoAsync(area)).GetProperty("client_rect") : default;
-            var display = area.Window ? areas.Where(a => !a.Window).MaxBy(a => Intersection(a.Bounds, WorkspaceSurface.Rect(before))) : area;
-            if (display == null) throw new InvalidOperationException("找不到可用的显示器。");
-            var picked = await surface.Select(display.Id);
-            if (picked == null) return;
-            try
-            {
-                var rect = WorkspaceSurface.Rect(picked.Value.GetProperty("region"));
-                if (area.Window)
-                {
-                    var bounds = WorkspaceSurface.Rect((await WindowInfoAsync(area)).GetProperty("client_rect"));
-                    if (!bounds.Equals(WorkspaceSurface.Rect(before)) || Intersection(rect, bounds) != (long)rect.Width * rect.Height)
-                        throw new InvalidOperationException("请在所选窗口的客户区内重新框选。");
-                    rect.X -= bounds.X; rect.Y -= bounds.Y;
-                }
-                selection = rect;
-                RegionText.Text = $"已选区域　({rect.X}, {rect.Y})　{rect.Width} × {rect.Height} px";
-                RegionDetails.Visibility = Visibility.Visible;
-                Changed?.Invoke();
-            }
-            finally { await session.Call("release_image", new { image_id = picked.Value.GetProperty("image").GetProperty("image_id").GetString() }); }
+            var rect = await SelectRectCoreAsync();
+            if (rect is not { } r) return;
+            selection = r;
+            RegionText.Text = $"已选区域　({r.X}, {r.Y})　{r.Width} × {r.Height} px";
+            RegionDetails.Visibility = Visibility.Visible;
+            Changed?.Invoke();
         });
     }
 

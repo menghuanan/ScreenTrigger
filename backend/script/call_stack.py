@@ -1,6 +1,5 @@
 """Resolve a child against the root snapshot and run it in an isolated Lua VM."""
 import copy
-import re
 
 from ..scripts import domain
 from ..storage.errors import StorageError
@@ -41,6 +40,8 @@ def call(root, script_id, args=None):
         raise StorageError("RESOURCE_LIMIT", "根执行的 Lua 内存已用尽")
     vm = LuaVm(root.gate, memory_limit_mb=memory)
     root.stack.append((script_id, vm))
+    if getattr(root, "trace_stage2", False):
+        root.trace("call")
     installed = False
     try:
         vm.build()
@@ -52,9 +53,6 @@ def call(root, script_id, args=None):
     except StorageError as exc:
         exc.details.setdefault("script_id", script_id)
         exc.details.setdefault("call_stack", [s for s, _ in root.stack])
-        line = re.search(r":(\d+):", exc.message)
-        if line:
-            exc.details.setdefault("line", int(line.group(1)))
         raise
     finally:
         if installed:

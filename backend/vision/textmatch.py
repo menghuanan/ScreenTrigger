@@ -155,6 +155,40 @@ def translate_polygon_to_space(points: Sequence[Any], origin: Any) -> Tuple[Any,
     return tuple(translated)
 
 
+def sort_text_blocks(blocks: Sequence[Any]) -> List[Any]:
+    """按从上到下、从左到右阅读顺序排列文字块（复用文本导出行聚类规则）。"""
+    ordered: List[Tuple[int, int, int, int, Any]] = []
+    for index, block in enumerate(blocks or ()):
+        poly = block["polygon"] if isinstance(block, dict) else getattr(block, "polygon", ())
+        if not poly:
+            ordered.append((0, 0, index, 0, block))
+            continue
+        xs = [int(p["x"] if isinstance(p, dict) else p.x) for p in poly]
+        ys = [int(p["y"] if isinstance(p, dict) else p.y) for p in poly]
+        ordered.append((min(ys), min(xs), index, max(ys), block))
+    rows: List[List[Tuple[int, int, int, int, Any]]] = []
+    for item in sorted(ordered, key=lambda entry: (entry[0], entry[1], entry[2])):
+        top, _, _, bottom, _ = item
+        best = None
+        best_ratio = 0.0
+        for row in rows:
+            start, _, _, end, _ = row[0]
+            overlap = min(end, bottom) - max(start, top)
+            height = min(end - start, bottom - top)
+            if height > 0 and 2 * overlap >= height and (overlap / height) > best_ratio:
+                best = row
+                best_ratio = overlap / height
+        if best is None:
+            rows.append([item])
+        else:
+            best.append(item)
+    result: List[Any] = []
+    for row in rows:
+        for _, _, _, _, block in sorted(row, key=lambda entry: (entry[1], entry[0], entry[2])):
+            result.append(block)
+    return result
+
+
 def normalize_params(params: Any) -> Dict[str, Any]:
     """把 OCR 叶 params 中**参与匹配**的字段规范为缓存键参数（TASK-016 复用；确定性）。
 

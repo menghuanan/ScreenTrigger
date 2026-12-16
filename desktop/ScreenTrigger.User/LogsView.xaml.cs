@@ -200,10 +200,17 @@ public sealed partial class LogsView : UserControl
         var text = string.Join("\n\n", items.EnumerateArray().Select(v =>
         {
             var line = $"{v.GetProperty("timestamp").GetDateTimeOffset().ToLocalTime():HH:mm:ss}   {v.GetProperty("level")}   {v.GetProperty("message")}";
-            if (includeDetails && v.TryGetProperty("details", out var details) &&
-                details.ValueKind == JsonValueKind.Object && details.EnumerateObject().Any())
+            if (v.TryGetProperty("details", out var details) && details.ValueKind == JsonValueKind.Object)
             {
-                line += $"\n    详情: {details.GetRawText()}";
+                var errDetails = details.TryGetProperty("details", out var nested) && nested.ValueKind == JsonValueKind.Object ? nested : details;
+                string? sid = errDetails.TryGetProperty("script_id", out var es) && es.ValueKind == JsonValueKind.String ? es.GetString() : null;
+                int? ln = errDetails.TryGetProperty("line", out var el) && el.ValueKind == JsonValueKind.Number ? el.GetInt32() : null;
+                string[]? stk = errDetails.TryGetProperty("call_stack", out var cs) && cs.ValueKind == JsonValueKind.Array
+                    ? cs.EnumerateArray().Select(x => x.GetString() ?? "").Where(x => x.Length > 0).ToArray() : null;
+                string trace = Status.RunFeedback.FormatErrorTrace(sid, ln, stk, scriptName);
+                if (trace.Length > 0) line += $"\n    位置: {trace}";
+                if (includeDetails && details.EnumerateObject().Any())
+                    line += $"\n    详情: {details.GetRawText()}";
             }
             return line;
         }));

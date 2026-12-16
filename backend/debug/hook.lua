@@ -79,8 +79,13 @@ function(source, check, wanted, paused, sentinel, count)
         return frames
     end
     local function hook(event,line)
-        if check(event,line) then error(sentinel,0) end
-        if event ~= "line" or info(2,"S").source ~= source then return end
+        local src = nil
+        if event == "line" then
+            local f = info(2,"S")
+            if f then src = f.source end
+        end
+        if check(event,line,src) then error(sentinel,0) end
+        if event ~= "line" or src ~= source then return end
         local depth=1
         for level=3,258 do
             local f=info(level,"S")

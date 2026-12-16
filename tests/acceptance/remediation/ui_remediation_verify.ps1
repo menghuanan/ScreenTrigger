@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][string]$Seed,
     [Parameter(Mandatory)][string]$Case,
-    [Parameter(Mandatory)][string]$Output
+    [Parameter(Mandatory)][string]$Output,
+    [string]$Contract
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
@@ -65,7 +66,7 @@ function Wait-For([scriptblock]$pred, [string]$label, [int]$timeoutSec = 35) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     do {
         if ($script:app.HasExited) { throw "App exited ($($script:app.ExitCode)) waiting for $label" }
-        try { if ($v = & $pred) { return $v } } catch [Windows.Automation.ElementNotAvailableException] {}
+        try { if ($v = & $pred) { return $v } } catch [Windows.Automation.ElementNotAvailableException] {} catch [Windows.Automation.ElementNotEnabledException] {} catch [System.Runtime.InteropServices.COMException] {}
         Start-Sleep -Milliseconds 80
     } while ($sw.Elapsed.TotalSeconds -lt $timeoutSec)
     throw "Timeout waiting for $label"
@@ -250,6 +251,7 @@ function Select-Row($listId, $pattern) {
     $null = Wait-For {
         $item = List-Items $listId | Where-Object { (Item-Text $_) -match $pattern } | Select-Object -First 1
         if ($item) {
+            if (!$item.Current.IsEnabled) { return }
             $item.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
             return $true
         }
@@ -333,6 +335,488 @@ function Test-Assembly {
     Observe 'variables' 'One find_text_v2 call, saved comparison and reopened field path'
 }
 
+function Scroll-AssemblyList([double]$percent) {
+    $list = Find-Id 'AssemblySteps'
+    if (!$list) { return }
+    $sp = $null
+    if ($list.TryGetCurrentPattern([Windows.Automation.ScrollPattern]::Pattern, [ref]$sp) -and $sp.Current.VerticallyScrollable) {
+        $sp.SetScrollPercent([Windows.Automation.ScrollPattern]::NoScroll, $percent)
+        Start-Sleep -Milliseconds 60
+    }
+}
+
+# Observe only. Selecting or setting focus here would hide a failed restore.
+function Wait-AssemblyFocus([string]$phase, [int]$original = 0) {
+    $sample = [ordered]@{ polls = 0; matched = $false }
+    $record.assembly_navigation[$phase] = $sample
+    Wait-For {
+        $sample.polls++
+        $sample.time = (Get-Date).ToString('o')
+        $sample.row = $null
+        $sample.chain = @()
+        $sample.in_list = $false
+        $sample.foreground = [UiRemProbe]::GetForegroundWindow() -eq [IntPtr]$script:root.Current.NativeWindowHandle
+        $node = $ae::FocusedElement
+        $sample.owned = $null -ne $node -and $node.Current.ProcessId -eq $script:app.Id
+        $list = Find-Id 'AssemblySteps'
+        if (!$list) { return }
+        $focusedRow = $null
+        # Same RawView ancestry check as Test-OwnedFocus, bound to this live ListView.
+        while ($node -and $node.Current.ProcessId -eq $script:app.Id) {
+            $sample.chain += "$($node.Current.ControlType.ProgrammaticName)/$($node.Current.AutomationId)"
+            if ([Windows.Automation.Automation]::Compare($node, $list)) {
+                $sample.in_list = $true
+                break
+            }
+            if ($node.Current.ControlType -eq [Windows.Automation.ControlType]::ListItem) { $focusedRow = $node }
+            $node = [Windows.Automation.TreeWalker]::RawViewWalker.GetParent($node)
+        }
+        $selected = @((List-Items 'AssemblySteps') | Where-Object {
+            !$_.Current.IsOffscreen -and $_.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected
+        })
+        if ($selected.Count -ne 1) { return }
+        $row = $selected[0]
+        $labels = $row.FindAll($scope, [Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty, [Windows.Automation.ControlType]::Text))
+        if (!$labels.Count -or $labels[0].Current.Name -notmatch '^[0-9]+$') { return }
+        $sample.row = [int]$labels[0].Current.Name
+        $text = Item-Text $row
+        $sample.collapsed = $text -match '已折叠'
+        $sample.loop = $text -match '定次循环.*4 次'
+        $sample.marker = $text -match 'manualMarker'
+        if (!$sample.foreground -or !$sample.owned -or !$sample.in_list) { return }
+        if ($focusedRow -and ![Windows.Automation.Automation]::Compare($focusedRow, $row)) { return }
+        if (!$focusedRow -and ![Windows.Automation.Automation]::Compare($ae::FocusedElement, $list)) { return }
+        $sample.matched = switch ($phase) {
+            'collapse' { $sample.loop -and $sample.collapsed }
+            'expand' { $sample.loop -and !$sample.collapsed -and $sample.row -eq $original }
+            'duplicate' { $sample.loop -and !$sample.collapsed -and $sample.row -gt $original }
+            'home' { $sample.row -eq 1 -and $sample.marker }
+        }
+        if ($sample.matched) { return $sample.row }
+    } "selected AssemblySteps row and keyboard focus after $phase"
+}
+
+function Find-AssemblyRow([scriptblock]$matcher, [string]$label) {
+    $found = $null
+    $hit = Wait-For {
+        $items = @(List-Items 'AssemblySteps')
+        $cand = $items | Where-Object $matcher | Select-Object -Last 1
+        if ($cand -and $cand.Current.IsEnabled) { return $cand }
+        foreach ($pct in 0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100) {
+            Scroll-AssemblyList $pct
+            $items = @(List-Items 'AssemblySteps')
+            $cand = $items | Where-Object $matcher | Select-Object -Last 1
+            if ($cand -and $cand.Current.IsEnabled) { return $cand }
+        }
+        return $null
+    } "assembly row $label"
+    $hit.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    Start-Sleep -Milliseconds 60
+    return $hit
+}
+
+function Select-TopEnd {
+    # A non-container at depth zero always routes insertion to the root.
+    Scroll-AssemblyList 0
+    $null = Find-AssemblyRow { (Item-Text $_) -match '保存.*flowMode' } 'root variable'
+}
+
+function Get-FlowSourceSha256([string]$path) {
+    # Use the same byte-oriented hashing as installer_long_paths.ps1 on Windows PowerShell.
+    $hasher = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [IO.File]::ReadAllBytes($path)
+        return [BitConverter]::ToString($hasher.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
+    } finally { $hasher.Dispose() }
+}
+
+function Save-FlowRevision([int]$revision, [string]$file, [string]$expected, [string]$scriptName='Phase2Flow16Cards') {
+    Click-Id 'SaveScript'
+    $row = Wait-For {
+        $r = (Read-CatalogJson | ConvertFrom-Json).scripts | Where-Object name -eq $scriptName | Select-Object -First 1
+        if ($r -and $r.revision -eq $revision -and (Find-Id "Edit_$($r.id)")) { return $r }
+    } "saved revision $revision"
+    $source = Join-Path $dataDir $row.source_path
+    $dest = Join-Path $folder.FullName $file
+    [IO.File]::WriteAllBytes($dest, [IO.File]::ReadAllBytes($source))
+    if ((Get-FlowSourceSha256 $dest) -ne $row.source_sha256 -or
+        ([IO.File]::ReadAllText($dest) -replace '\r\n?', "`n") -cne ($expected -replace '\r\n?', "`n")) {
+        throw "Catalog or saved text mismatch at $revision"
+    }
+    return $row
+}
+
+function Edit-FlowField($pattern, $field, $value) {
+    $null = Find-AssemblyRow { (Item-Text $_) -match $pattern } $pattern
+    Click-Id 'EditStep'
+    Set-IdValue $field $value
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id $field) -and (Find-Id 'AssemblySteps').Current.IsEnabled } "edited $field"
+}
+
+function Test-StageSources {
+    Navigate-To 'NavScripts'
+    foreach ($part in 'child', 'parent', 'legacy') {
+        $expectedFile = Join-Path $folder.FullName "$part.lua"
+        if ($part -eq 'legacy') {
+            $original = $seedSummary.recording
+            $scriptName = $original.name
+            $recording = Join-Path $folder.FullName 'recording.lua'
+            [IO.File]::Copy((Join-Path $dataDir $original.source_path), $recording)
+            if ($original.revision -ne 1 -or (Get-FlowSourceSha256 $recording) -ne $original.source_sha256) {
+                throw 'Original recording revision or hash mismatch'
+            }
+            & dotnet $Contract flow-legacy $folder.FullName
+            if ($LASTEXITCODE) { throw 'Cannot validate legacy edit' }
+            Open-Script $original
+            Set-Switch 'ScriptMode' $false
+            $null = Find-AssemblyRow { (Item-Text $_) -match '录制点击' } 'original recording'
+            Set-Switch 'ScriptMode' $true
+            $text = Read-IdValue 'ScriptSource'
+            if (($text -replace '\r\n?', "`n") -cne ([IO.File]::ReadAllText($recording) -replace '\r\n?', "`n")) {
+                throw 'Original recording did not open intact'
+            }
+            Set-IdValue 'ScriptSource' ("-- 手改无关行`n" + $text.Replace('wait(0.05)', 'wait(0.06)'))
+            Set-Switch 'ScriptMode' $false
+            $pattern = '录制点击'
+            $revision = 2
+        } else {
+            if ($part -eq 'child') {
+                & dotnet $Contract flow-child $folder.FullName
+                $query = '完成'
+            } else {
+                & dotnet $Contract flow-parent $folder.FullName ($record.checks['child'].script_id)
+                $query = '确定'
+            }
+            if ($LASTEXITCODE) { throw "Cannot generate $part" }
+            $scriptName = "Phase2Window-$part"
+            Click-Id 'NewScript'
+            $null = Wait-For { Find-Id 'ScriptName' } 'new script editor opened'
+            Set-IdValue 'ScriptName' $scriptName
+            Set-Switch 'ScriptMode' $true
+            Set-IdValue 'ScriptSource' ([IO.File]::ReadAllText((Join-Path $folder.FullName "$part.draft.lua")))
+            Set-Switch 'ScriptMode' $false
+            Edit-FlowField 'OCR 文字定位.*待编辑定位' 'FlowOcrText' $query
+            $pattern = "OCR 文字定位.*$query"
+            $revision = 1
+        }
+        $null = Find-AssemblyRow { (Item-Text $_) -match $pattern } "edited $part"
+        $expected = [IO.File]::ReadAllText($expectedFile)
+        $saved = Save-FlowRevision $revision "$part-saved.lua" $expected $scriptName
+        if ((Get-FlowSourceSha256 $expectedFile) -ne $saved.source_sha256 -or
+            ($part -eq 'legacy' -and $saved.id -ne $original.id)) {
+            throw "Unexpected source bytes or identity for $part"
+        }
+        Open-Script $saved
+        Set-Switch 'ScriptMode' $true
+        if (((Read-IdValue 'ScriptSource') -replace '\r\n?', "`n") -cne ($expected -replace '\r\n?', "`n")) {
+            throw "Reopened source changed for $part"
+        }
+        Set-Switch 'ScriptMode' $false
+        $null = Find-AssemblyRow { (Item-Text $_) -match $pattern } "reopened $part"
+        Click-Id 'BackScripts'
+        $record.checks[$part] = [ordered]@{
+            script_id = $saved.id
+            revision = $saved.revision
+            sha256 = $saved.source_sha256
+            reopened = $true
+        }
+        Observe $part "Edited and reopened $scriptName revision $revision"
+    }
+}
+
+function Test-FlowUi {
+    Navigate-To 'NavScripts'
+    Click-Id 'NewScript'
+    $null = Wait-For { Find-Id 'ScriptName' } 'new script editor opened'
+    Set-IdValue 'ScriptName' 'Phase2Flow16Cards'
+    Set-Switch 'ScriptMode' $false
+
+    # 068 Variable assignment (explicit text op)
+    Click-Id 'AddStep_设置变量'
+    Select-Combo (Named-Combo '操作') '文本'
+    Set-IdValue 'VariableDisplay' 'flowMode'
+    Set-IdValue 'VariableName' 'flowMode'
+    Set-IdValue 'VariableInput' 'done'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'VariableName') -and (Find-Id 'AssemblySteps').Current.IsEnabled } 'variable added'
+
+    function Set-FlowRegion {
+        Click-Id 'FlowRegionEnable'
+        Set-IdValue 'FlowRegionX' '-250'
+        Set-IdValue 'FlowRegionY' '-100'
+        Set-IdValue 'FlowRegionW' '400'
+        Set-IdValue 'FlowRegionH' '200'
+    }
+
+    # 079 OCR FindText
+    Click-Id 'AddStep_OCR 文字定位'
+    Set-IdValue 'FlowOcrText' '加载中'
+    Set-IdValue 'FlowOcrMinConf' '0.5'
+    Set-FlowRegion
+    Set-IdValue 'FlowOcrResultVar' 'ocrHit'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'FlowOcrText') -and (Find-Id 'AssemblySteps').Current.IsEnabled } 'find_text added'
+
+    # 069 If / ElseIf / Else + 074 StopScript inside If branch
+    Click-Id 'AddStep_条件分支 (如果)'
+    Select-Combo (Control 'FlowClauseOp') '大于等于'
+    Set-IdValue 'FlowClauseLeft' 'ocrHit.matches[1].confidence'
+    Set-IdValue 'FlowClauseRight' '0.9'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'FlowClauseLeft') -and (Find-Id 'AssemblySteps').Current.IsEnabled } 'if added'
+    Click-Id 'AddStep_结束执行'
+    Set-IdValue 'FlowStopReason' 'branch_stop'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'FlowStopReason') -and (Find-Id 'AssemblySteps').Current.IsEnabled } 'stop added'
+    Click-Id 'AddStep_否则如果'
+    Set-IdValue 'FlowClauseLeft' 'ocrHit.found'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'FlowClauseLeft') -and (Find-Id 'AssemblySteps').Current.IsEnabled } 'elseif added'
+    Click-Id 'AddStep_返回结果'
+    Select-Combo (Named-Combo '返回形式') '文本常量'
+    Set-IdValue 'FlowReturnValue' 'low'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'FlowReturnValue') } 'low return added'
+    Click-Id 'AddStep_否则'
+    Select-TopEnd
+
+    # 070 For + 073 Continue + 072 Break
+    Click-Id 'AddStep_定次循环 (For)'
+    Set-IdValue 'FlowForCount' '3'
+    Set-IdValue 'FlowForIndex' 'idx'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'FlowForCount') -and (Find-Id 'AssemblySteps').Current.IsEnabled } 'for added'
+    Click-Id 'AddStep_条件分支 (如果)'
+    Select-Combo (Control 'FlowClauseOp') '等于'
+    Set-IdValue 'FlowClauseLeft' 'idx'
+    Set-IdValue 'FlowClauseRight' '1'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'FlowClauseLeft') } 'loop condition'
+    Click-Id 'AddStep_跳过本次循环'
+    Click-Id 'AddStep_否则'
+    Click-Id 'AddStep_跳出循环 (Break)'
+    Select-TopEnd
+
+    # 071 While, Repeat, WaitUntil
+    Click-Id 'AddStep_条件循环 (While)'
+    Set-IdValue 'FlowClauseLeft' 'ocrHit.found'
+    Set-IdValue 'FlowLoopInterval' '50'
+    Set-IdValue 'FlowLoopTimeout' '500'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'FlowLoopTimeout') -and (Find-Id 'AssemblySteps').Current.IsEnabled } 'while added'
+    Select-TopEnd
+
+    Click-Id 'AddStep_后测循环 (Repeat)'
+    Set-IdValue 'FlowClauseLeft' 'ocrHit.found'
+    Set-IdValue 'FlowLoopInterval' '50'
+    Set-IdValue 'FlowLoopTimeout' '500'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'FlowLoopTimeout') -and (Find-Id 'AssemblySteps').Current.IsEnabled } 'repeat added'
+    Select-TopEnd
+
+    Click-Id 'AddStep_等待满足再向下'
+    Set-IdValue 'FlowClauseLeft' 'ocrHit.found'
+    Set-IdValue 'FlowLoopInterval' '50'
+    Set-IdValue 'FlowLoopTimeout' '500'
+    Set-IdValue 'FlowWaitResultVar' 'waitCondRes'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'FlowWaitResultVar') -and (Find-Id 'AssemblySteps').Current.IsEnabled } 'wait_until added'
+    Select-TopEnd
+
+    # 075 Label + Goto
+    Click-Id 'AddStep_标签'
+    Set-IdValue 'FlowLabelName' 'retry_lbl'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'FlowLabelName') -and (Find-Id 'AssemblySteps').Current.IsEnabled } 'label added'
+    Click-Id 'AddStep_跳转'
+    $null = Wait-For { Find-Id 'FlowGotoTarget' } 'goto dialog'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'FlowGotoTarget') -and (Find-Id 'AssemblySteps').Current.IsEnabled } 'goto added'
+
+    Click-Name '上移'
+    Select-TopEnd
+
+    # 076 CallScript (targets seeded FlowChild076)
+    Click-Id 'AddStep_调用子脚本'
+    Select-Combo (Control 'FlowCallScriptTarget') 'FlowChild076'
+    Set-IdValue 'FlowCallArg_label' 'btn_ok'
+    Set-IdValue 'FlowCallResultVar' 'childRes'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'FlowCallResultVar') -and (Find-Id 'AssemblySteps').Current.IsEnabled } 'call_script added'
+
+    # 077 Switch + Case + Default
+    Click-Id 'AddStep_多分支 Switch'
+    Set-IdValue 'FlowSwitchVar' 'flowMode'
+    Set-IdValue 'FlowSwitchCaseInit' 'done'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'FlowSwitchVar') -and (Find-Id 'AssemblySteps').Current.IsEnabled } 'switch added'
+    Click-Id 'AddStep_增加 Case'
+    Set-IdValue 'FlowCaseValue' 'missed'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'FlowCaseValue') -and (Find-Id 'AssemblySteps').Current.IsEnabled } 'switch case added'
+    Click-Id 'AddStep_增加 Case'
+    Set-IdValue 'FlowCaseValue' 'third'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'FlowCaseValue') } 'third case'
+    $null = Find-AssemblyRow { (Item-Text $_) -match '默认分支 Default' } 'single default'
+    Select-TopEnd
+
+    # 078 Hotkey, 080 ClickText, 081 WaitTarget, 082 WaitText, 083 VisualAssert, 074 ReturnValue
+    Click-Id 'AddStep_组合快捷键'
+    Click-Id 'FlowHotkeyRemove2'
+    $null = Wait-For { !(Find-Id 'FlowHotkeyKey2') -and !(Control 'FlowHotkeyRemove1').Current.IsEnabled } 'one key minimum'
+    Click-Id 'FlowHotkeyAddKey'
+    Select-Combo (Control 'FlowHotkeyKey2') 'c'
+    foreach ($slot in 3..5) {
+        Click-Id 'FlowHotkeyAddKey'
+        $null = Wait-For { Find-Id "FlowHotkeyKey$slot" } "added key $slot"
+    }
+    $null = Wait-For { !(Control 'FlowHotkeyAddKey').Current.IsEnabled } 'five key limit'
+    foreach ($slot in 5..4) {
+        Click-Id "FlowHotkeyRemove$slot"
+        $null = Wait-For { !(Find-Id "FlowHotkeyKey$slot") } "removed key $slot"
+    }
+    Select-Combo (Control 'FlowHotkeyKey2') 'a'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { (Find-Id 'FlowValidationError').Current.Name -match '重复' -and (Find-Id 'FlowHotkeyKey3') } 'duplicate rejected in place'
+    Select-Combo (Control 'FlowHotkeyKey2') 'c'
+    $null = Wait-For { (Find-Id 'FlowHotkeyOrder').Current.Name -match 'ctrl → c → a.*a → c → ctrl' } 'hotkey order'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'FlowHotkeyAddKey') -and (Find-Id 'AssemblySteps').Current.IsEnabled } 'hotkey added'
+
+    Click-Id 'AddStep_OCR 文字点击'
+    Set-IdValue 'FlowClickText' '确定'
+    Set-FlowRegion
+    Set-IdValue 'FlowClickTextVar' 'bad-name'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { (Find-Id 'FlowValidationError').Current.Name -match '标识符' -and (Read-IdValue 'FlowClickTextVar') -eq 'bad-name' } 'invalid result binding preserved for repair'
+    Set-IdValue 'FlowClickTextVar' 'clickRes'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'FlowClickText') -and (Find-Id 'AssemblySteps').Current.IsEnabled } 'click_text added'
+
+    Click-Id 'AddStep_等待目标出现或消失'
+    Select-Combo (Named-Combo '到期后路径') '继续向下（不强制停止）'
+    Set-IdValue 'FlowWaitTargetVar' 'waitTgtRes'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'FlowWaitTargetVar') -and (Find-Id 'AssemblySteps').Current.IsEnabled } 'wait_target added'
+
+    Click-Id 'AddStep_等待文字出现或消失'
+    Set-IdValue 'FlowWaitTextQuery' '完成'
+    Set-FlowRegion
+    Set-IdValue 'FlowWaitTextVar' 'waitTxtRes'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'FlowWaitTextQuery') -and (Find-Id 'AssemblySteps').Current.IsEnabled } 'wait_text added'
+
+    Click-Id 'AddStep_视觉断言'
+    Set-IdValue 'FlowClauseLeft' 'clickRes.found'
+    Set-IdValue 'FlowAssertMessage' '确定文字未命中'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'FlowAssertMessage') -and (Find-Id 'AssemblySteps').Current.IsEnabled } 'visual_assert added'
+
+    Click-Id 'AddStep_返回结果'
+    Select-Combo (Named-Combo '返回形式') '引用变量/字段'
+    Set-IdValue 'FlowReturnValue' 'childRes'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'FlowReturnValue') -and (Find-Id 'AssemblySteps').Current.IsEnabled } 'return added'
+
+    # Step 1 -> Switch to Lua and assert all 16 cards generated
+    Set-Switch 'ScriptMode' $true
+    $lua1 = Read-IdValue 'ScriptSource'
+    foreach ($needle in @('find_text_v2(', 'elseif ', 'else', 'stop_script(', 'for idx = 1, 3', '__st_cont_', 'break', 'while ', 'repeat', '::retry_lbl::', 'goto retry_lbl', 'call_script(', 'local __st_sw_', 'hotkey(', 'click_text_v2(', 'wait_for_target_v2(', 'wait_for_text_v2(', 'assert(', 'return', 'ScreenTrigger.flow:')) {
+        if ($lua1 -notmatch [regex]::Escape($needle)) {
+            throw "Generated 16-card Phase 2 Lua missing expected construct: $needle"
+        }
+    }
+
+    $first = Save-FlowRevision 1 'generated.lua' $lua1
+    Open-Script $first
+    Set-Switch 'ScriptMode' $true
+    $lua1 = [IO.File]::ReadAllText((Join-Path $folder.FullName 'generated.lua'))
+
+    # Step 2 -> Manual unrelated Lua edit, switch BACK to Assembly, verify manual step + edit target step
+    $manualPrefix = "-- manual-keep-line`nlocal manualMarker = 'stay'; wait(0.01)`n"
+    $manualPrefix += 'if false then' + [char]10 + '  click_anchor({version=1,scope="window",strategy="relative",reference_width=520,reference_height=260,x=260,y=130},"left",1,20); -- old recording' + [char]10 + '  action_with_policy({version=1,delay_ms={10,40},offset=false},"click_anchor",{version=1,scope="window",strategy="relative",reference_width=520,reference_height=260,x=260,y=130},"left",1,0)' + [char]10 + 'end' + [char]10 + ''
+    $luaManual = $manualPrefix + $lua1
+    [IO.File]::WriteAllText((Join-Path $folder.FullName 'manual.lua'), $luaManual, [Text.UTF8Encoding]::new($false))
+    Set-IdValue 'ScriptSource' $luaManual
+    $null = Wait-For { (Read-IdValue 'ScriptSource') -match 'manualMarker' } 'manual Lua edit reflected in source box'
+
+    Set-Switch 'ScriptMode' $false
+    $null = Find-AssemblyRow { (Item-Text $_) -match 'manualMarker|wait\(0\.01\)' } 'manual Lua step in Assembly'
+    Edit-FlowField 'OCR 文字定位.*加载中' 'FlowOcrText' '确认修改'
+    Edit-FlowField '如果.*confidence' 'FlowClauseRight' '0.88'
+    Edit-FlowField '主动结束脚本.*branch_stop' 'FlowStopReason' 'high'
+    Edit-FlowField '定次循环' 'FlowForCount' '4'
+    Edit-FlowField '等待满足再向下' 'FlowLoopInterval' '40'
+    Edit-FlowField '标签 ::retry_lbl::' 'FlowLabelName' 'forward_lbl'
+    Edit-FlowField '调用子脚本.*FlowChild076' 'FlowCallArg_label' 'btn_edited'
+    Edit-FlowField '分支 Case.*third' 'FlowCaseValue' 'edited'
+    Edit-FlowField 'OCR 文字点击.*确定' 'FlowClickText' '确认点击'
+    Edit-FlowField '等待目标出现' 'FlowWaitTargetVar' 'targetEdited'
+    Edit-FlowField '等待文字出现.*完成' 'FlowWaitTextQuery' '完成修改'
+    Edit-FlowField '视觉断言' 'FlowAssertMessage' 'edited_assert'
+    $null = Find-AssemblyRow { (Item-Text $_) -match '组合快捷键' } 'edit hotkey'
+    Click-Id 'EditStep'
+    Select-Combo (Control 'FlowHotkeyKey2') 'b'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'FlowHotkeyKey2') } 'edited hotkey'
+    $null = Find-AssemblyRow { (Item-Text $_) -match '定次循环' } 'cancel invalid form'
+    Click-Id 'EditStep'
+    Set-IdValue 'FlowForCount' '-1'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { (Find-Id 'FlowValidationError').Current.Name -match '非负整数' -and (Read-IdValue 'FlowForCount') -eq '-1' -and (Find-Id 'CloseButton').Current.IsEnabled } 'invalid count rejected'
+    Click-Id 'CloseButton'
+    $null = Wait-For { !(Find-Id 'FlowForCount') } 'cancelled invalid edit'
+
+    # Collapse, expand, duplicate on For loop inside Assembly
+    $null = Find-AssemblyRow { (Item-Text $_) -match '定次循环' } 'For header row'
+    $record['assembly_navigation'] = [ordered]@{}
+    Click-Id 'AssemblyCollapse'
+    $original = Wait-AssemblyFocus 'collapse'
+    Click-Id 'AssemblyCollapse'
+    $null = Wait-AssemblyFocus 'expand' $original
+    Click-Id 'AssemblyDuplicate'
+    $null = Wait-AssemblyFocus 'duplicate' $original
+    if (!(Test-OwnedFocus 'AssemblySteps')) { throw 'Lost AssemblySteps focus before Home' }
+    [Windows.Forms.SendKeys]::SendWait('{HOME}')
+    $null = Wait-AssemblyFocus 'home'
+
+    # Step 3 -> Switch back to Lua, verify manual bytes preserved + Assembly edit applied, syntax check, Save & Reopen
+    Set-Switch 'ScriptMode' $true
+    $luaFinal = Read-IdValue 'ScriptSource'
+    $normFinal = ($luaFinal -replace '\r\n?', "`n")
+    if (-not $normFinal.StartsWith("-- manual-keep-line`nlocal manualMarker = 'stay'; wait(0.01)`n")) {
+        throw 'Manual unrelated Lua header drifted after Assembly roundtrip edit'
+    }
+    if ($normFinal -notmatch '确认修改' -or [regex]::Matches($normFinal, '::__st_cont_').Count -lt 2) {
+        throw 'Assembly re-edit or For duplicate missing after returning to Lua'
+    }
+    Click-Id 'CheckLua'
+    $null = Wait-For { Find-Name '语法检查通过' } '16-card roundtrip lua syntax valid'
+
+    $savedRow = Save-FlowRevision 2 'saved.lua' $normFinal
+    if ($savedRow.id -ne $first.id) { throw 'Script identity changed' }
+    $record.checks['flow-ui-16-cards'] = [ordered]@{
+        script_id = $savedRow.id
+        revision = $savedRow.revision
+        sha256 = $savedRow.source_sha256
+        lua_length = $normFinal.Length
+        cards_covered = @('068-var','069-if-elseif-else','070-for','071-while-repeat-waituntil','072-break','073-continue','074-stop-return','075-label-goto','076-call-script','077-switch-case-default','078-hotkey','079-find-text','080-click-text','081-wait-target','082-wait-text','083-visual-assert')
+    }
+
+    Open-Script $savedRow
+    Set-Switch 'ScriptMode' $true
+    if (((Read-IdValue 'ScriptSource') -replace '\r\n?', "`n") -cne $normFinal) {
+        throw 'Reopened 16-card Flow Lua source drifted after save/reopen'
+    }
+    Set-Switch 'ScriptMode' $false
+    $null = Find-AssemblyRow { (Item-Text $_) -match 'manualMarker|wait\(0\.01\)' } 'manual step survived reopen'
+    $null = Find-AssemblyRow { (Item-Text $_) -match '确认修改' } 'edited FindText survived reopen'
+    Click-Id 'BackScripts'
+    Observe 'flow-ui' 'Verified 16-card Phase 2 Assembly -> Lua manual edit -> Assembly re-edit -> Save & Reopen roundtrip'
+}
+
 function Open-Target($label) {
     Click-Name $label
     $null = Wait-For { (Read-IdValue 'TargetName') -eq ($label -split '　')[-1] } $label
@@ -349,7 +833,7 @@ function Set-TargetEditorScroll([double]$percent) {
     }
 }
 
-function Test-TemplateFocus($id) {
+function Test-OwnedFocus($id) {
     if ([UiRemProbe]::GetForegroundWindow() -ne [IntPtr]$script:root.Current.NativeWindowHandle) { return $false }
     $node = $ae::FocusedElement
     while ($node -and $node.Current.ProcessId -eq $script:app.Id) {
@@ -375,12 +859,12 @@ function Set-TemplateNumber($id, [string]$text) {
         try { $edit.SetFocus() }
         catch [System.InvalidOperationException] { Observe $id 'Text peer rejected focus, using form tab order' }
     }
-    if (!(Test-TemplateFocus $id)) {
+    if (!(Test-OwnedFocus $id)) {
         # Some WinUI peers hide the TextBox. Traverse the real form tab order,
         # stopping at the requested field, never typing into a different one.
         (Control 'ConditionLeafId').SetFocus()
-        $null = Wait-For { Test-TemplateFocus 'ConditionLeafId' } 'condition ID focused'
-        for ($i = 0; $i -lt 8 -and !(Test-TemplateFocus $id); $i++) {
+        $null = Wait-For { Test-OwnedFocus 'ConditionLeafId' } 'condition ID focused'
+        for ($i = 0; $i -lt 8 -and !(Test-OwnedFocus $id); $i++) {
             if ([UiRemProbe]::GetForegroundWindow() -ne [IntPtr]$script:root.Current.NativeWindowHandle -or
                 $ae::FocusedElement.Current.ProcessId -ne $script:app.Id) { throw "Lost focus before $id" }
             $previous = $ae::FocusedElement
@@ -388,7 +872,7 @@ function Set-TemplateNumber($id, [string]$text) {
             $null = Wait-For { ![Windows.Automation.Automation]::Compare($ae::FocusedElement, $previous) } 'field focus changed'
         }
     }
-    $null = Wait-For { Test-TemplateFocus $id } "$id keyboard focus"
+    $null = Wait-For { Test-OwnedFocus $id } "$id keyboard focus"
     # Submit through the decimal text parser. RangeValue.SetValue loses precision.
     if ($text -notmatch '^-?[0-9]+([.][0-9]+)?$') { throw 'Expected a decimal number' }
     [Windows.Forms.SendKeys]::SendWait("^a$text{ENTER}")
@@ -698,6 +1182,7 @@ try {
     Navigate-To 'NavWork'
     $null = Control 'RefreshWindows'
     switch ($Case) {
+        'stage2-sources' { Test-StageSources }
         'assembly-ui' { Test-Assembly }
         'properties'  { Test-Properties }
         'conditions'  { Test-Conditions }
@@ -705,7 +1190,7 @@ try {
         'cancel'      { Test-Cancel }
         'hotkeys'     { Test-Hotkeys }
         'stop'        { Test-Stop }
-        'picker'      { Test-Picker }
+        'picker'      { Test-Picker }; 'flow-ui' { Test-FlowUi }
         default       { throw "Unknown case $Case" }
     }
     Screenshot 'final'

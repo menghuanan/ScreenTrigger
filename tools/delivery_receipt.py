@@ -57,7 +57,7 @@ def collect(directory, base, problems):
             dirs.clear()
         for filename in sorted(files):
             path = folder / filename
-            if path.suffix.lower() not in {".json", ".jsonl", ".log", ".png", ".txt"}:
+            if path.suffix.lower() not in {".json", ".jsonl", ".log", ".png", ".txt", ".lua"}:
                 continue
             key = path.relative_to(base).as_posix()
             try:

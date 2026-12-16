@@ -76,6 +76,13 @@ def main() -> None:
     images = SessionImageStore("seed-ui-rem")
     repo, targets, scripts = build_catalog_services(SidecarArgs("seed-ui-rem", data_dir=str(data_dir)), images)
     try:
+        if case == "stage2-sources":
+            source = ('wait(0.05)\r\nclick_anchor({version=1,scope="window",strategy="relative",'
+                      'reference_width=520,reference_height=260,x=260,y=130},"left",1,20)\r\n')
+            row = scripts.save_script("Phase2Recording", source, [])
+            (out_dir / "seed_summary.json").write_text(json.dumps({"recording": row}), encoding="utf-8")
+            return
+
         ref_t56 = images.put(make_bgr_patch(48, 36, (40, 40, 220)), "png")
         t056 = targets.create_target({
             "name": "T056-MultiLeaf",
@@ -165,6 +172,11 @@ def main() -> None:
         s055 = scripts.set_hotkey(s055["id"], s055["revision"], "F8")
 
         s054 = scripts.save_script("LongWork054", "log('bg-start')\nwait(180)\nlog('bg-end')", [])
+        s_child = scripts.save_script(
+            "FlowChild076",
+            "local t = args.label\nreturn {ok = true, label = t}",
+            [{"name": "label", "type": "string", "required": True, "default": None, "description": "child label"}],
+        )
 
         prefix = "-- leading comment\r\nif ready then -- inner\r\n  local ok = custom(); "
         suffix = "; wait(0.2); return ok -- tail\r\nend\r\n"
@@ -182,7 +194,7 @@ def main() -> None:
             "large_img": str(large_img),
             "s055": s055,
             "s054": s054,
-            "t056": t056,
+            "s_child": s_child, "t056": t056,
             "t054": t054,
         }
         (out_dir / "seed_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")

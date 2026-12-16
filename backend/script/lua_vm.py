@@ -137,6 +137,9 @@ class LuaVm:
         self._whitelist: Any = None
         self._env: Any = None
         self._on_line: Optional[Callable[[int], None]] = None
+        self._last_line: Optional[int] = None
+        self._user_source: Optional[str] = None
+        self.tail_calls = 0
         self._hooks_installed = False
         self._closed = False
 
@@ -189,6 +192,8 @@ class LuaVm:
             binding = self.interop.make_host_binding(fn_name, dispatch)
             self.interop.table_set(env, fn_name, binding)
         chunkname = "@" + _sanitize_chunkname(name)
+        self._user_source = chunkname
+        self._last_line = None
         try:
             chunk = self.interop.load_chunk(source, chunkname, env)
         except LuaChunkSyntaxError as exc:
@@ -224,6 +229,7 @@ class LuaVm:
             self._env, "args", self.bridge.json_to_lua(dict(args) if args else {})
         )
         self.tracker.reset()
+        self._last_line = None
         self.gate.checkpoint()  # API 前检查
         result = self.interop.invoke(chunk)
         if self.gate.is_cancelled():  # 取消是控制信号（含 pcall 吞掉一次的情形）
@@ -233,9 +239,15 @@ class LuaVm:
             if value is not None and self.interop.lua_type(value) == "table":
                 data = self.bridge.lua_to_json(value, context="return")
                 if isinstance(data, dict) and isinstance(data.get("code"), str):
+                    details = dict(data.get("details") or {})
+                    if self._last_line is not None:
+                        details.setdefault("line", self._last_line)
                     raise StorageError(data["code"], str(data.get("message", "")),
-                                       details=data.get("details") or {})
-            raise script_runtime_error(result.error or "Lua 运行错误")
+                                       details=details)
+            err = script_runtime_error(result.error or "Lua 运行错误")
+            if self._last_line is not None:
+                err.details.setdefault("line", self._last_line)
+            raise err
         return list(result.values)
 
     def run_source(
@@ -294,20 +306,26 @@ class LuaVm:
     def _make_hook_check(self) -> Callable[..., bool]:
         """宿主 hook 回调：更新调用深度 / 触发 line 回调 / 返回是否需要取消。"""
 
-        def check(event: Any, line: Any = None) -> bool:
+        def check(event: Any, line: Any = None, source: Any = None) -> bool:
             name = str(event)
             if name == "call":
                 self.tracker.on_call()
+            elif name == "tail call":
+                self.tail_calls += 1
             elif name == "return":
                 self.tracker.on_return()
-            elif name == "line" and self._on_line is not None:
-                try:
-                    self._on_line(int(line) if line is not None else 0)
-                except CheckpointCancelled:
-                    raise
-                except Exception:
-                    # 调试回调异常不得破坏执行；取消判定仍由闸门决定
-                    pass
+            elif name == "line":
+                if self._user_source is not None and source == self._user_source:
+                    if line is not None:
+                        self._last_line = int(line)
+                    if self._on_line is not None:
+                        try:
+                            self._on_line(int(line) if line is not None else 0)
+                        except CheckpointCancelled:
+                            raise
+                        except Exception:
+                            # 调试回调异常不得破坏执行；取消判定仍由闸门决定
+                            pass
             if self.gate.is_paused():
                 try:
                     self.gate.checkpoint()

@@ -80,6 +80,10 @@ public sealed partial class ScriptsView : UserControl
         Assembly.Run = session.Run;
         Assembly.Filter = () => (GroupFilter.SelectedItem as CatalogItem)?.Id;
         Assembly.PickPoint = work.PickPoint;
+        Assembly.PickRect = work.PickRect;
+        Assembly.Scripts = () => Rows;
+        Assembly.CurrentScriptId = () => editing?.Id;
+        Assembly.SelectedLineChanged += line => { if (DebugDrawer?.Visibility == Visibility.Visible) BreakpointLine.Value = line; };
         Assembly.Changed += RefreshExport;
         if (this.hub != null)
         {
@@ -233,7 +237,7 @@ public sealed partial class ScriptsView : UserControl
     {
         luaSource = value; Source.Text = value; displayedLua = Source.Text;
     }
-    private string LuaText => Source.Text == displayedLua ? luaSource : Source.Text.ReplaceLineEndings("\n");
+    private string LuaText => Source.Text == displayedLua ? luaSource : ScriptAssembly.MergeEditorText(luaSource, Source.Text);
     private string Draft => ModeSwitch.IsOn ? LuaText : Assembly.Source;
     private void SwitchMode(object s, RoutedEventArgs e)
     {
@@ -561,8 +565,19 @@ public sealed partial class ScriptsView : UserControl
     {
         if (string.IsNullOrWhiteSpace(ScriptName.Text)) throw new InvalidOperationException("请填写脚本名称。");
         string source = Draft;
-        if (source.Contains("--[[ScreenTrigger.v2:", StringComparison.Ordinal))
-            VariableStep.Validate(ScriptAssembly.Read(source));
+        if (source.Contains("--[[ScreenTrigger.v2:", StringComparison.Ordinal) ||
+            source.Contains("--[[ScreenTrigger.flow:", StringComparison.Ordinal))
+        {
+            FlowValidator.ValidateAll(ScriptAssembly.Read(source), Rows);
+            if (source != originalSource)
+            {
+                var check = await session.Call("validate_script", new { source });
+                var errors = check.GetProperty("diagnostics");
+                if (errors.GetArrayLength() > 0)
+                    throw new InvalidOperationException($"第 {errors[0].GetProperty("line")} 行 · {errors[0].GetProperty("message")}");
+                if (source != Draft) throw new InvalidOperationException("检查期间草稿已更改，请再次保存。");
+            }
+        }
         string? targetHotkey = draftHotkey;
         bool needsDocumentSave = editing == null || recordingDraft || originalName != ScriptName.Text ||
             originalSource != source || paramsTouched || policyTouched;
@@ -731,7 +746,7 @@ public sealed partial class ScriptsView : UserControl
             throw new InvalidOperationException("已有 3 个任务在运行，请先停止其中一个再启动调试。");
         if (editing == null || IsEditorDirty()) await SaveDraft();
         if (editing == null) return;
-        string source = LuaText;
+        string source = Draft;
         if (hub != null && !await OcrModelDialog.EnsureAsync(session, XamlRoot, source))
         {
             DebugFeedback.Text = "已取消选择 OCR 模型。";
@@ -805,7 +820,7 @@ public sealed partial class ScriptsView : UserControl
             bool terminal = status is "completed" or "cancelled" or "failed";
             bool paused = status == "debug_paused";
 
-            DebugFeedback.Text = Status.RunFeedback.State(state);
+            DebugFeedback.Text = Status.RunFeedback.State(state, NameForId);
             StartDebugButton.IsEnabled = terminal;
             StopDebugButton.Visibility = terminal ? Visibility.Collapsed : Visibility.Visible;
             DebugStepPanel.Visibility = paused ? Visibility.Visible : Visibility.Collapsed;
@@ -850,7 +865,11 @@ public sealed partial class ScriptsView : UserControl
         var loaded = await session.Call("load_script", new { script_id = frameScriptId });
         if (ticket != debugRevision || !Equals(DebugFrames.SelectedItem, frame)) return;
         int line = frame.Document.GetProperty("line").GetInt32();
-        if (editing != null && frameScriptId == editing.Id && !IsEditorDirty()) SelectSourceLine(line);
+        if (editing != null && frameScriptId == editing.Id && !IsEditorDirty())
+        {
+            SelectSourceLine(line);
+            if (!ModeSwitch.IsOn) Assembly.SelectStepForLine(line);
+        }
 
         var script = loaded.GetProperty("script");
         if (script.GetProperty("source_sha256").GetString() != frame.Document.GetProperty("source_hash").GetString())

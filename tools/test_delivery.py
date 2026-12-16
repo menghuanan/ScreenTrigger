@@ -23,7 +23,7 @@ EXE = BIN / "ScreenTrigger.exe"
 CONTRACT = Path("dist/desktop/bin/ScreenTrigger.ContractTests/debug/ScreenTrigger.ContractTests.dll")
 PY = [sys.executable, "-B", "-X", "utf8"]
 PS = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File"]
-UI = ("assembly-ui", "properties", "conditions", "navigation", "cancel", "stop", "hotkeys", "picker")
+UI = ("assembly-ui", "properties", "conditions", "navigation", "cancel", "stop", "hotkeys", "picker", "flow-ui")
 MODES = ("assembly", "execution", "config", "protocol", "types", "faults", "points", "updates")
 ENGINE_MODULES = {
     "058": ("recognition_v2", "vision_contract", "ipc_contract"),
@@ -39,6 +39,14 @@ ENGINE_MODULES = {
     "054": ("vision_jobs", "vision_worker_cancel"),
     "055": ("scripts_service",),
     "056": ("targets_service", "vision_condition_serializer"),
+
+    **{f"{n:03}": ("flow_phase2",) for n in range(68, 84) if n not in (68, 71, 76, 79, 80, 82)},
+    "068": ("scripts_service", "flow_phase2"),
+    "071": ("execution_runtime", "flow_phase2"),
+    "076": ("debug_service", "execution_runtime", "flow_phase2"),
+    "079": ("vision_condition_evaluator", "text_export", "flow_phase2"),
+    "080": ("execution_runtime", "input_proxy", "text_export", "flow_phase2"),
+    "082": ("execution_runtime", "text_export", "flow_phase2"),
 }
 MIGRATION = ("046", "047", "048")
 
@@ -60,10 +68,12 @@ JOBS = {
     "migration": Job("双宿主迁移竞争、回滚与只读源", "约 1–10 分钟", 1200),
     "input": Job("专窗实际输入、焦点、停止及热键", "约 1–5 分钟", 900, True),
     "recording": Job("切换隔离桌面，三种范围录制及取消", "约 1–5 分钟", 900, True),
-    **{name: Job(title, "约 1–3 分钟", 480, True) for name, title in zip(UI, (
+    **{name: (Job(title, "约 5–15 分钟", 1800, True) if name == "flow-ui" else Job(title, "约 1–3 分钟", 480, True)) for name, title in zip(UI, (
         "装配台策略、识别变量和比较保存重开", "脚本属性逐字段保存与取消", "目标多叶、锚点和缩放",
         "日志跳转、OCR 和颜色回填", "目标及单项工具取消与换图", "识别期间多根停止",
-        "字母及功能键模拟重复", "取消录制程序选择器"), strict=True)},
+        "字母及功能键模拟重复", "取消录制程序选择器", "二阶段流程块、循环、快捷键与断言 UI"), strict=True)},
+    "stage2-diagnostic": Job("专窗快捷键占用、消息队列与单击复验", "约 1–3 分钟", 300, True),
+    "stage2-window": Job("WinUI 保存重开与专窗六路径联验", "约 2–5 分钟", 480, True),
     "user-shell": Job("用户端导航、设置、取点、框选、导入与执行", "约 3–10 分钟", 1200, True),
     "portable-shell": Job("便携包校验、用户窗口、设置撤销、执行与重启", "约 3–10 分钟", 1200, True, AUTOMATION),
     "quick-rates": Job("2 秒监控冒烟（非正式采样）", "约 1 分钟", 120),
@@ -95,6 +105,10 @@ GROUPS = {
     "062": ["engine", "assembly"], "063": ["engine", "stop", "input"],
     "064": ["engine", "execution", "cancel", "navigation", "user-shell"],
     "065": ["assembly", "assembly-ui"], "066": ["assembly", "assembly-ui"], "067": ["assembly", "assembly-ui"],
+    "stage2-core": ["engine", "assembly"],
+    "stage2": ["engine", "assembly", "flow-ui", "stage2-window"],
+    **{f"{n:03}": ["engine", "assembly", "flow-ui"] for n in (68, 70, 72, 73, 74, 75, 81)},
+    **{f"{n:03}": ["engine", "assembly", "flow-ui", "stage2-window"] for n in (69, 71, 76, 77, 78, 79, 80, 82, 83)},
 }
 LIMITS = {
     "migration": "调试宿主与可控故障，未验证正式包迁移或系统级源写入审计。",
@@ -103,6 +117,9 @@ LIMITS = {
     "stop": "多根界面状态与专窗输入分别验证，未联测每根的关闸时间。",
     "cancel": "实际先后顺序取决于机器速度，未观测到的竞争路径、逐个作业 ID 和零派发仍待验证。",
     "navigation": "需结合截图人工复核焦点与布局，输入派发总数另需核对。",
+    "flow-ui": "隔离数据与 WinUI 3 自动化夹具，需保持桌面解锁并让出前台；逐卡覆盖以回执为准。",
+    "stage2-diagnostic": "检查 Ctrl+Shift+S，注册成功立即释放。占用时不发原键。可用时仅运行一次手写链，核对点击和六条键消息。",
+    "stage2-window": "隔离 WinUI 与 Win32 专窗。宿主前确认原键占用时，仅核对独立子脚本单击及另五条路径，原键主链与持键停止仍阻塞。",
     "user-shell": "使用隔离数据和专用窗口。需复核截图，未覆盖便携包、强制备用捕获路径和动态帧时延。",
     "portable-shell": "全新解压，需让出前台和键鼠。会点击检查更新并记录反馈。未覆盖性能、模型故障和长稳。",
     "picker": "只检查取消选择后的界面状态，完整录制请求仍需对照 IPC 记录。",
@@ -159,11 +176,39 @@ def candidate(version):
     return ref
 
 
-def commands(name, out, work, archive=None, installed=None, display=None, items=()):
+def independent_window_input(base, job):
+    """Only a proven pre-host conflict permits the independent input scenarios."""
+    if job["status"] != "BLOCKED" or job.get("exit_code") != 2:
+        return None
+    key = "stage2-diagnostic/stage2-window/stage2_window_report.json"
+    path = base / key
+    if not path.is_file() or job["evidence"].get(key) != gate.digest(path):
+        return None
+    report = gate.load(path)
+    if not isinstance(report, dict):
+        return None
+    probe = report.get("shortcut_before_host")
+    scenarios = report.get("scenarios")
+    if (set(report) != {"status", "diagnostic", "cleanup", "environment", "scenarios", "shortcut_before_host"}
+            or report["diagnostic"] is not True or report["status"] != "BLOCKED"
+            or report["cleanup"] != {"not_started": True}
+            or not isinstance(probe, dict) or probe.get("status") != "occupied" or probe.get("winerror") != 1409
+            or not isinstance(scenarios, dict) or set(scenarios) != {"main_chain"}):
+        return None
+    main = scenarios["main_chain"]
+    if (not isinstance(main, dict) or set(main) != {"status", "step", "reason"}
+            or main["status"] != "BLOCKED" or main["step"] != "before host"):
+        return None
+    return job["evidence"][key]
+
+
+def commands(name, out, work, archive=None, installed=None, display=None, items=(), blocked_diagnostic=None):
     if name in ("storage", "engine"):
         modules = ["root_inspect", "storage_fsops_lock"]
         if name == "engine":
             selected = set(items) & ENGINE_MODULES.keys()
+            if "stage2" in items or "stage2-core" in items:
+                selected.update(f"{n:03}" for n in range(68, 84))
             all_cases = not selected or "engine" in items or "quick" in items
             modules = list(dict.fromkeys(m for card, cases in ENGINE_MODULES.items()
                                          if all_cases or card in selected for m in cases))
@@ -192,11 +237,21 @@ def commands(name, out, work, archive=None, installed=None, display=None, items=
         yield [*PY, REPAIR / "seed_ui_remediation.py", work / "seed", name]
         yield [*PS, REPAIR / "ui_remediation_verify.ps1", "-Exe", EXE, "-Output", out / "window",
                "-Seed", work / "seed", "-Case", name]
+        if name == "flow-ui":
+            yield [*PY, REPAIR / "verify_flow_execution.py", work / "seed", out / "window", CONTRACT]
     elif name == "migration":
         cards = [c for c in MIGRATION if c in items and "migration" not in items]
         yield [*PY, REPAIR / "probe_046_047_048.py", work / "migration", out / "migration.json", *cards]
     elif name == "input":
         yield [*PY, "tools/probes/windows/verify_p1_runtime.py", DLL, out / "input"]
+    elif name in ("stage2-window", "stage2-diagnostic"):
+        if name == "stage2-window":
+            yield [*PY, REPAIR / "seed_ui_remediation.py", work / "seed", "stage2-sources"]
+            yield [*PS, REPAIR / "ui_remediation_verify.ps1", "-Exe", EXE, "-Output", out / "window",
+                   "-Seed", work / "seed", "-Case", "stage2-sources", "-Contract", CONTRACT]
+        yield [*PY, SUITE / "stage2_flow_window.py", DLL, out / "stage2-window",
+               *(["--diagnostic"] if name == "stage2-diagnostic" else ["--seed", work / "seed"]),
+               *(["--blocked-diagnostic-sha256", blocked_diagnostic] if blocked_diagnostic else [])]
     elif name == "recording":
         fixture = work / "fixture.exe"
         yield [*PS, REPAIR / "build_fixture.ps1", "-Output", fixture]
@@ -307,7 +362,7 @@ class Batch:
         self.ready[key] = result
         return result
 
-    def execute(self, name):
+    def execute(self, name, *, blocked_diagnostic=None):
         job = JOBS[name]
         out, work = self.out / name, self.work / name
         out.mkdir()
@@ -317,8 +372,10 @@ class Batch:
         env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", PYTHONUNBUFFERED="1",
                    SIDECAR_PYTHON=sys.executable, PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK="True")
         modules = set()
-        if name in UI:
+        if name in UI or name == "stage2-window":
             modules.add("PIL")
+        if name in ("stage2-window", "stage2-diagnostic", "flow-ui"):
+            modules.update(("cv2", "numpy", "lupa"))
         if name in ("startup", "input", "rates", "quick-rates"):
             modules.add("psutil")
         if name in ("rates", "quick-rates"):
@@ -327,7 +384,7 @@ class Batch:
             raise Blocked("工作区 Python 缺少 " + ", ".join(missing))
         if not job.package:
             models = Path(env.get("ST_OCR_MODELS_DIR") or ROOT / ".venv/probe-toolchain/models").resolve()
-            if name in ("navigation", "cancel") and not all((models / item).is_dir() for item in
+            if name in ("navigation", "cancel", "stage2-window", "stage2-diagnostic") and not all((models / item).is_dir() for item in
                     ("PP-OCRv6_medium_rec", "PP-OCRv6_medium_det")):
                 raise Blocked(f"缺少本地 OCR 模型 {models}")
             env.update(ST_OCR_MODELS_DIR=str(models), SIDECAR_DATA_DIR=str(work / "data"),
@@ -335,14 +392,15 @@ class Batch:
         else:
             for var in ("ST_OCR_MODELS_DIR", "SIDECAR_DATA_DIR", "SCREENTRIGGER_DATA_DIR", "SIDECAR_PYTHON"):
                 env.pop(var, None)
-        if name in MODES:
+        if name in MODES or name in ("stage2-window", "flow-ui"):
             self.prepare("ContractTests", env)
-        if name in UI or name in ("user-shell", "migration", "recording", "input"):
+        if name in UI or name in ("user-shell", "migration", "recording", "input", "stage2-window", "stage2-diagnostic"):
             self.prepare("User", env)
         archive, installed = self.prepare(job.package, env) if job.package else (None, None)
         display = primary_display() if name == "startup" else None
         deadline = time.monotonic() + job.timeout
-        for index, command in enumerate(commands(name, out, work, archive, installed, display, self.items)):
+        steps = commands(name, out, work, archive, installed, display, self.items, blocked_diagnostic)
+        for index, command in enumerate(steps):
             if job.desktop and not active_desktop():
                 raise Blocked("需要 Windows 解锁且位于默认桌面")
             try:
@@ -354,7 +412,7 @@ class Batch:
                     if media["source"] != self.report["baseline"]:
                         raise Blocked("便携包源码与当前基线不符，未启动应用")
             except subprocess.CalledProcessError as e:
-                if index == 0 and (name in UI or name == "recording"):
+                if index == 0 and (name in UI or name in ("recording", "stage2-window")):
                     raise Blocked(f"夹具准备失败，退出码 {e.returncode}") from e
                 if name == "recording" and e.returncode == 2:
                     raise Blocked("录制环境受阻，分项见 recording/run.json") from e
@@ -373,7 +431,15 @@ class Batch:
             row["started"] = receipt.now()
             code = None
             try:
-                self.execute(name)
+                diagnostic = next((j for j in self.report["jobs"] if j["name"] == "stage2-diagnostic"), None)
+                if name == "stage2-window" and diagnostic and diagnostic["status"] != "DONE":
+                    conflict = independent_window_input(self.out, diagnostic)
+                    if not conflict:
+                        raise Blocked("无法确认原键诊断在宿主前因占用停止，未启动第二项，避免重复输入")
+                    self.note("  宿主前已确认 1409，跳过原键主链及持键停止，仅执行独立路径")
+                    self.execute(name, blocked_diagnostic=conflict)
+                else:
+                    self.execute(name)
                 status, reason, code = "DONE", "脚本完成，待复核", 0
             except (Blocked, OSError, ValueError, KeyError) as err:
                 status, reason = "BLOCKED", str(err)
@@ -437,7 +503,9 @@ def main():
         print(f"  {name:<14} {job.title}  {job.estimate}" + ("  [占用桌面]" if job.desktop else ""))
     desktop = sum(JOBS[k].desktop for k in names)
     print(f"合计 {len(names)} 项，其中 {desktop} 项占用桌面。构建与介质准备时间另计。")
-    if len(names) >= 5:
+    if not args.run and "engine" in names:
+        print("引擎模块", *next(commands("engine", ROOT, ROOT, items=items))[len(PY)+3:])
+    if len(names) >= 5 or "flow-ui" in names or {"stage2-window", "stage2-diagnostic"} <= set(names):
         print("合计可能超过 10 分钟。")
     if desktop:
         print("请保持 Windows 解锁并让出前台和键鼠。" +

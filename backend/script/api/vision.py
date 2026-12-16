@@ -1,6 +1,7 @@
 """Screen, image and target operations on the current root's recognition area."""
 from contextlib import contextmanager
 from dataclasses import asdict
+import math
 import time
 from uuid import uuid4
 from typing import Any, Never
@@ -10,9 +11,15 @@ from ...capture.geometry import rect_within
 from ...capture.ports import RawImage
 from ...storage.errors import StorageError
 from ...types.conditions import _validate_color_params
-from ...types.region import Rect, validate_region
+from ...types.region import Rect, Region, validate_region
 from ...vision.observation import observation, provider_view, validate
-from ...vision.textmatch import DEFAULT_MIN_CONFIDENCE, MATCH_MODES, match_text
+from ...vision.textmatch import (
+    DEFAULT_FUZZY_THRESHOLD,
+    DEFAULT_MIN_CONFIDENCE,
+    MATCH_MODES,
+    match_text,
+    sort_text_blocks,
+)
 from ..hostapi import EnvNative
 
 
@@ -39,9 +46,19 @@ class ScreenApi:
         area = self.capture.run_region(config.display_id, config.binding_id, **self.capture_options)
         def rect(value):
             return Rect(value.x, value.y, value.width, value.height)
-        for narrower in (config.region, validate_region(value) if value is not None else None):
-            if narrower is None:
+        for source in (config.region, value):
+            if source is None:
                 continue
+            if isinstance(source, Region):
+                narrower = source
+            else:
+                candidate = source
+                if (source is value and isinstance(source, dict)
+                        and set(source.keys()) == {"x", "y", "width", "height"}):
+                    anchor = ({"binding_id": area.binding_id} if area.binding_id
+                              else {"display_id": area.display_id})
+                    candidate = dict(source, space=area.space, **anchor)
+                narrower = validate_region(candidate)
             if (area.space, area.display_id, area.binding_id) != (
                     narrower.space, narrower.display_id, narrower.binding_id) or not rect_within(rect(narrower), rect(area)):
                 raise StorageError("INVALID_REGION", "区域超出当前识别范围或空间不符", field="region")
@@ -54,16 +71,28 @@ class ScreenApi:
         try:
             yield frame
         finally:
-            self.capture.release_image(frame.image_ref.image_id)
+            self._release_frame(frame)
+
+    def _release_frame(self, frame):
+        self.capture.release_image(frame.image_ref.image_id)
+        if getattr(self.root, "trace_stage2", False):
+            self.root.trace("release", frame_id=frame.frame_id,
+                            retained=self.capture.image_store.has(frame.image_ref.image_id))
 
     def capture_frame(self, region=None):
         generation = self.root.pause_generation
         area = self.region(region)
         frame = self.capture.capture(area, self.root.gate, **self.capture_options)
-        if generation != self.root.pause_generation:
-            self.capture.release_image(frame.image_ref.image_id)
-            raise Resample()
-        return frame
+        try:
+            if getattr(self.root, "trace_stage2", False):
+                self.root.trace("capture", frame_id=frame.frame_id, space=frame.space, origin=asdict(frame.origin),
+                                roi=asdict(area), geometry_revision=frame.geometry_revision)
+            if generation != self.root.pause_generation:
+                raise Resample()
+            return frame
+        except BaseException:
+            self._release_frame(frame)
+            raise
 
     def capture_screen(self, region=None):
         frame = self.capture_frame(region)
@@ -257,18 +286,139 @@ class ScreenApi:
         finally:
             self.capture.release_image(ref.image_id)
 
-    def ocr_v2(self, image=None, region=None, model_id=None, export=None):
-        return self.ocr(image, region, model_id, export, kind="ocr")
-
-    def find_text_v2(self, text, match_mode=None, region=None):
+    def parse_text_query(self, text, match_mode=None, options=None, extra_options=None, *, default_index=None):
         mode = "exact" if match_mode is None else match_mode
         if not isinstance(text, str) or not text or mode not in MATCH_MODES:
             fail("text", "文本或匹配模式无效")
         minimum = self.root.settings.get("recognition", {}).get("ocr_min_confidence", DEFAULT_MIN_CONFIDENCE)
-        return self.ocr(None, region, kind="find_text", select=lambda b:
-                        b["confidence"] >= minimum and match_text(b["text"], text, mode=mode) is not None)
+        case_sensitive = True
+        fuzzy_threshold = DEFAULT_FUZZY_THRESHOLD
+        match_index = default_index
 
-    def ocr(self, image=None, region=None, model_id=None, export=None, *, kind=None, select=None):
+        def check_score(value, field):
+            if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= float(value) <= 1:
+                fail(field, "置信度或阈值必须在 0 到 1 之间")
+            return float(value)
+
+        for raw in (options, extra_options):
+            if raw is None:
+                continue
+            if type(raw) in (int, float):
+                minimum = check_score(raw, "min_confidence")
+                continue
+            if not isinstance(raw, dict):
+                fail("options", "文字匹配选项必须为对象或置信度数值")
+            extra = next((k for k in raw if k not in (
+                "min_confidence", "case_sensitive", "fuzzy_threshold", "match_index", "granularity")), None)
+            if extra is not None:
+                fail("options." + str(extra), "存在未声明的文字匹配选项")
+            if raw.get("granularity") is not None:
+                if raw["granularity"] != "block":
+                    raise StorageError("CAPABILITY_DENIED",
+                                       "当前 OCR 能力仅支持整块文字定位，不支持子串字符定位",
+                                       field="granularity")
+            if "min_confidence" in raw and raw["min_confidence"] is not None:
+                minimum = check_score(raw["min_confidence"], "min_confidence")
+            if "case_sensitive" in raw and raw["case_sensitive"] is not None:
+                if type(raw["case_sensitive"]) is not bool:
+                    fail("case_sensitive", "case_sensitive 必须为布尔值")
+                case_sensitive = raw["case_sensitive"]
+            if "fuzzy_threshold" in raw and raw["fuzzy_threshold"] is not None:
+                fuzzy_threshold = check_score(raw["fuzzy_threshold"], "fuzzy_threshold")
+            if "match_index" in raw and raw["match_index"] is not None:
+                idx = raw["match_index"]
+                if type(idx) is not int or idx < 1:
+                    fail("match_index", "匹配序号必须为大于等于 1 的整数")
+                match_index = idx
+        return dict(text=text, mode=mode, min_confidence=minimum, case_sensitive=case_sensitive,
+                    fuzzy_threshold=fuzzy_threshold, match_index=match_index)
+
+    @staticmethod
+    def _filter_text_blocks(blocks, query):
+        selected = [
+            b for b in blocks
+            if b["confidence"] >= query["min_confidence"]
+            and match_text(
+                b["text"],
+                query["text"],
+                mode=query["mode"],
+                case_sensitive=query["case_sensitive"],
+                fuzzy_threshold=query["fuzzy_threshold"],
+            ) is not None
+        ]
+        ordered = sort_text_blocks(selected)
+        idx = query["match_index"]
+        if idx is not None:
+            return [ordered[idx - 1]] if idx <= len(ordered) else []
+        return ordered
+
+    def ocr_v2(self, image=None, region=None, model_id=None, export=None):
+        return self.ocr(image, region, model_id, export, kind="ocr")
+
+    def find_text_v2(self, text, match_mode=None, region=None, options=None, extra_options=None):
+        query = self.parse_text_query(text, match_mode, options, extra_options)
+        return self.ocr(None, region, kind="find_text",
+                        select_blocks=lambda blocks: self._filter_text_blocks(blocks, query))
+
+    def poll_text(self, mode, text, match_mode=None, timeout=None, interval=None, region=None, options=None):
+        from . import number
+        timeout = number(timeout, "timeout", minimum=0, default=30)
+        if interval is not None:
+            interval = number(interval, "interval", minimum=0)
+        query = self.parse_text_query(text, match_mode, options)
+        model_id = self.root.settings.get("recognition", {}).get("ocr_model_id")
+        if model_id is not None and (not isinstance(model_id, str) or not model_id):
+            fail("model_id", "OCR 模型 ID 无效")
+        kind = "wait_for_text" if mode == "appear" else "wait_until_text_disappear"
+        start = self.root.active_time()
+        attempts = 0
+        while True:
+            self.root.gate.checkpoint()
+            generation = self.root.pause_generation
+            round_started = time.monotonic()
+            try:
+                with self.frame(region) as frame:
+                    blocks = self.infer("recognize_text", frame.image_ref.image_id, model_id=model_id)["blocks"]
+                    selected = self._filter_text_blocks(blocks, query)
+                    row = provider_view(
+                        "find_text",
+                        {"blocks": selected},
+                        round((time.monotonic() - round_started) * 1000),
+                        frame.space,
+                        frame.origin.x,
+                        frame.origin.y,
+                        frame.geometry_revision,
+                        frame_id=frame.frame_id,
+                    )
+                self.root.gate.checkpoint()
+                if generation != self.root.pause_generation:
+                    continue
+            except Resample:
+                continue
+            except Exception as exc:
+                if getattr(exc, "code", None) != "WINDOW_UNAVAILABLE":
+                    raise
+                self.root.suspend_window()
+                continue
+            attempts += 1
+            elapsed = self.root.active_time() - start
+            met = row["found"] if mode == "appear" else not row["found"]
+            if getattr(self.root, "trace_stage2", False):
+                self.root.trace("poll", frame_id=frame.frame_id, mode=mode, attempt=attempts, met=met)
+            if met or timeout and elapsed >= timeout:
+                return validate(dict(
+                    row,
+                    sample_elapsed_ms=row["elapsed_ms"],
+                    kind=kind,
+                    elapsed_ms=round(elapsed * 1000),
+                    attempts=attempts,
+                    condition_met=met,
+                    status="completed" if met else "timeout",
+                ))
+            delay = interval if interval is not None else 1 / self.root.frequency
+            self.root.wait(min(delay, timeout - elapsed) if timeout else delay)
+
+    def ocr(self, image=None, region=None, model_id=None, export=None, *, kind=None, select=None, select_blocks=None):
         started = time.monotonic()
         if export is not None and not isinstance(export, bool):
             fail("export", "OCR 导出选项必须为布尔值")
@@ -291,7 +441,12 @@ class ScreenApi:
                 source = {"frame_id": meta.frame_id} if meta else {}
                 if image:
                     source["image_id"] = image["image_id"]
-                selected = [b for b in blocks if select(b)] if select else blocks
+                if select_blocks is not None:
+                    selected = select_blocks(blocks)
+                elif select is not None:
+                    selected = [b for b in blocks if select(b)]
+                else:
+                    selected = blocks
                 result = provider_view(kind, {"blocks": selected}, round((time.monotonic() - started) * 1000),
                                        space, x, y, revision, **source)
             if authorized and (export is True or kind is None and export is not False):

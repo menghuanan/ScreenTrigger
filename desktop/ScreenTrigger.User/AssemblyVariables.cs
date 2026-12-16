@@ -9,9 +9,11 @@ public sealed partial class AssemblyView
     private async Task ConfigureVariable(string category, int index = -1)
     {
         var prior = index < 0 ? null : steps[index].Variable;
-        var scope = VariableStep.Validate(index < 0 ? steps : steps.Take(index));
+        var insertPlan = index < 0 ? ResolveInsertion() : default;
+        int scopeIndex = index >= 0 ? index : insertPlan.At;
+        var scopeTypes = FlowValidator.CollectVisibleVariables(steps, scopeIndex);
         string suggested = "result";
-        for (int n = 2; scope.ContainsKey(suggested); ++n) suggested = $"result{n}";
+        for (int n = 2; scopeTypes.ContainsKey(suggested); ++n) suggested = $"result{n}";
         var panel = new StackPanel { Spacing = 8, MinWidth = 320 };
         ComboBox Choice(string title, IEnumerable<string> options, string? value = null)
         {
@@ -36,7 +38,7 @@ public sealed partial class AssemblyView
         var name = Entry("Lua 标识符", prior?.Name ?? suggested, "VariableName");
         var assign = new CheckBox { Content = "给已有变量赋值", IsChecked = prior?.Assign ?? false, IsEnabled = prior == null };
         panel.Children.Add(assign);
-        var names = scope.Keys.ToList();
+        var names = scopeTypes.Keys.ToList();
         var reference = Choice("可见变量", names.Prepend("选择变量…"));
         var path = Choice("字段", VariableStep.Paths.Prepend("完整结果"), prior?.Field is { Length: >0 } key
             && VariableStep.Paths.Contains(key) ? key : null);
@@ -77,7 +79,7 @@ public sealed partial class AssemblyView
                 _ => "值" };
             help.Text = step.Query
                 ? "found 表示命中，count 为返回数。等待看 condition_met，输入看 dispatch.dispatched。读文字不会导出 TXT。"
-                : "只引用上方已赋值的变量。缺值为 json_null，可用“是缺值”判断。比较不会自动转换类型。";
+                : "只引用当前可见作用域上方已赋值的变量。缺值为 json_null，可用“是缺值”判断。比较不会自动转换类型。";
             if (op == "截图") help.Text = "截图只在本次执行有效。使用后可在 Lua 中调用 release_image(变量.data.image)。";
             if (step.Assign) help.Text += "\n可见变量中选择赋值目标。";
         }
@@ -107,26 +109,34 @@ public sealed partial class AssemblyView
             Content = new ScrollViewer { Content = panel, MaxHeight = 490 },
             PrimaryButtonText = prior == null ? "添加步骤" : "应用", CloseButtonText = "取消" };
         List<ScriptStep>? updated = null;
+        string? nextTrailing = null;
+        int insertedAt = -1;
         dialog.PrimaryButtonClick += (_, args) => {
             try
             {
                 var spec = Spec();
                 var copy = steps.ToList();
-                if (prior == null) copy.Add(spec.Row());
+                string candTrailing = trailing;
+                if (prior == null)
+                {
+                    var newRow = spec.Row() with { Depth = insertPlan.Depth };
+                    insertedAt = InsertIntoList(copy, ref candTrailing, insertPlan, (ScriptStep[])[newRow]);
+                    FlowValidator.Reconcile(copy);
+                }
                 else
                 {
                     copy[index] = spec.Row(steps[index]);
                     if (!prior.Assign && spec.Name != prior.Name)
                         VariableStep.Rename(copy, prior.Name, spec.Name);
+                    FlowValidator.Reconcile(copy);
                 }
-                VariableStep.Validate(copy);
+                FlowValidator.ValidateAll(copy, Scripts());
                 updated = copy;
+                nextTrailing = candTrailing;
             }
             catch (FormatException ex) { args.Cancel = true; error.Text = ex.Message; }
         };
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary || updated == null) return;
-        if (prior == null) Insert(updated[^1]);
-        else { steps = updated; Commit(index); }
-        Steps.Focus(FocusState.Programmatic);
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary || updated == null || nextTrailing == null) return;
+        Commit(updated, nextTrailing, prior == null ? insertedAt : index);
     }
 }

@@ -1,5 +1,6 @@
 """Synthetic files only. No driver, desktop, application or real acceptance ledger."""
 from contextlib import redirect_stderr, redirect_stdout
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -25,6 +26,27 @@ def fixture(folder, name):
     if name in delivery.UI:
         save(folder / "window/ui_remediation_receipt.json",
              dict(scenario=name, status="COMPLETED", steps=[dict(detail="模拟观察")], unobserved=[]))
+        if name == "flow-ui":
+            navigation = {
+                phase: dict(row=row, matched=True, foreground=True, owned=True, in_list=True,
+                            chain=["ControlType.List/AssemblySteps"], collapsed=phase == "collapse",
+                            loop=phase != "home", marker=phase == "home")
+                for phase, row in (("collapse", 15), ("expand", 15), ("duplicate", 22), ("home", 1))
+            }
+            hashes = {}
+            for source in ("saved", "control", "region"):
+                (folder / f"window/{source}.lua").write_bytes(source.encode())
+                hashes[source] = hashlib.sha256(source.encode()).hexdigest()
+            saved = dict(script_id="saved", revision=2, sha256=hashes["saved"])
+            save(folder / "window/ui_remediation_receipt.json", dict(scenario=name, status="COMPLETED",
+                 assembly_navigation=navigation, checks={"flow-ui-16-cards": saved}))
+            runs = {}
+            for run in ("high", "low", "fault", "miss", "debug", "assert", "region", "control"):
+                source = run if run in ("control", "region") else "saved"
+                runs[run] = dict(status="PASS", execution_id=run, script_id=source, sha256=hashes[source])
+            card = dict(status="PASS", generated=[1], returned=[2], reopened=[3], executions=list(runs))
+            save(folder / "window/flow-execution.json", dict(status="PASS", runs=runs,
+                 sha256=hashes["saved"], stale_save="CONFLICT", cards={f"TASK-{i:03}": card for i in range(68, 84)}))
         (folder / "window/final.png").write_bytes(b"fixture")
     elif name == "portable-shell":
         save(folder / "media.json", dict(files=1234))
@@ -68,6 +90,52 @@ def fixture(folder, name):
             save(folder / part / "metrics.json", dict(scores=dict(zh=dict(cer=.01, cer_pass=True, over_5s=0, latency_ms={"95": 80}))))
     elif name == "reuse":
         save(folder / "reuse/observations.json", dict(allocation=dict(reused=True), stale_error="WINDOW_NOT_FOUND"))
+    elif name in ("stage2-window", "stage2-diagnostic"):
+        steps = {k: {"ok": True} for k in ("main_chain", "miss", "timeout", "cancel", "child_error", "legacy_recording_roundtrip")}
+        scenarios = {k: dict(status="PASS") for k in steps}
+        if name == "stage2-window":
+            path = folder / "stage2-window/readonly.txt"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"fixture")
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            scenarios["timeout"].update(execution_id="timeout", txt=dict(
+                execution_id="timeout", mode="append", authorized=True, exports=0,
+                before_sha256=digest, after_sha256=digest, unchanged=True))
+            ui = folder / "window"
+            ui.mkdir(exist_ok=True)
+            checks = {}
+            original = b"wait(0.05)\r\nclick_anchor()\r\n"
+            (ui / "recording.lua").write_bytes(original)
+            for part, source in (("child", b"return true"), ("parent", b'call_script("child", {})'),
+                                 ("legacy", "-- 手改无关行\r\nwait(0.06)\r\nclick_anchor()\r\n".encode())):
+                case = "legacy_recording_roundtrip" if part == "legacy" else "main_chain"
+                for file in (ui / f"{part}.lua", ui / f"{part}-saved.lua", path.parent / f"{case}-{part}.lua"):
+                    file.write_bytes(source)
+                (ui / f"{part}.draft.lua").write_bytes(b"draft")
+                sha = hashlib.sha256(source).hexdigest()
+                rev = 2 if part == "legacy" else 1
+                checks[part] = dict(script_id=part, revision=rev, sha256=sha, reopened=True)
+                scenarios[case].setdefault("sources", {})[part] = dict(id=part, revision=rev, source_sha256=sha)
+                scenarios[case]["execution_id"] = case
+            legacy = scenarios["legacy_recording_roundtrip"]
+            legacy["sources"]["recording"] = dict(id="legacy", revision=1, source_sha256=hashlib.sha256(original).hexdigest())
+            legacy["observed"] = dict(calls=[["legacy"]])
+            save(ui / "ui_remediation_receipt.json", dict(scenario="stage2-sources", status="COMPLETED",
+                                                          app_exit_code=0, unobserved=[], checks=checks))
+        edges = [["down", 17], ["down", 16], ["down", 83], ["up", 83], ["up", 16], ["up", 17]]
+        scenarios["main_chain"].update(
+            click_check=dict(status="PASS", inside=True, action_id="mock-click", screen_received=[20, 30]),
+            shortcut_before_execution=dict(status="available", released=True),
+            key_check=dict(status="PASS", action_id="mock-key", received=edges, queued=edges),
+            source_kind="assembly" if name == "stage2-window" else "handwritten",
+            observed=dict(action_ids=["mock-click", "mock-key"], calls=[["parent"], ["parent", "child"]]),
+            window=dict(first=dict(keys=edges[:2]), keys=edges, settled=True, overflow=False,
+                        snapshot=dict(held=[]), receiver=dict(queued_held=[]),
+                        queue=[dict(direction=d, vk=k) for d, k in edges]))
+        save(folder / "stage2-window/stage2_window_report.json",
+             dict(status="PASS", held_key_cancel=dict(status="PASS"), scenarios=scenarios,
+                  cleanup=dict(host_closed=True, worker_exit=0, cursor=True, foreground=True),
+                  shortcut_before_host=dict(status="available", released=True)))
     else:
         raise AssertionError(name)
     (folder / "commands.log").write_text(log, encoding="utf8")
@@ -141,6 +209,202 @@ class ReceiptTests(unittest.TestCase):
                 self.finish(report, row)
                 self.assertEqual(row["status"], "DONE", row)
                 self.assertNotEqual(row["actual"], "ok")
+
+    def test_flow_navigation_cannot_be_replaced_by_execution_success(self):
+        folder = self.base / "flow-ui"
+        fixture(folder, "flow-ui")
+        path = folder / "window/ui_remediation_receipt.json"
+        original = path.read_text(encoding="utf-8-sig")
+        for phase, update, expected in (
+            ("duplicate", {}, "PARTIAL"), ("duplicate", {"row": 15}, "FAILED"),
+            ("expand", {"collapsed": True}, "FAILED"), ("home", {"row": 22}, "FAILED"),
+            ("home", {"marker": False}, "FAILED"), ("duplicate", {"in_list": False}, "FAILED"),
+            ("duplicate", {"foreground": False}, "FAILED"), ("collapse", {"owned": False}, "FAILED"),
+            ("duplicate", {"chain": ["ControlType.List/Other"]}, "FAILED")
+        ):
+            with self.subTest(phase=phase, update=update):
+                data = json.loads(original)
+                if update:
+                    data["assembly_navigation"][phase].update(update)
+                else:
+                    del data["assembly_navigation"][phase]
+                save(path, data)
+                report = self.plan(["flow-ui"])
+                row = report["jobs"][0]
+                self.finish(report, row)
+                self.assertEqual(row["status"], expected, row)
+
+    def test_flow_execution_source_and_missing_control(self):
+        folder = self.base / "flow-ui"
+        fixture(folder, "flow-ui")
+        path = folder / "window/flow-execution.json"
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        for run, key, value, status in (("control", "execution_id", None, "PARTIAL"),
+                                         ("control", "script_id", "saved", "FAILED"),
+                                         ("debug", "sha256", "wrong", "FAILED")):
+            with self.subTest(run=run, key=key):
+                original = data["runs"][run][key]
+                data["runs"][run][key] = value
+                save(path, data)
+                data["runs"][run][key] = original
+                report = self.plan(["flow-ui"])
+                self.finish(report, report["jobs"][0])
+                self.assertEqual(report["jobs"][0]["status"], status)
+
+    def test_window_binds_winui_revisions_and_calls(self):
+        report = self.plan(["stage2-window"])
+        row, = report["jobs"]
+        folder = self.base / row["name"]
+        fixture(folder, row["name"])
+        path = folder / "stage2-window/stage2_window_report.json"
+        data = json.loads(path.read_text("utf-8-sig"))
+        main = data["scenarios"]["main_chain"]
+        legacy = data["scenarios"]["legacy_recording_roundtrip"]["sources"]
+        self.finish(report, row)
+        self.assertEqual(row["status"], "DONE")
+        for parent, key, value in ((main["sources"]["parent"], "revision", 2),
+                                   (main["sources"]["child"], "id", "other"),
+                                   (main["observed"], "calls", [["parent"]]),
+                                   (legacy["recording"], "id", "other")):
+            with self.subTest(key=key):
+                old, parent[key] = parent[key], value
+                save(path, data)
+                self.finish(report, row)
+                self.assertEqual(row["status"], "FAILED")
+                parent[key] = old
+        save(path, data)
+        (folder / "window/child-saved.lua").write_bytes(b"modified")
+        self.finish(report, row)
+        self.assertEqual(row["status"], "FAILED")
+        (folder / "window/ui_remediation_receipt.json").unlink()
+        self.finish(report, row)
+        self.assertEqual(row["status"], "MISSING")
+
+    def test_diagnostic_failure_blocks_second_input(self):
+        items = ["stage2-window", "stage2-diagnostic"]
+        self.assertEqual(delivery.select(items), items[::-1])
+        seed, ui, run = delivery.commands("stage2-window", self.base, self.root)
+        self.assertEqual(seed[-1], "stage2-sources")
+        self.assertEqual(seed[-2], ui[ui.index("-Seed") + 1])
+        self.assertEqual(seed[-2], run[run.index("--seed") + 1])
+        self.assertEqual(ui[ui.index("-Contract") + 1], delivery.CONTRACT)
+        with patch.object(delivery, "ROOT", self.root), redirect_stdout(io.StringIO()):
+            batch = delivery.Batch(items)
+            with patch.object(batch, "execute", side_effect=delivery.Blocked("mock")) as run:
+                self.assertEqual(batch.run(delivery.select(items)), 1)
+            run.assert_called_once_with("stage2-diagnostic")
+            self.assertEqual([r["status"] for r in batch.report["jobs"]], ["BLOCKED", "BLOCKED"])
+
+    def test_only_pre_host_conflict_allows_independent_window(self):
+        key = "stage2-diagnostic/stage2-window/stage2_window_report.json"
+        path = self.base / key
+        row = dict(status="BLOCKED", exit_code=2, evidence={})
+        main = dict(status="BLOCKED", step="before host", reason="1409")
+        probe = dict(status="occupied", winerror=1409)
+        report = dict(status="BLOCKED", diagnostic=True, environment={}, cleanup=dict(not_started=True),
+                      scenarios=dict(main_chain=main), shortcut_before_host=probe)
+
+        def collect():
+            save(path, report)
+            row["evidence"][key] = hashlib.sha256(path.read_bytes()).hexdigest()
+            return delivery.independent_window_input(self.base, row)
+
+        sha = collect()
+        self.assertEqual(sha, row["evidence"][key])
+        seed, ui, run = delivery.commands("stage2-window", self.base, self.root, blocked_diagnostic=sha)
+        self.assertEqual(run[-2:], ["--blocked-diagnostic-sha256", sha])
+        self.assertNotIn("--diagnostic", run)
+        path.write_bytes(b"changed")
+        self.assertIsNone(delivery.independent_window_input(self.base, row))
+        for obj, field, value in ((row, "exit_code", 1), (row, "status", "FAILED"),
+                                  (report, "cleanup", {}), (report, "diagnostic", False),
+                                  (probe, "status", "unknown"), (probe, "winerror", 5),
+                                  (main, "step", "shortcut preflight"), (main, "execution_id", "ran"),
+                                  (report, "hwnd", 123), (main, "window", {"clicks": [[1, 2]]})):
+            with self.subTest(field=field):
+                old = obj.copy()
+                obj[field] = value
+                self.assertIsNone(collect())
+                obj.clear()
+                obj.update(old)
+
+    def test_conflict_continues_with_same_batch_evidence_only(self):
+        items = ["stage2-diagnostic", "stage2-window"]
+        key = "stage2-diagnostic/stage2-window/stage2_window_report.json"
+
+        def simulate(name, *, blocked_diagnostic=None):
+            if name == "stage2-diagnostic":
+                save(batch.out / key, dict(
+                    status="BLOCKED", diagnostic=True, cleanup=dict(not_started=True), environment={},
+                    scenarios=dict(main_chain=dict(status="BLOCKED", reason="1409", step="before host")),
+                    shortcut_before_host=dict(status="occupied", winerror=1409)))
+                (batch.out / name / "commands.log").write_text("exit=2", encoding="utf-8")
+                raise delivery.subprocess.CalledProcessError(2, ["mock"])
+            self.assertEqual(blocked_diagnostic, hashlib.sha256((batch.out / key).read_bytes()).hexdigest())
+            raise delivery.Blocked("mock independent stage")
+
+        with patch.object(delivery, "ROOT", self.root), redirect_stdout(io.StringIO()):
+            batch = delivery.Batch(items)
+            with patch.object(batch, "execute", side_effect=simulate) as run:
+                self.assertEqual(batch.run(delivery.select(items)), 1)
+            self.assertEqual(run.call_count, 2)
+            self.assertIn("mock independent stage", batch.report["jobs"][1]["actual"])
+
+    def test_independent_click_never_passes_the_main_chain(self):
+        folder = self.base / "stage2-window"
+        fixture(folder, "stage2-window")
+        path = folder / "stage2-window/stage2_window_report.json"
+        data = json.loads(path.read_text("utf-8-sig"))
+        data.update(status="BLOCKED", shortcut_before_host=dict(status="occupied", winerror=1409),
+                    held_key_cancel=dict(status="BLOCKED"))
+        cases = data["scenarios"]
+        prior = cases["main_chain"]
+        cases["main_chain"] = dict(status="BLOCKED", reason="1409", step="before host")
+        child = cases["child_click"] = dict(status="PASS", source_kind="assembly", execution_id="child-run",
+            sources={"child": prior["sources"]["child"]}, key_check={"status": "PASS"},
+            observed=dict(calls=[["child"]], action_ids=["mock-click"], clicks=1, button_ups=1,
+                          samples=2, releases=2, key_edges=0),
+            click_check=dict(prior["click_check"], target=[20, 30]))
+        (path.parent / "child_click-child.lua").write_bytes((folder / "window/child-saved.lua").read_bytes())
+        report = self.plan(["stage2-window"])
+        row, = report["jobs"]
+        save(path, data)
+        self.finish(report, row, "FAILED", "exit 1", 1)
+        self.assertEqual(row["status"], "BLOCKED")
+        self.assertIn("独立子脚本单击 PASS", row["actual"])
+        self.assertIn("5/5", row["actual"])
+        for obj, field, value in ((data, "status", "PASS"), (cases["main_chain"], "execution_id", "unsafe"),
+                                  (child["observed"], "key_edges", 1), (child["observed"], "clicks", 2),
+                                  (child["click_check"], "target", [20, 31]), (child, "status", "FAIL"),
+                                  (child["sources"]["child"], "revision", 2)):
+            with self.subTest(field=field):
+                old = obj.copy()
+                obj[field] = value
+                save(path, data)
+                self.finish(report, row, "FAILED", "exit 1", 1)
+                self.assertEqual(row["status"], "FAILED")
+                obj.clear()
+                obj.update(old)
+
+    def test_txt_mismatch_remains_a_failure_with_blocked_main(self):
+        folder = self.base / "stage2-window"
+        fixture(folder, "stage2-window")
+        path = folder / "stage2-window/stage2_window_report.json"
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        data["scenarios"]["timeout"]["txt"]["authorized"] = False
+        save(path, data)
+        report = self.plan(["stage2-window"])
+        row = report["jobs"][0]
+        self.finish(report, row)
+        self.assertEqual(row["status"], "PARTIAL")
+        data["scenarios"]["timeout"]["txt"]["authorized"] = True
+        data["scenarios"]["main_chain"] = dict(status="BLOCKED")
+        data["status"] = "BLOCKED"
+        save(path, data)
+        (path.parent / "readonly.txt").write_bytes(b"changed")
+        self.finish(report, row, "FAILED", "exit 1", 1)
+        self.assertEqual(row["status"], "FAILED")
+        self.assertIn("TXT", row["actual"])
 
     def test_one_file_roundtrip_and_missing_or_changed_originals(self):
         report = self.plan(["055"])
@@ -279,6 +543,99 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(len(report["jobs"]), len(rows))
         self.assertEqual(rows["execution"]["cards"], ["051", "053"])
         self.assertEqual(self.plan(["properties"])["jobs"][0]["cards"], ["055"])
+
+    def test_stage2_diagnostic_requires_all_edges(self):
+        report = self.plan(["stage2-diagnostic"])
+        row, = report["jobs"]
+        self.assertEqual(row["cards"], ["078", "080"])
+        self.assertEqual(row["tests"], ["TEST-028", "TEST-029"])
+        folder = self.base / row["name"]
+        fixture(folder, row["name"])
+        self.finish(report, row)
+        self.assertEqual(row["status"], "DONE")
+        path = folder / "stage2-window/stage2_window_report.json"
+        data = json.loads(path.read_text("utf-8-sig"))
+        scenario = data["scenarios"]["main_chain"]
+        window = scenario["window"]
+        for parent, key, value in (
+                (scenario, "source_kind", "assembly"), (window, "overflow", True), (window["snapshot"], "held", [17]),
+                (window["receiver"], "queued_held", [83]), (window["first"], "keys", [["up", 83]]),
+                (scenario["observed"], "action_ids", ["other", "mock-key"]),
+                (data["cleanup"], "cursor", False), (data["shortcut_before_host"], "released", False)):
+            with self.subTest(key=key):
+                old, parent[key] = parent[key], value
+                save(path, data)
+                self.finish(report, row)
+                self.assertEqual(row["status"], "PARTIAL")
+                parent[key] = old
+        queue = scenario["window"]["queue"]
+        scenario["window"]["queue"] = queue[:2] + queue[3:]
+        save(path, data)
+        self.finish(report, row)
+        self.assertEqual(row["status"], "PARTIAL")
+        scenario["window"]["queue"] = queue
+        scenario["window"]["keys"] = scenario["window"]["first"]["keys"]
+        save(path, data)
+        self.finish(report, row)
+        self.assertEqual(row["status"], "PARTIAL")
+        scenario.update(status="FAIL", step="window key edges")
+        save(path, data)
+        self.finish(report, row, "FAILED", "exit 1", 1)
+        self.assertEqual(row["status"], "FAILED")
+        self.assertIn("末读 2/6", row["actual"])
+        scenario["window"]["keys"] = [*scenario["window"]["first"]["keys"], ["up", 83], ["up", 16], ["up", 17]]
+        save(path, data)
+        self.finish(report, row, "FAILED", "exit 1", 1)
+        self.assertEqual(row["status"], "FAILED")
+        self.assertIn("缺 S↓", row["actual"])
+        self.assertIn("队列与窗口过程键序不同", row["actual"])
+        scenario["window"]["queue"] = queue[:2] + queue[3:]
+        save(path, data)
+        self.finish(report, row, "FAILED", "exit 1", 1)
+        self.assertIn("出队时键序已不完整", row["actual"])
+        save(path, dict(status="BLOCKED", shortcut_before_host=dict(status="occupied", winerror=1409),
+                        scenarios=dict(main_chain=dict(status="BLOCKED", reason="未启动主链"))))
+        self.finish(report, row, "FAILED", "exit 2", 2)
+        self.assertEqual(row["status"], "BLOCKED")
+        self.assertIn("宿主启动前 已占用", row["actual"])
+        data.update(status="BLOCKED", scenarios={"main_chain": dict(
+            status="BLOCKED", reason="Ctrl+Shift+S 已被注册，未启动主链",
+            shortcut_before_execution=dict(status="occupied", winerror=1409))})
+        save(path, data)
+        self.finish(report, row, "FAILED", "exit 1", 1)
+        self.assertEqual(row["status"], "BLOCKED")
+        self.assertIn("1409", row["actual"])
+
+    def test_stage2_selection_modules_and_stage2_window_observations(self):
+        self.assertEqual(delivery.select(["stage2"]), ["engine", "assembly", "flow-ui", "stage2-window"])
+        self.assertEqual(delivery.select(["080"]), ["engine", "assembly", "flow-ui", "stage2-window"])
+        cmds = list(delivery.commands("engine", self.base / "engine", self.base / "work", items=["stage2", "076", "080"]))
+        modules = cmds[0][4:]
+        self.assertIn("backend.tests.test_flow_phase2", modules)
+        self.assertEqual(len(modules), len(set(modules)))
+        core = self.plan(["stage2-core"])
+        self.assertEqual([r["name"] for r in core["jobs"]], ["engine", "assembly"])
+        self.assertTrue(all(not delivery.JOBS[r["name"]].desktop for r in core["jobs"]))
+        for row in core["jobs"]:
+            self.assertEqual(row["cards"], [f"{n:03}" for n in range(68, 84)])
+        self.assertEqual(list(delivery.commands("engine", self.base / "engine", self.base / "work",
+                                                items=["stage2-core"])), cmds)
+        report = self.plan(["080"])
+        for row in report["jobs"]:
+            self.assertEqual(row["cards"], ["080"])
+            self.assertEqual(row["tests"], ["TEST-028", "TEST-029"])
+        stage2_report = self.plan(["stage2"])
+        stage2_rows = {r["name"]: r for r in stage2_report["jobs"]}
+        for row in stage2_rows.values():
+            fixture(self.base / row["name"], row["name"])
+        save(self.base / "stage2-window/stage2-window/stage2_window_report.json",
+             dict(status="FAIL", error="timeout", scenarios=dict(main_chain=dict(status="NOT_RUN"))))
+        self.finish(stage2_report, stage2_rows["stage2-window"])
+        self.assertEqual(stage2_rows["stage2-window"]["status"], "FAILED")
+        save(self.base / "stage2-window/stage2-window/stage2_window_report.json",
+             dict(status="PARTIAL", scenarios=dict(main_chain=dict(status="NOT_RUN"))))
+        self.finish(stage2_report, stage2_rows["stage2-window"])
+        self.assertEqual(stage2_rows["stage2-window"]["status"], "PARTIAL")
 
 
 if __name__ == "__main__":

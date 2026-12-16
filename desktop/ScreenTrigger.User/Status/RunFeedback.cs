@@ -17,7 +17,22 @@ internal static class RunFeedback
         return $"命中 #{result.GetProperty("sample_no")} · ({rect.GetProperty("x")}, {rect.GetProperty("y")}) · {rect.GetProperty("width")} × {rect.GetProperty("height")}";
     }
 
-    internal static string State(JsonElement state)
+    internal static string FormatErrorTrace(string? scriptId, int? line, IReadOnlyList<string>? callStack, Func<string, string?>? scriptName = null)
+    {
+        List<string> parts = [];
+        string Label(string id) => scriptName?.Invoke(id) ?? id;
+        if (!string.IsNullOrEmpty(scriptId) || line.HasValue)
+        {
+            string loc = !string.IsNullOrEmpty(scriptId) ? $"脚本 {Label(scriptId)}" : "脚本";
+            if (line.HasValue) loc += $" 第 {line.Value} 行";
+            parts.Add(loc);
+        }
+        if (callStack is { Count: > 0 })
+            parts.Add("调用链: " + string.Join(" → ", callStack.Select(Label)));
+        return string.Join(" · ", parts);
+    }
+
+    internal static string State(JsonElement state, Func<string, string?>? scriptName = null)
     {
         string kind = state.GetProperty("kind").GetString() == "monitor" ? "监控" : "脚本";
         string text = kind + " · " + Name(state.GetProperty("status").GetString());
@@ -38,8 +53,17 @@ internal static class RunFeedback
         if (error.ValueKind == JsonValueKind.Object)
         {
             text += $" · {error.GetProperty("code")} · {error.GetProperty("message")}";
-            if (error.TryGetProperty("details", out var details) && details.ValueKind == JsonValueKind.Object && details.EnumerateObject().Any())
-                text += $" · {details}";
+            if (error.TryGetProperty("details", out var details) && details.ValueKind == JsonValueKind.Object)
+            {
+                string? sid = details.TryGetProperty("script_id", out var es) && es.ValueKind == JsonValueKind.String ? es.GetString() : null;
+                int? lineNo = details.TryGetProperty("line", out var el) && el.ValueKind == JsonValueKind.Number ? el.GetInt32() : null;
+                string[]? stack = details.TryGetProperty("call_stack", out var cs) && cs.ValueKind == JsonValueKind.Array
+                    ? cs.EnumerateArray().Select(x => x.GetString() ?? "").Where(x => x.Length > 0).ToArray()
+                    : null;
+                string trace = FormatErrorTrace(sid, lineNo, stack, scriptName);
+                if (trace.Length > 0) text += $" · {trace}";
+                else if (details.EnumerateObject().Any()) text += $" · {details}";
+            }
             if (error.GetProperty("code").GetString() == "INPUT_FAILED") text += "。请检查目标窗口后决定是否重新运行。";
         }
         return text;

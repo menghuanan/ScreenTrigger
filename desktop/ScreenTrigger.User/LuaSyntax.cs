@@ -16,9 +16,19 @@ internal sealed class LuaSyntax
     internal static bool Identifier(string name) =>
         Regex.IsMatch(name, @"\A[A-Za-z_][A-Za-z0-9_]*\z", RegexOptions.CultureInvariant)
         && !Keywords.Contains(name) && !name.EndsWith("_v2", StringComparison.Ordinal)
-        && name is not ("_ENV" or "_G" or "args" or "json_null" or "json_array" or "type" or "string" or "table"
-            or "tostring" or "tonumber" or "math" or "log" or "ocr" or "click_target" or "find_target" or "find_text"
-            or "find_color" or "wait" or "type_text" or "click_at" or "move_to" or "release_image" or "call_script");
+        && !name.StartsWith("__st_", StringComparison.Ordinal)
+        && name is not ("_ENV" or "_G" or "args" or "json_null" or "json_array" or "SCRIPT_ID" or "EXECUTION_ID"
+            or "API_VERSION" or "type" or "string" or "table" or "utf8" or "tostring" or "tonumber" or "math"
+            or "assert" or "error" or "ipairs" or "next" or "pairs" or "pcall" or "xpcall" or "select"
+            or "rawget" or "rawset" or "rawequal" or "rawlen" or "print" or "log" or "ocr" or "click_target"
+            or "move_to_target" or "find_target" or "wait_for_target" or "wait_for_any_target"
+            or "wait_for_all_targets" or "wait_until_target_disappear" or "find_text" or "find_color"
+            or "get_pixel_color" or "capture_screen" or "release_image" or "wait" or "wait_random" or "random"
+            or "beep" or "get_time" or "get_screen_size" or "get_mouse_position" or "should_stop"
+            or "stop_script" or "set_recognition_frequency" or "type_text" or "click" or "click_at"
+            or "click_anchor" or "drag" or "drag_anchor" or "scroll" or "scroll_anchor" or "move_to"
+            or "press_key" or "key_down" or "key_up" or "hotkey" or "recorded_keys" or "call_script"
+            or "action_with_policy");
 
     internal string Source { get; }
     internal List<LuaToken> Tokens { get; }

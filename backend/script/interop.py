@@ -179,8 +179,14 @@ class LupaInterop:
         )
         self._make_hook_fn = self._rt.eval(
             "function(check, sentinel)\n"
+            "  local getinfo = debug and debug.getinfo\n"
             "  return function(ev, line)\n"
-            "    if check(ev, line) then error(sentinel, 0) end\n"
+            "    local src = nil\n"
+            "    if ev == 'line' and getinfo then\n"
+            "      local f = getinfo(2, 'S')\n"
+            "      if f then src = f.source end\n"
+            "    end\n"
+            "    if check(ev, line, src) then error(sentinel, 0) end\n"
             "  end\n"
             "end"
         )

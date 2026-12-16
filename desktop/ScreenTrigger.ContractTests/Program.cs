@@ -17,6 +17,8 @@ internal static class Program
 
     public static async Task<int> Main(string[] args)
     {
+        if (args.Length >= 2 && args[0].StartsWith("flow-", StringComparison.Ordinal))
+            return FlowArtifacts.Run(args);
         if (args.Length > 1 && Path.GetFileName(args[0]) == "main.py") return FaultPeer.Run(args);
         if (args.Length != 2 || args[0] is not ("types" or "config" or "protocol" or "faults" or "points" or "updates" or "assembly" or "execution")) return 2;
         output = Path.GetFullPath(args[1]);
@@ -208,6 +210,656 @@ internal static class Program
             Require(afterRemove == surroundingPrefix + "click_at(10, 20, \"left\", 1)" + surroundingSuffix, "Removing policy corrupted surrounding Lua: " + afterRemove);
 
             return Task.FromResult<object?>(new { wrapped.Source, preserved_bytes = true });
+        });
+        await Check("assembly/068-byte-preserving-transaction", () => {
+            const string before = "wait(1); -- eol\r\n\t-- keep\n\treturn true\r\n  ";
+            var rows = ScriptAssembly.Read(before, out var tail);
+            var added = new FlowStep { Kind = FlowKind.Hotkey, Id = "managed", Keys = ["s"] }.Row();
+            ScriptAssembly.InsertSteps(rows, ref tail, 1, 0, [added]);
+            var after = ScriptAssembly.Write(rows, tail);
+            Require(after.Replace(added.Source + "\r\n", "") == before, "插入改变了旧字节");
+            Require(ScriptAssembly.Read(after)[1].Flow?.Id == "managed", "快捷键标识丢失");
+            Require(ScriptAssembly.MergeEditorText(before, "log(1)\r" + before.ReplaceLineEndings("\r")) ==
+                "log(1)\r\n" + before, "Lua 切换破坏原换行");
+            var marker = added.Source.Replace("]] ", "]]");
+            Require(ScriptAssembly.Write(ScriptAssembly.Read(marker, out var t), t) == marker, "标记空格被重写");
+            return Task.FromResult<object?>(new { before, after });
+        });
+        await Check("assembly/068-move-and-rollback", () => {
+            const string block = "for i = 1, 2 do\n  if i == 1 then\n    wait(0.01)\n  end\nend";
+            const string prefix = "-- keep\ncustom_unknown(1)\n";
+            const string tail = "; -- trailing\n  ";
+            string source = prefix + block + "\nwait(0.02)" + tail;
+            var rows = ScriptAssembly.Read(source, out string trailing);
+            var (down, at) = ScriptAssembly.MoveBlock(rows, 1, 1);
+            string moved = ScriptAssembly.Write(down, trailing);
+            Require(at == 2 && moved == prefix + "wait(0.02)\n" + block + tail, "068 split the nested block on move");
+            var (back, original) = ScriptAssembly.MoveBlock(down, at, -1);
+            Require(original == 1 && ScriptAssembly.Write(back, trailing) == source, "068 reverse move changed bytes");
+
+            const string branches = "if true then\n  wait(1)\nelseif false then\n  wait(2)\nelse\n  wait(3)\nend";
+            var arms = ScriptAssembly.Read(branches, out string suffix);
+            FlowValidator.ValidateAll(arms);
+            var rejected = new List<string>();
+            foreach (var (index, direction) in new[] { (1, 1), (3, -1), (3, 1), (5, -1) })
+            {
+                try { ScriptAssembly.MoveBlock(arms, index, direction); }
+                catch (FormatException ex) when (ex.Message.Contains("分支槽位", StringComparison.Ordinal))
+                {
+                    rejected.Add($"{index}/{direction}");
+                    Require(ScriptAssembly.Write(arms, suffix) == branches, "068 rejection changed original");
+                    continue;
+                }
+                throw new InvalidDataException($"068 crossed a branch at {index}/{direction}");
+            }
+            return Task.FromResult<object?>(new { source, moved, rejected, restored = ScriptAssembly.Write(back, trailing) });
+        });
+        await Check("assembly/075-jump-scope", () => {
+            var label = new FlowStep { Kind = FlowKind.Label, Id = "dst", LabelName = "outside" };
+            var jump = new FlowStep { Kind = FlowKind.Goto, Id = "jump", LabelName = "outside", TargetId = label.Id };
+            var rows = new List<ScriptStep> { jump.Row(), label.Row() with { Prefix = "\n" } };
+            string tail = "";
+            ScriptAssembly.InsertSteps(rows, ref tail, 1, 0, [new ScriptStep(null, [], "wait(0.1)")]);
+            FlowValidator.Reconcile(rows);
+            FlowValidator.ValidateAll(rows);
+            Require(rows.Count == 3 && rows[0].Flow?.TargetId == rows[2].Flow?.Id && rows[2].Flow?.Id == "dst",
+                "075 insertion retargeted jump");
+            string crossed = "local function inner()\n  " + jump.Row().Source + "\nend\n" + label.Row().Source;
+            var invalid = ScriptAssembly.Read(crossed);
+            Require(invalid.Count(r => r.Flow?.Kind is FlowKind.Goto or FlowKind.Label) == 2, "075 missing managed nodes");
+            try { FlowValidator.ValidateAll(invalid); }
+            catch (FormatException ex) when (ex.Message.Contains("跨函数边界", StringComparison.Ordinal))
+            {
+                return Task.FromResult<object?>(new { inserted = ScriptAssembly.Write(rows, tail), crossed, rejection = ex.Message });
+            }
+            throw new InvalidDataException("075 allowed jump out of function");
+        });
+        await Check("assembly/068-083-flow-and-blocks", () => {
+            // 068: 2-level nested If inside For, duplicate -> unique IDs, ContinueAnchor remapped, surrounding unknown Lua preserved
+            var outerFor = new FlowStep { Kind = FlowKind.For, Id = "for1", LoopId = "for1", CountMode = "literal", CountLiteral = "2", IndexVar = "i" };
+            var innerIf = new FlowStep { Kind = FlowKind.If, Id = "if1", Condition = new ConditionExpr("and", [new ConditionClause("等于", "i", "数值", "1")]) };
+            var contStep = new FlowStep { Kind = FlowKind.Continue, Id = "cont1", LoopId = "for1" };
+            var endLine = new ScriptStep(null, [], "end") { Label = "结束", Boundary = true, Prefix = "\n" };
+            var initialSteps = new List<ScriptStep>
+            {
+                new(null, [], "custom_unknown('preserve', 1)") { Label = "Lua 代码", Prefix = "-- keep comment\r\n" },
+                outerFor.Row() with { Prefix = "\n", Depth = 0 },
+                innerIf.Row() with { Prefix = "\n  ", Depth = 1 },
+                contStep.Row() with { Prefix = "\n    ", Depth = 2 },
+                endLine with { Depth = 1, Prefix = "\n  " },
+                endLine with { Depth = 0, Prefix = "\n" }
+            };
+            FlowValidator.Reconcile(initialSteps);
+            FlowValidator.ValidateAll(initialSteps);
+            string builtSrc = ScriptAssembly.Write(initialSteps, "; -- trailing untouched\r\n");
+            var parsed = ScriptAssembly.Read(builtSrc, out string parsedTail);
+            Require(ScriptAssembly.Write(parsed, parsedTail) == builtSrc && builtSrc.StartsWith("-- keep comment\r\ncustom_unknown('preserve', 1)", StringComparison.Ordinal), "068 prefix roundtrip");
+
+            var (fStart, fEnd) = ScriptAssembly.BlockSpan(parsed, 1);
+            var duped = ScriptAssembly.DuplicateBlock(parsed, fStart, fEnd);
+            var forIds = duped.Where(s => s.Flow?.Kind == FlowKind.For).Select(s => s.Flow!.LoopId).ToArray();
+            var anchorIds = duped.Where(s => s.Flow?.Kind == FlowKind.ContinueAnchor).Select(s => s.Flow!.LoopId).ToArray();
+            Require(forIds.Length == 2 && forIds[0] != forIds[1] && anchorIds.Distinct().Count() == 2 && anchorIds[0] == forIds[0] && anchorIds[1] == forIds[1], "068/073 duplicated loop/continue IDs collided");
+
+            var lineMap = FlowValidator.BuildLineMap(duped);
+            Require(lineMap.Count == duped.Count && lineMap[1].StartLine >= 2, "068 LineMap failed");
+
+            // 068 & 072: moving Break outside loop throws & preserves steps
+            var forBrk = new List<ScriptStep>
+            {
+                new FlowStep { Kind = FlowKind.For, Id = "fb1", LoopId = "fb1", CountMode = "literal", CountLiteral = "3" }.Row() with { Depth = 0 },
+                new FlowStep { Kind = FlowKind.Break, Id = "bk1" }.Row() with { Prefix = "\n  ", Depth = 1 },
+                new(null, [], "end") { Boundary = true, Prefix = "\n", Depth = 0 }
+            };
+            bool rejected = false;
+            try { ScriptAssembly.MoveBlock(forBrk, 1, -1); } catch (FormatException) { rejected = true; }
+            Require(rejected, "072 allowed moving break outside loop");
+
+            // 070: Negative For count rejected
+            bool negForRejected = false;
+            try { new FlowStep { Kind = FlowKind.For, Id = "neg", LoopId = "neg", CountMode = "literal", CountLiteral = "-2" }.RenderBody(); }
+            catch (FormatException) { negForRejected = true; }
+            Require(negForRejected, "070 accepted negative loop count");
+
+            // 073: Repeat forward local before continue rejected
+            var repBad = new List<ScriptStep>
+            {
+                new FlowStep { Kind = FlowKind.Repeat, Id = "rp1", LoopId = "rp1" }.Row() with { Depth = 0 },
+                new FlowStep { Kind = FlowKind.Continue, Id = "c_bad", LoopId = "rp1" }.Row() with { Prefix = "\n  ", Depth = 1 },
+                new VariableStep("x", "X", "数值", "1").Row() with { Prefix = "\n  ", Depth = 1 },
+                new FlowStep { Kind = FlowKind.ContinueAnchor, Id = "ca1", LoopId = "rp1" }.Row() with { Prefix = "\n  ", Depth = 1 },
+                new FlowStep { Kind = FlowKind.RepeatUntil, Id = "ru1", PairId = "rp1", LoopId = "rp1", Condition = new ConditionExpr("and", [new ConditionClause("等于", "x", "数值", "1")]) }.Row() with { Prefix = "\n", Depth = 0 }
+            };
+            bool badLocalJumpRejected = false;
+            try { FlowValidator.ValidateAll(repBad); } catch (FormatException) { badLocalJumpRejected = true; }
+            Require(badLocalJumpRejected, "073 allowed forward jump over local before repeat until");
+
+            // 075: Label/Goto rename sync, delete protection, forward-into-block rejection & duplicate remapping
+            var lbl = new FlowStep { Kind = FlowKind.Label, Id = "lbl_stable", LabelName = "step_a" };
+            var gt = new FlowStep { Kind = FlowKind.Goto, Id = "gt_stable", TargetId = "lbl_stable", LabelName = "step_a" };
+            var lblSteps = new List<ScriptStep>
+            {
+                lbl.Row() with { Depth = 0 },
+                new ScriptStep(null, [], "wait(0.05)") { Prefix = "\n", Depth = 0 },
+                gt.Row() with { Prefix = "\n", Depth = 0 }
+            };
+            lblSteps[0] = (lbl with { LabelName = "step_renamed" }).Row(lblSteps[0]);
+            FlowValidator.Reconcile(lblSteps);
+            Require(lblSteps[2].Flow?.LabelName == "step_renamed" && lblSteps[2].Source.Contains("goto step_renamed"), "075 Goto did not follow stable Label rename");
+            bool delProtected = false;
+            try { ScriptAssembly.CanDeleteRange(lblSteps, 0, 0); } catch (FormatException) { delProtected = true; }
+            Require(delProtected, "075 deleted label still referenced by goto");
+            var dupLabelBlock = ScriptAssembly.DuplicateBlock(lblSteps, 0, 2);
+            Require(dupLabelBlock[3].Flow?.Id != lbl.Id && dupLabelBlock[5].Flow?.TargetId == dupLabelBlock[3].Flow?.Id, "075 Duplicate did not remap internal goto/label");
+
+            // 068: lossless insert (comment once, EOL comment, semicolon, trailing whitespace, CRLF, rollback, hotkey stable ID)
+            const string insBase = "wait(1)\n-- keep once\nreturn true\n\n  ";
+            var insSteps = ScriptAssembly.Read(insBase, out string insTail);
+            string insCandTail = insTail;
+            var insWait = new VariableStep("v_ins", "V", "数值", "1").Row();
+            ScriptAssembly.InsertSteps(insSteps, ref insCandTail, 1, 0, [insWait]);
+            string insWritten = ScriptAssembly.Write(insSteps, insCandTail);
+            Require(insWritten.Split("-- keep once").Length == 2 && insWritten.EndsWith("return true\n\n  ", StringComparison.Ordinal),
+                "068 comment duplicated or trailing whitespace lost: " + insWritten);
+
+            const string crlfSemi = "wait(1); -- eol\r\nreturn true\r\n";
+            var crlfSteps = ScriptAssembly.Read(crlfSemi, out string crlfTail);
+            string crlfCandTail = crlfTail;
+            ScriptAssembly.InsertSteps(crlfSteps, ref crlfCandTail, 1, 0, [new VariableStep("v2", "V2", "数值", "2").Row()]);
+            string crlfWritten = ScriptAssembly.Write(crlfSteps, crlfCandTail);
+            Require(crlfWritten.Contains("\r\n", StringComparison.Ordinal) && crlfWritten.Split("-- eol").Length == 2,
+                "068 CRLF or EOL comment broken: " + crlfWritten);
+
+            const string plainHkLua = "hotkey(\"ctrl\", \"s\"); -- hk eol\r\nreturn true\r\n";
+            var plainHkRead = ScriptAssembly.Read(plainHkLua, out string plainHkTail);
+            Require(plainHkRead.Count == 2 && plainHkRead[0].Flow?.Kind == FlowKind.Hotkey && plainHkRead[0].Flow?.PlainSource == true
+                    && ScriptAssembly.Write(plainHkRead, plainHkTail) == plainHkLua, "068 plain hotkey modified");
+            var hkDelay = new ActionPolicySpec(DelayMode: PolicyMode.Custom, DelayMin: 10, DelayMax: 30);
+            plainHkRead[0] = plainHkRead[0].Flow!.Row(plainHkRead[0], hkDelay);
+            string hkWithPol = ScriptAssembly.Write(plainHkRead, plainHkTail);
+            Require(hkWithPol.Contains("action_with_policy({version=1,delay_ms={10,30}}, \"hotkey\", \"ctrl\", \"s\"); -- hk eol\r\nreturn true\r\n", StringComparison.Ordinal),
+                "068/078 policy add on plain hotkey corrupted EOL comment or CRLF");
+            plainHkRead = ScriptAssembly.Read(hkWithPol, out plainHkTail);
+            plainHkRead[0] = (plainHkRead[0].Flow! with { PlainSource = true }).Row(plainHkRead[0], new ActionPolicySpec());
+            Require(ScriptAssembly.Write(plainHkRead, plainHkTail) == plainHkLua, "068 policy remove on hotkey failed roundtrip");
+
+            // 068 candidate validation failure rollback preserves original source/steps/trailing
+            string snapBeforeFail = ScriptAssembly.Write(crlfSteps, crlfTail);
+            var badCandidate = crlfSteps.ToList();
+            badCandidate.Insert(0, new FlowStep { Kind = FlowKind.Break, Id = "bad_brk" }.Row() with { Depth = 0 });
+            bool rollbackCaught = false;
+            try { FlowValidator.Reconcile(badCandidate); FlowValidator.ValidateAll(badCandidate); } catch (FormatException) { rollbackCaught = true; }
+            Require(rollbackCaught && ScriptAssembly.Write(crlfSteps, crlfTail) == snapBeforeFail, "068 failed candidate validation corrupted base");
+
+            // 069: If/ElseIf variable scope isolation
+            var ifOuter = new List<ScriptStep>
+            {
+                new VariableStep("outer", "O", "文本", "go").Row() with { Depth = 0 },
+                new FlowStep { Kind = FlowKind.If, Id = "if_a", Condition = new ConditionExpr("and", [new ConditionClause("等于", "outer", "文本", "go")]) }.Row() with { Prefix = "\n", Depth = 0 },
+                new VariableStep("inner_only", "I", "数值", "7").Row() with { Prefix = "\n  ", Depth = 1 },
+                new VariableStep("outer", "Shadow", "数值", "99").Row() with { Prefix = "\n  ", Depth = 1 },
+                new FlowStep { Kind = FlowKind.ElseIf, Id = "elif_a", Condition = new ConditionExpr("and", [new ConditionClause("等于", "outer", "文本", "go")]) }.Row() with { Prefix = "\n", Depth = 0 },
+                new(null, [], "end") { Boundary = true, Prefix = "\n", Depth = 0 }
+            };
+            FlowValidator.ValidateAll(ifOuter);
+            Require(FlowValidator.FindEnclosingIfHeader(ifOuter, 4) == 1, "069 FindEnclosingIfHeader failed");
+            var atElse = FlowValidator.CollectVisibleVariables(ifOuter, 4, branchCondition: true);
+            Require(!atElse.ContainsKey("inner_only") && atElse["outer"] == "文本", "069 候选泄漏");
+            var ifLeak = ifOuter.ToList();
+            ifLeak[4] = (ifLeak[4].Flow! with { Condition = new ConditionExpr("and", [new ConditionClause("等于", "inner_only", "数值", "7")]) }).Row(ifLeak[4]);
+            bool leakRejected = false;
+            try { FlowValidator.ValidateAll(ifLeak); } catch (FormatException) { leakRejected = true; }
+            Require(leakRejected, "069 allowed ElseIf to reference If-branch local");
+
+            // 077: Switch single valid case, 3 distinct cases, two switches isolated, duplicate numeric literals point to 2nd case
+            var swVar = new VariableStep("s", "S", "文本", "done").Row() with { Depth = 0 };
+            List<ScriptStep> BuildSwitchBlock(string pid, params (string Type, string Val)[] cases)
+            {
+                var list = new List<ScriptStep>
+                {
+                    new FlowStep { Kind = FlowKind.Switch, Id = pid, PairId = pid, SwitchSourceMode = "var", SwitchVar = "s" }.Row() with { Prefix = "\n", Depth = 0 },
+                    new FlowStep { Kind = FlowKind.SwitchEval, Id = pid + "_e", PairId = pid, SwitchSourceMode = "var", SwitchVar = "s" }.Row() with { Prefix = "\n  ", Depth = 1 },
+                };
+                for (int idx = 0; idx < cases.Length; idx++)
+                {
+                    list.Add(new FlowStep
+                    {
+                        Kind = FlowKind.SwitchCase, Id = $"{pid}_c{idx}", PairId = pid,
+                        CaseType = cases[idx].Type, CaseValue = cases[idx].Val, IsFirstBranch = idx == 0
+                    }.Row() with { Prefix = "\n  ", Depth = 1 });
+                }
+                list.Add(new FlowStep { Kind = FlowKind.SwitchDefault, Id = pid + "_d", PairId = pid, IsFirstBranch = cases.Length == 0 }.Row() with { Prefix = "\n  ", Depth = 1 });
+                list.Add(new FlowStep { Kind = FlowKind.SwitchIfEnd, Id = pid + "_ie", PairId = pid }.Row() with { Prefix = "\n  ", Depth = 1 });
+                list.Add(new(null, [], "end") { Boundary = true, Prefix = "\n", Depth = 0 });
+                return list;
+            }
+            var oneCase = new List<ScriptStep> { swVar };
+            oneCase.AddRange(BuildSwitchBlock("sw_one", ("文本", "done")));
+            FlowValidator.Reconcile(oneCase);
+            FlowValidator.ValidateAll(oneCase);
+            var firstArm = oneCase.ToList();
+            firstArm.Insert(4, new ScriptStep(null, [], "wait(1)") { Prefix = "\n    ", Depth = 2 });
+            FlowValidator.ValidateAll(firstArm);
+            bool crossedSwitch = false;
+            try { ScriptAssembly.MoveBlock(firstArm, 4, -1); }
+            catch (FormatException ex) when (ex.Message.Contains("分支槽位", StringComparison.Ordinal))
+            { crossedSwitch = true; }
+            Require(crossedSwitch, "077 moved a statement ahead of the first Case");
+            var copied = ScriptAssembly.DuplicateBlock(firstArm, 1, firstArm.Count - 1);
+            var switches = copied.Where(r => r.Flow?.Kind == FlowKind.Switch).Select(r => r.Flow!.Id).ToArray();
+            Require(switches.Length == 2 && switches.Distinct().Count() == 2 &&
+                switches.All(id => copied.Count(r => r.Flow is { Kind: FlowKind.SwitchCase, IsFirstBranch: true }
+                    && r.Flow.PairId == id) == 1), "077 Switch copy shares branch ownership");
+
+            var threeCases = new List<ScriptStep> { swVar };
+            threeCases.AddRange(BuildSwitchBlock("sw_three_1", ("文本", "done"), ("文本", "missed"), ("数值", "1")));
+            threeCases.AddRange(BuildSwitchBlock("sw_three_2", ("文本", "done"), ("布尔", "true")));
+            FlowValidator.Reconcile(threeCases);
+            FlowValidator.ValidateAll(threeCases);
+
+            // 077 deleting first SwitchCase promotes second SwitchCase to IsFirstBranch=true; deleting all cases promotes Default
+            int firstCaseIdx = threeCases.FindIndex(s => s.Flow?.Id == "sw_three_1_c0");
+            var minusFirstCase = ScriptAssembly.DeleteRange(threeCases, firstCaseIdx, firstCaseIdx);
+            FlowValidator.Reconcile(minusFirstCase);
+            FlowValidator.ValidateAll(minusFirstCase);
+            var promotedCase = minusFirstCase.First(s => s.Flow?.Id == "sw_three_1_c1");
+            Require(promotedCase.Flow?.IsFirstBranch == true && promotedCase.Source.Contains("if __st_sw_sw_three_1 == ", StringComparison.Ordinal),
+                "077 deleting first SwitchCase failed to promote 2nd case to if");
+            int nextCase1 = minusFirstCase.FindIndex(s => s.Flow?.Id == "sw_three_1_c1");
+            var minusSecond = ScriptAssembly.DeleteRange(minusFirstCase, nextCase1, nextCase1);
+            int nextCase2 = minusSecond.FindIndex(s => s.Flow?.Id == "sw_three_1_c2");
+            var onlyDefault = ScriptAssembly.DeleteRange(minusSecond, nextCase2, nextCase2);
+            FlowValidator.Reconcile(onlyDefault);
+            FlowValidator.ValidateAll(onlyDefault);
+            Require(onlyDefault.First(s => s.Flow?.Id == "sw_three_1_d").Source.Contains("if true then", StringComparison.Ordinal),
+                "077 deleting all cases failed to promote SwitchDefault");
+
+            var dupSwitch = new List<ScriptStep>
+            {
+                new VariableStep("s", "S", "数值", "1").Row() with { Depth = 0 },
+                new FlowStep { Kind = FlowKind.Switch, Id = "sw1", PairId = "sw1", SwitchSourceMode = "var", SwitchVar = "s" }.Row() with { Prefix = "\n", Depth = 0 },
+                new FlowStep { Kind = FlowKind.SwitchEval, Id = "se1", PairId = "sw1", SwitchSourceMode = "var", SwitchVar = "s" }.Row() with { Prefix = "\n  ", Depth = 1 },
+                new FlowStep { Kind = FlowKind.SwitchCase, Id = "sc1", PairId = "sw1", CaseType = "数值", CaseValue = "1", IsFirstBranch = true }.Row() with { Prefix = "\n  ", Depth = 1 },
+                new FlowStep { Kind = FlowKind.SwitchCase, Id = "sc2", PairId = "sw1", CaseType = "数值", CaseValue = "1.0", IsFirstBranch = false }.Row() with { Prefix = "\n  ", Depth = 1 },
+                new FlowStep { Kind = FlowKind.SwitchIfEnd, Id = "sie1", PairId = "sw1" }.Row() with { Prefix = "\n  ", Depth = 1 },
+                new(null, [], "end") { Boundary = true, Prefix = "\n", Depth = 0 }
+            };
+            string dupMsg = "";
+            try { FlowValidator.ValidateAll(dupSwitch); } catch (FormatException ex) { dupMsg = ex.Message; }
+            Require(dupMsg.Contains("第 5 步", StringComparison.Ordinal) && dupMsg.Contains("1.0", StringComparison.Ordinal) && dupMsg.Contains("重复的同类型"),
+                "077 expected error on 2nd case (step 5): " + dupMsg);
+
+            // 078..083: Hotkey, FindText, ClickText, WaitTarget, WaitText, VisualAssert roundtrip + OcrUsage
+            var flowActions = new[]
+            {
+                new FlowStep { Kind = FlowKind.Hotkey, Id = "hk1", Keys = ["ctrl", "shift", "s"] }.Row(),
+                new FlowStep { Kind = FlowKind.FindText, Id = "ft1", TextQuery = "确定", MatchMode = "contains", Region = new(10, 20, 100, 40), MinConfidence = 0.85, MatchIndex = 2, Granularity = "block", ResultVar = "ft" }.Row(),
+                new FlowStep { Kind = FlowKind.ClickText, Id = "ct1", TextQuery = "确定", MatchMode = "exact", OffsetX = 2, OffsetY = -3, Button = "left", Clicks = 2, Region = new(-20, 10, 80, 30), ResultVar = "ct" }.Row(),
+                new FlowStep { Kind = FlowKind.WaitTarget, Id = "wt1", WaitMode = "disappear", TargetIdInput = "t-load", TimeoutSec = 5, IntervalSec = 0.1, ResultVar = "wt" }.Row(),
+                new FlowStep { Kind = FlowKind.WaitText, Id = "wtx1", WaitMode = "appear", TextQuery = "完成", MatchMode = "exact", Region = new(-20, 10, 80, 30), TimeoutSec = 2, IntervalSec = 0.2, MinConfidence = 0.9, MatchIndex = 1, ResultVar = "wtx" }.Row(),
+                new FlowStep { Kind = FlowKind.VisualAssert, Id = "va1", AssertMode = "saved", Condition = new ConditionExpr("and", [new ConditionClause("为真", "ct.found")]), Message = "未点到确定" }.Row(),
+                new FlowStep { Kind = FlowKind.VisualAssert, Id = "va2", AssertMode = "text", TextQuery = "完成", MatchMode = "exact", Region = new(-10, 5, 60, 20), MinConfidence = 0.8, AssertExpect = "min_confidence", Message = "置信度不足" }.Row(),
+            };
+            Require(!flowActions[1].Source.Contains("region={", StringComparison.Ordinal) && flowActions[1].Source.Contains(", {x=10,y=20,width=100,height=40}, {", StringComparison.Ordinal),
+                "079 find_text_v2 placed region in options");
+            Require(flowActions[2].Source.Contains("region={x=-20,y=10,width=80,height=30}", StringComparison.Ordinal) && flowActions[2].Source.Contains("clicks=2", StringComparison.Ordinal),
+                "080 click_text_v2 missing options.region or clicks=2");
+            Require(!flowActions[4].Source.Contains("region={", StringComparison.Ordinal) && flowActions[4].Source.Contains("0.2, {x=-20,y=10,width=80,height=30}, {min_confidence=0.9", StringComparison.Ordinal),
+                "082 wait_for_text_v2 leaked region into options: " + flowActions[4].Source);
+            Require(!flowActions[6].Source.Contains("region={", StringComparison.Ordinal) && flowActions[6].Source.Contains("find_text_v2(\"完成\", \"exact\", {x=-10,y=5,width=60,height=20}, {min_confidence=0.8})", StringComparison.Ordinal),
+                "083 VisualAssert leaked region into options: " + flowActions[6].Source);
+            Require(ActionPolicyCodec.Supports("click_text_v2", out bool cv, out bool off) && cv && off, "click_text_v2 policy support missing");
+            string flowLua = string.Join("\n", flowActions.Select(s => s.Source));
+            var flowRead = ScriptAssembly.Read(flowLua);
+            Require(flowRead.Count == flowActions.Length && flowRead.All(s => s.Flow != null) && flowRead[0].Flow?.Id == "hk1", "078..083 flow steps or hotkey Id lost on Read");
+            Require(ScriptAssembly.OcrUsage(flowLua) == (true, false) && ScriptAssembly.UsesResults(flowLua), "079..082 OcrUsage/UsesResults mismatch");
+            var policyClick = flowActions[2].Flow!.Row(policy: new ActionPolicySpec(DelayMode: PolicyMode.Custom,
+                OffsetMode: PolicyMode.Disabled)).Source;
+            Require(policyClick.Contains("action_with_policy(") && ScriptAssembly.UsesResults(policyClick)
+                && ScriptAssembly.OcrUsage(policyClick) == (true, false)
+                && ScriptAssembly.Read(policyClick).Single().Flow?.Kind == FlowKind.ClickText,
+                "080 policy-wrapped click must request the model and v2 capability without TXT");
+            foreach (string unrelated in new[] { "-- " + policyClick, "log('click_text_v2')",
+                "action_with_policy({version=1},'type_text','click_text_v2')",
+                "other.action_with_policy({version=1},'click_text_v2','确定')" })
+                Require(!ScriptAssembly.UsesResults(unrelated) && ScriptAssembly.OcrUsage(unrelated) == (false, false),
+                    "080 unrelated string or method treated as a text click");
+            FlowStep.ValidateHotkeyKeys(["S"]);
+            FlowStep.ValidateHotkeyKeys(["Ctrl", "Shift", "alt", "win", "S"]);
+            foreach (string[] invalid in new string[][] { [], ["ctrl", "CTRL"], ["unknown"], ["K"] })
+            {
+                bool rejectedCombo = false;
+                try { FlowStep.ValidateHotkeyKeys(invalid); } catch (FormatException) { rejectedCombo = true; }
+                Require(rejectedCombo, "078 invalid hotkey accepted: " + string.Join("+", invalid));
+            }
+            Require(ScriptAssembly.Read("hotkey('K')").Single().Flow == null,
+                "078 non-ASCII key silently converted to an executable ASCII key");
+            FlowStep[] optionalBindings = [
+                new() { Kind = FlowKind.CallScript, Id = "sub", ScriptId = "child" },
+                flowActions[2].Flow!, flowActions[3].Flow!, flowActions[4].Flow!
+            ];
+            foreach (var binding in optionalBindings)
+            {
+                string ignored = (binding with { ResultVar = "", ResultAssign = false }).RenderBody();
+                Require(!ignored.StartsWith("local "), $"{binding.Kind} cannot omit optional result");
+                foreach (var invalid in new[] { ("bad-name", false), ("end", false), ("", true) })
+                {
+                    bool invalidBinding = false;
+                    try { _ = (binding with { ResultVar = invalid.Item1, ResultAssign = invalid.Item2 }).RenderBody(); }
+                    catch (FormatException) { invalidBinding = true; }
+                    Require(invalidBinding, $"{binding.Kind} silently dropped invalid result binding");
+                }
+            }
+            bool invalid6Keys = false;
+            try { FlowStep.ValidateHotkeyKeys(["ctrl", "shift", "alt", "win", "a", "b"]); } catch (FormatException) { invalid6Keys = true; }
+            Require(invalid6Keys, "078 allowed 6 hotkey keys");
+
+            // 071/082 Item 08: nested WaitUntil PairId isolation
+            var ready = new ConditionExpr("and", [new ConditionClause("为真", "ready")]);
+            var outer = new FlowStep { Kind = FlowKind.WaitUntil, Id = "wu1", PairId = "wu1", TimeoutMs = 2000, IntervalMs = 50, Condition = ready };
+            var inner = outer with { Id = "wu2", PairId = "wu2", TimeoutMs = 1000, IntervalMs = 20 };
+            var nestedWait = new List<ScriptStep> { new VariableStep("ready", "R", "布尔", "false").Row() };
+            var body = ScriptAssembly.BuildWaitUntilSequence(inner, 2, [
+                new FlowStep { Kind = FlowKind.Continue, Id = "inner_continue", LoopId = "wu2" }.Row() with { Prefix = "\n        " }
+            ]);
+            body[0] = body[0] with { Prefix = "\n    -- keep inner\n    " };
+            body.Add(new ScriptStep(null, [], "log(\"after_inner\")") { Prefix = "\n    " });
+            body.Add(new FlowStep { Kind = FlowKind.Continue, Id = "outer_continue", LoopId = "wu1" }.Row() with { Prefix = "\n    " });
+            nestedWait.AddRange(ScriptAssembly.BuildWaitUntilSequence(outer, 0, body));
+            nestedWait[1] = nestedWait[1] with { Prefix = "\n" };
+            FlowValidator.Reconcile(nestedWait);
+            FlowValidator.ValidateAll(nestedWait);
+            var afterWu1Read = ScriptAssembly.Read(ScriptAssembly.Write(nestedWait, ""));
+            Require(afterWu1Read.Count == nestedWait.Count && afterWu1Read.Any(s => s.Source.Contains("after_inner")), "071 nested WaitUntil lost inner/sibling steps");
+            var innerSpan = ScriptAssembly.BlockSpan(nestedWait, nestedWait.FindIndex(s => s.Flow?.Id == "wu2"));
+            var innerRemoved = ScriptAssembly.DeleteRange(nestedWait, innerSpan.Start, innerSpan.End);
+            FlowValidator.Reconcile(innerRemoved);
+            FlowValidator.ValidateAll(innerRemoved);
+            Require(innerRemoved.Any(s => s.Source.Contains("after_inner")) && innerRemoved.Any(s => s.Flow is { Kind: FlowKind.WaitWhileEnd, PairId: "wu1" }),
+                "071 deleting inner WaitUntil corrupted outer WaitUntil tail");
+
+            // 071/082 Item 08: editing outer WaitUntil (preserving inner WaitUntil + Continue + trailing log) via UI rebuild helper
+            var rebuildWaitCopy = nestedWait.ToList();
+            int wu1HeadIdx = rebuildWaitCopy.FindIndex(s => s.Flow?.Id == "wu1");
+            var wu1Prior = rebuildWaitCopy[wu1HeadIdx].Flow!;
+            var wu1Updated = wu1Prior with
+            {
+                IntervalMs = 80,
+                TimeoutMs = 3000,
+                ResultVar = "wuOut",
+                ResultAssign = false,
+                OnTimeout = "stop",
+                TimeoutReason = "nested_timeout"
+            };
+            ScriptAssembly.RebuildWaitUntilBlock(rebuildWaitCopy, wu1HeadIdx, wu1Prior, wu1Updated);
+            FlowValidator.Reconcile(rebuildWaitCopy);
+            FlowValidator.ValidateAll(rebuildWaitCopy);
+            string rebuiltWuLua = ScriptAssembly.Write(rebuildWaitCopy, "");
+            var rebuiltWuRead = ScriptAssembly.Read(rebuiltWuLua, out _);
+            Require(rebuiltWuLua.Contains("-- keep inner") && rebuiltWuRead.Count(s => s.Flow?.Kind == FlowKind.ContinueAnchor) == 2 && rebuiltWuRead.Any(s => s.Flow?.Id == "wu2") && rebuiltWuRead.Any(s => s.Source.Contains("after_inner"))
+                    && rebuiltWuRead.Any(s => s.Flow?.Kind == FlowKind.WaitTimeoutStop && s.Source.Contains("nested_timeout")),
+                "071/082 RebuildWaitUntilBlock lost inner WaitUntil or trailing steps or ResultVar/TimeoutStop");
+
+            // RebuildTimedLoopBlock preserves nested steps on timed While -> edited While
+            var whPrior = new FlowStep { Kind = FlowKind.While, Id = "wh_edit", PairId = "wh_edit", LoopId = "wh_edit", TimeoutMs = 400, IntervalMs = 20,
+                Condition = new ConditionExpr("and", [new ConditionClause("为真", "ready")]) };
+            var timedLoop = new List<ScriptStep>
+            {
+                new VariableStep("ready", "R", "布尔", "true").Row() with { Depth = 0 },
+                new FlowStep { Kind = FlowKind.TimedLoopDo, Id = "whd", PairId = "wh_edit" }.Row() with { Prefix = "\n", Depth = 0 },
+                new FlowStep { Kind = FlowKind.TimedLoopClock, Id = "whc", PairId = "wh_edit", TimeoutMs = 400 }.Row() with { Prefix = "\n  ", Depth = 1 },
+                whPrior.Row() with { Prefix = "\n  ", Depth = 1 },
+                new ScriptStep(null, [], "log(\"loop_body\")") { Prefix = "\n    ", Depth = 2 },
+                new FlowStep { Kind = FlowKind.TimedLoopWait, Id = "whw", PairId = "wh_edit", LoopId = "wh_edit", IntervalMs = 20, Condition = whPrior.Condition }.Row() with { Prefix = "\n    ", Depth = 2 },
+                new(null, [], "end") { Boundary = true, Prefix = "\n  ", Depth = 1 },
+                new(null, [], "end") { Boundary = true, Prefix = "\n", Depth = 0 },
+            };
+            timedLoop[5] = timedLoop[5] with { Prefix = "\r\n    -- keep pacing\r\n    " };
+            FlowValidator.Reconcile(timedLoop);
+            FlowValidator.ValidateAll(timedLoop);
+            ScriptAssembly.RebuildTimedLoopBlock(timedLoop, timedLoop.FindIndex(s => s.Flow?.Id == "wh_edit"), whPrior, whPrior with { IntervalMs = 60, TimeoutMs = 900 });
+            FlowValidator.Reconcile(timedLoop);
+            FlowValidator.ValidateAll(timedLoop);
+            Require(timedLoop.Any(s => s.Source.Contains("loop_body")) && timedLoop.Any(s => s.Flow?.Kind == FlowKind.TimedLoopWait && s.Flow.IntervalMs == 60),
+                "071 RebuildTimedLoopBlock failed");
+            Require(timedLoop[5].Flow?.Id == "whw" && timedLoop[5].Prefix == "\r\n    -- keep pacing\r\n    " &&
+                    timedLoop[2].Flow?.Id == "whc", "071 clock or pacing identity drift");
+
+            // 075 Item 09: handwritten 3-token ::label:: conflict detection & HasExecutableAfter
+            bool rawDupRejected = false;
+            try
+            {
+                FlowValidator.ValidateAll([
+                    new ScriptStep(null, [], "::raw_a::") { Depth = 0 },
+                    new ScriptStep(null, [], "wait(0.1)") { Prefix = "\n", Depth = 0 },
+                    new ScriptStep(null, [], "::raw_a::;") { Prefix = "\n", Depth = 0 },
+                ]);
+            }
+            catch (FormatException) { rawDupRejected = true; }
+            Require(rawDupRejected, "075 missed 3-token raw ::label:: duplicate");
+
+            bool rawVsManaged1 = false, rawVsManaged2 = false;
+            try
+            {
+                FlowValidator.ValidateAll([
+                    new ScriptStep(null, [], "::raw_a::") { Depth = 0 },
+                    new FlowStep { Kind = FlowKind.Label, Id = "lbl_r1", LabelName = "raw_a" }.Row() with { Prefix = "\n", Depth = 0 },
+                ]);
+            }
+            catch (FormatException ex) { rawVsManaged1 = ex.Message.Contains("手写 Lua 标签", StringComparison.Ordinal); }
+            try
+            {
+                FlowValidator.ValidateAll([
+                    new FlowStep { Kind = FlowKind.Label, Id = "lbl_r2", LabelName = "raw_a" }.Row() with { Depth = 0 },
+                    new ScriptStep(null, [], "::raw_a::") { Prefix = "\n", Depth = 0 },
+                ]);
+            }
+            catch (FormatException ex) { rawVsManaged2 = ex.Message.Contains("手写 Lua 标签", StringComparison.Ordinal); }
+            Require(rawVsManaged1 && rawVsManaged2, "075 bidirectional managed vs 3-token raw ::label:: conflict missed");
+
+            // Strings/comments with ::label:: must NOT trigger false conflict
+            FlowValidator.ValidateAll([
+                new ScriptStep(null, [], "-- ::raw_a::") { Depth = 0 },
+                new ScriptStep(null, [], "local tagStr = \"::raw_a::\"") { Prefix = "\n", Depth = 0 },
+                new FlowStep { Kind = FlowKind.Label, Id = "lbl_r3", LabelName = "raw_a" }.Row() with { Prefix = "\n", Depth = 0 },
+            ]);
+
+            // Forward jump before local over label followed only by handwritten ::raw_tail::; succeeds; with executable code fails
+            FlowValidator.ValidateAll([
+                new FlowStep { Kind = FlowKind.Goto, Id = "gt_tail", TargetId = "lbl_tail", LabelName = "tail_target" }.Row() with { Depth = 0 },
+                new VariableStep("loc_mid", "L", "数值", "1").Row() with { Prefix = "\n", Depth = 0 },
+                new FlowStep { Kind = FlowKind.Label, Id = "lbl_tail", LabelName = "tail_target" }.Row() with { Prefix = "\n", Depth = 0 },
+                new ScriptStep(null, [], "::raw_tail::;") { Prefix = "\n", Depth = 0 },
+            ]);
+            bool rawExecAfterRejected = false;
+            try
+            {
+                FlowValidator.ValidateAll([
+                    new FlowStep { Kind = FlowKind.Goto, Id = "gt_tail2", TargetId = "lbl_tail2", LabelName = "tail_target2" }.Row() with { Depth = 0 },
+                    new VariableStep("loc_mid", "L", "数值", "1").Row() with { Prefix = "\n", Depth = 0 },
+                    new FlowStep { Kind = FlowKind.Label, Id = "lbl_tail2", LabelName = "tail_target2" }.Row() with { Prefix = "\n", Depth = 0 },
+                    new ScriptStep(null, [], "::raw_tail:: local z = 2") { Prefix = "\n", Depth = 0 },
+                ]);
+            }
+            catch (FormatException) { rawExecAfterRejected = true; }
+            Require(rawExecAfterRejected, "075 HasExecutableAfter failed to catch executable token after raw ::label::");
+
+            return Task.FromResult<object?>(new { scope = "068-083", count = flowRead.Count });
+        });
+        await Check("assembly/all-16-cards-roundtrip", () => {
+            static ScriptRow MakeScriptRow(string id, string name, params object[] parameters) =>
+                new(JsonSerializer.SerializeToElement(new { id, name, revision = 1, parameters }));
+            var scriptsList = new[]
+            {
+                MakeScriptRow("sub-076", "FlowChild")
+            };
+            const string anchorPt = "{version=1,scope=\"region\",strategy=\"relative\",reference_width=800,reference_height=600,x=120,y=80}";
+            var steps = new List<ScriptStep>
+            {
+                new VariableStep("btnHit", "按钮", "文字定位", "加载中").Row() with { Depth = 0 },
+                new VariableStep("flag", "标志", "布尔", "false").Row() with { Prefix = "\n", Depth = 0 },
+                new VariableStep("flagOk", "判断", "是缺值", "btnHit").Row() with { Prefix = "\n", Depth = 0 },
+                // 070 For + 073 Continue + 072 Break
+                new FlowStep { Kind = FlowKind.For, Id = "for16", CountMode = "literal", CountLiteral = "3", IndexVar = "idx" }.Row() with { Prefix = "\n", Depth = 0 },
+                new FlowStep { Kind = FlowKind.If, Id = "if_c16", Condition = new ConditionExpr("and", [new ConditionClause("等于", "idx", "数值", "1")]) }.Row() with { Prefix = "\n  ", Depth = 1 },
+                new FlowStep { Kind = FlowKind.Continue, Id = "cont16", LoopId = "for16" }.Row() with { Prefix = "\n    ", Depth = 2 },
+                new(null, [], "end") { Boundary = true, Prefix = "\n  ", Depth = 1 },
+                new FlowStep { Kind = FlowKind.Break, Id = "brk16" }.Row() with { Prefix = "\n  ", Depth = 1 },
+                new FlowStep { Kind = FlowKind.ContinueAnchor, Id = "ca_for16", LoopId = "for16" }.Row() with { Prefix = "\n  ", Depth = 1 },
+                new(null, [], "end") { Boundary = true, Prefix = "\n", Depth = 0 },
+                // 069 If / ElseIf / Else + 074 Stop in gated branch
+                new FlowStep { Kind = FlowKind.If, Id = "if16", Condition = new ConditionExpr("and", [new ConditionClause("为真", "btnHit.found")]) }.Row() with { Prefix = "\n", Depth = 0 },
+                new FlowStep { Kind = FlowKind.StopScript, Id = "stop16", StopReason = "abort_path" }.Row() with { Prefix = "\n  ", Depth = 1 },
+                new FlowStep { Kind = FlowKind.ElseIf, Id = "elif16", Condition = new ConditionExpr("and", [new ConditionClause("为真", "flag")]) }.Row() with { Prefix = "\n", Depth = 0 },
+                new ScriptStep(null, [], "wait(0.02)") { Prefix = "\n  ", Depth = 1 },
+                new FlowStep { Kind = FlowKind.Else, Id = "else16" }.Row() with { Prefix = "\n", Depth = 0 },
+                new ScriptStep(null, [], "wait(0.03)") { Prefix = "\n  ", Depth = 1 },
+                new(null, [], "end") { Boundary = true, Prefix = "\n", Depth = 0 },
+            };
+            // 071 While, Repeat, WaitUntil (via real UI sequence builders)
+            var whSeq = ScriptAssembly.BuildWhileOrRepeatSequence(new FlowStep
+            {
+                Kind = FlowKind.While, Id = "wh16", PairId = "wh16", LoopId = "wh16", TimeoutMs = 500, IntervalMs = 20,
+                Condition = new ConditionExpr("and", [new ConditionClause("为真", "flag")])
+            }, 0, []);
+            whSeq[0] = whSeq[0] with { Prefix = "\n" };
+            steps.AddRange(whSeq);
+            var rpSeq = ScriptAssembly.BuildWhileOrRepeatSequence(new FlowStep
+            {
+                Kind = FlowKind.Repeat, Id = "rp16", PairId = "rp16", LoopId = "rp16", TimeoutMs = 400, IntervalMs = 15,
+                Condition = new ConditionExpr("and", [new ConditionClause("为假", "flag")])
+            }, 0, []);
+            rpSeq[0] = rpSeq[0] with { Prefix = "\n" };
+            steps.AddRange(rpSeq);
+            var wuSeq = ScriptAssembly.BuildWaitUntilSequence(new FlowStep
+            {
+                Kind = FlowKind.WaitUntil, Id = "wu16", PairId = "wu16", LoopId = "wu16", TimeoutMs = 600, IntervalMs = 25,
+                ResultVar = "wu16Res", Condition = new ConditionExpr("and", [new ConditionClause("为真", "btnHit.found")])
+            }, 0, []);
+            wuSeq[0] = wuSeq[0] with { Prefix = "\n" };
+            steps.AddRange(wuSeq);
+            steps.AddRange([
+                // 075 Label + Goto + 076 CallScript + 077 Switch
+                new FlowStep { Kind = FlowKind.Label, Id = "lbl16", LabelName = "step_retry" }.Row() with { Prefix = "\n", Depth = 0 },
+                new FlowStep { Kind = FlowKind.CallScript, Id = "cs16", ScriptId = "sub-076", ResultVar = "subOut" }.Row() with { Prefix = "\n", Depth = 0 },
+                new FlowStep { Kind = FlowKind.Switch, Id = "sw16", PairId = "sw16", SwitchSourceMode = "var", SwitchVar = "subOut" }.Row() with { Prefix = "\n", Depth = 0 },
+                new FlowStep { Kind = FlowKind.SwitchEval, Id = "sw16_e", PairId = "sw16", SwitchSourceMode = "var", SwitchVar = "subOut" }.Row() with { Prefix = "\n  ", Depth = 1 },
+                new FlowStep { Kind = FlowKind.SwitchCase, Id = "sw16_c1", PairId = "sw16", CaseType = "文本", CaseValue = "retry", IsFirstBranch = true }.Row() with { Prefix = "\n  ", Depth = 1 },
+                new FlowStep { Kind = FlowKind.Goto, Id = "gt16", TargetId = "lbl16", LabelName = "step_retry" }.Row() with { Prefix = "\n    ", Depth = 2 },
+                new FlowStep { Kind = FlowKind.SwitchCase, Id = "sw16_c2", PairId = "sw16", CaseType = "文本", CaseValue = "ok", IsFirstBranch = false }.Row() with { Prefix = "\n  ", Depth = 1 },
+                new ScriptStep(null, [], "log(\"ok\")") { Prefix = "\n    ", Depth = 2 },
+                new FlowStep { Kind = FlowKind.SwitchDefault, Id = "sw16_d", PairId = "sw16", IsFirstBranch = false }.Row() with { Prefix = "\n  ", Depth = 1 },
+                new ScriptStep(null, [], "log(\"default\")") { Prefix = "\n    ", Depth = 2 },
+                new FlowStep { Kind = FlowKind.SwitchIfEnd, Id = "sw16_ie", PairId = "sw16" }.Row() with { Prefix = "\n  ", Depth = 1 },
+                new(null, [], "end") { Boundary = true, Prefix = "\n", Depth = 0 },
+                // 078..083 + legacy click_anchor + 074 ReturnValue
+                new FlowStep { Kind = FlowKind.Hotkey, Id = "hk16", Keys = ["ctrl", "k"] }.Row() with { Prefix = "\n", Depth = 0 },
+                new FlowStep { Kind = FlowKind.FindText, Id = "ft16", TextQuery = "确定", MatchMode = "exact", ResultVar = "ftRes" }.Row() with { Prefix = "\n", Depth = 0 },
+                new FlowStep { Kind = FlowKind.ClickText, Id = "ct16", TextQuery = "确定", MatchMode = "exact", OffsetX = 1, OffsetY = 2, ResultVar = "ctRes" }
+                    .Row(policy: new ActionPolicySpec(DelayMode: PolicyMode.Custom, DelayMin: 10, DelayMax: 20)) with { Prefix = "\n", Depth = 0 },
+                new FlowStep { Kind = FlowKind.WaitTarget, Id = "wt16", WaitMode = "appear", TargetIdInput = "t-1", TimeoutSec = 3, IntervalSec = 0.2, ResultVar = "wtRes" }.Row() with { Prefix = "\n", Depth = 0 },
+                new FlowStep { Kind = FlowKind.WaitText, Id = "wtx16", WaitMode = "disappear", TextQuery = "加载中", MatchMode = "exact", TimeoutSec = 4, IntervalSec = 0.2, ResultVar = "wtxRes" }.Row() with { Prefix = "\n", Depth = 0 },
+                new FlowStep { Kind = FlowKind.VisualAssert, Id = "va16_saved", AssertMode = "saved", Condition = new ConditionExpr("and", [new ConditionClause("为真", "ctRes.found")]), Message = "未命中确定" }.Row() with { Prefix = "\n", Depth = 0 },
+                new FlowStep { Kind = FlowKind.VisualAssert, Id = "va16_text", AssertMode = "text", TextQuery = "完成", MatchMode = "exact", AssertExpect = "found", Message = "缺少完成" }.Row() with { Prefix = "\n", Depth = 0 },
+                new ScriptStep(null, [], $"click_anchor({anchorPt}, \"left\", 1)") { Prefix = "\n", Depth = 0 },
+                new FlowStep { Kind = FlowKind.ReturnValue, Id = "ret16", ReturnMode = "var", ReturnValue = "subOut" }.Row() with { Prefix = "\n", Depth = 0 },
+            ]);
+            FlowValidator.Reconcile(steps);
+            FlowValidator.ValidateAll(steps, scriptsList);
+            string gen1 = ScriptAssembly.Write(steps, "");
+            // Simulate "switch to Lua -> manually edit unrelated statement & CRLF -> switch back to Assembly -> edit -> save/reopen"
+            string manualHeader = "-- unrelated manual header\r\nlocal userNote = \"keep_me\"; wait(0.01)\r\n";
+            string manualTrailer = "\r\n-- unrelated trailer\r\n";
+            string luaEdited = manualHeader + gen1.Replace("\n", "\r\n") + manualTrailer;
+            var reloaded = ScriptAssembly.Read(luaEdited, out string tailEdited);
+            Require(reloaded.Count >= steps.Count + 2, "all-16-cards missing manual steps on Read");
+            int ftIdx = reloaded.FindIndex(s => s.Flow?.Id == "ft16");
+            int ctIdx = reloaded.FindIndex(s => s.Flow?.Id == "ct16");
+            int swCaseIdx = reloaded.FindIndex(s => s.Flow?.Id == "sw16_c2");
+            reloaded[ftIdx] = (reloaded[ftIdx].Flow! with { TextQuery = "确认修改" }).Row(reloaded[ftIdx]);
+            reloaded[ctIdx] = (reloaded[ctIdx].Flow! with { OffsetX = 4 }).Row(reloaded[ctIdx]);
+            reloaded[swCaseIdx] = (reloaded[swCaseIdx].Flow! with { CaseValue = "done_v2" }).Row(reloaded[swCaseIdx]);
+            FlowValidator.Reconcile(reloaded);
+            FlowValidator.ValidateAll(reloaded, scriptsList);
+            string gen2 = ScriptAssembly.Write(reloaded, tailEdited);
+            Require(gen2.StartsWith(manualHeader, StringComparison.Ordinal) && gen2.EndsWith(manualTrailer, StringComparison.Ordinal),
+                "all-16-cards lost manual header/trailer or CRLF after Assembly re-edit");
+            Require(gen2.Contains("确认修改", StringComparison.Ordinal) && gen2.Contains("done_v2", StringComparison.Ordinal) && gen2.Contains("click_anchor(", StringComparison.Ordinal),
+                "all-16-cards did not persist edits or legacy click_anchor");
+            var reopened = ScriptAssembly.Read(gen2, out string tailReopened);
+            Require(tailReopened == manualTrailer && reopened[ftIdx].Flow?.TextQuery == "确认修改" && reopened[ctIdx].Flow?.OffsetX == 4,
+                "all-16-cards reopen drift");
+
+            // Real Assembly-generated Stage2 executable chain ("加载中 -> 确定 -> 完成" + Switch + Hotkey + ReturnValue)
+            var stageScripts = new[]
+            {
+                MakeScriptRow("child-stage2", "Stage2Child", new { name = "target", type = "string", required = true, @default = (object?)null })
+            };
+            var childClickStep = new FlowStep { Kind = FlowKind.ClickText, Id = "ct_s2", TextQuery = "确定", MatchMode = "exact", ResultVar = "clickRes" }.Row() with { Depth = 0 };
+            var childFinStep = new FlowStep { Kind = FlowKind.FindText, Id = "ft_s2", TextQuery = "完成", MatchMode = "exact", ResultVar = "finRes" }.Row() with { Prefix = "\n", Depth = 0 };
+            var childChainSteps = new List<ScriptStep>
+            {
+                childClickStep,
+                childFinStep,
+                new FlowStep { Kind = FlowKind.If, Id = "if_s2c", Condition = new ConditionExpr("and", [
+                    new ConditionClause("为真", "clickRes.found"),
+                    new ConditionClause("为真", "clickRes.dispatch.dispatched", RightAllowCustom: false, LeftAllowCustom: true),
+                    new ConditionClause("为真", "finRes.found")
+                ]) }.Row() with { Prefix = "\n", Depth = 0 },
+                new FlowStep { Kind = FlowKind.ReturnValue, Id = "ret_s2c_ok", ReturnMode = "文本", ReturnValue = "done" }.Row() with { Prefix = "\n  ", Depth = 1 },
+                new FlowStep { Kind = FlowKind.Else, Id = "el_s2c" }.Row() with { Prefix = "\n", Depth = 0 },
+                new FlowStep { Kind = FlowKind.ReturnValue, Id = "ret_s2c_miss", ReturnMode = "文本", ReturnValue = "missed" }.Row() with { Prefix = "\n  ", Depth = 1 },
+                new(null, [], "end") { Boundary = true, Prefix = "\n", Depth = 0 }
+            };
+            FlowValidator.Reconcile(childChainSteps);
+            FlowValidator.ValidateAll(childChainSteps, stageScripts);
+            string childGenLua = ScriptAssembly.Write(childChainSteps, "");
+            Require(ScriptAssembly.Read(childGenLua).Count == childChainSteps.Count && childGenLua.Contains("click_text_v2(", StringComparison.Ordinal),
+                "Stage2 generated child flow roundtrip failed");
+
+            var waitGoneCond = new ConditionExpr("and", [new ConditionClause("为假", "probeLoad.found", LeftAllowCustom: true)]);
+            var wuS2 = new FlowStep { Kind = FlowKind.WaitUntil, Id = "wu_s2", PairId = "wu_s2", LoopId = "wu_s2", Condition = waitGoneCond, IntervalMs = 150, TimeoutMs = 10000, OnTimeout = "continue", ResultVar = "waitRes" };
+            var wuInner = new List<ScriptStep>
+            {
+                new FlowStep { Kind = FlowKind.FindText, Id = "ft_load_s2", TextQuery = "加载中", MatchMode = "exact", ResultVar = "probeLoad", ResultAssign = true }.Row() with { Prefix = "\n    ", Depth = 2 },
+            };
+            var parentStage2 = new List<ScriptStep>
+            {
+                new VariableStep("probeLoad", "等待加载", "文字定位", "加载中").Row() with { Depth = 0 },
+                new FlowStep { Kind = FlowKind.WaitInit, Id = "wi_s2", PairId = "wu_s2", ResultVar = "waitRes" }.Row() with { Prefix = "\n", Depth = 0 },
+                wuS2.Row() with { Prefix = "\n", Depth = 0 },
+                new FlowStep { Kind = FlowKind.WaitClock, Id = "wc_s2", PairId = "wu_s2" }.Row() with { Prefix = "\n  ", Depth = 1 },
+                new FlowStep { Kind = FlowKind.WaitWhile, Id = "ww_s2", PairId = "wu_s2", LoopId = "wu_s2", Condition = waitGoneCond, TimeoutMs = 10000 }.Row() with { Prefix = "\n  ", Depth = 1 },
+                new FlowStep { Kind = FlowKind.WaitAttempt, Id = "wa_s2", PairId = "wu_s2" }.Row() with { Prefix = "\n    ", Depth = 2 },
+                wuInner[0],
+                new FlowStep { Kind = FlowKind.WaitPacing, Id = "wp_s2", PairId = "wu_s2", Condition = waitGoneCond, IntervalMs = 150 }.Row() with { Prefix = "\n    ", Depth = 2 },
+                new FlowStep { Kind = FlowKind.WaitWhileEnd, Id = "wwe_s2", PairId = "wu_s2" }.Row() with { Prefix = "\n  ", Depth = 1 },
+                new FlowStep { Kind = FlowKind.WaitResultSet, Id = "wrs_s2", PairId = "wu_s2", ResultVar = "waitRes", Condition = waitGoneCond }.Row() with { Prefix = "\n  ", Depth = 1 },
+                new(null, [], "end") { Boundary = true, Prefix = "\n", Depth = 0 },
+                new FlowStep { Kind = FlowKind.FindText, Id = "ft_ok_s2", TextQuery = "确定", MatchMode = "exact", ResultVar = "okBtn" }.Row() with { Prefix = "\n", Depth = 0 },
+                new FlowStep { Kind = FlowKind.CallScript, Id = "cs_s2", ScriptId = "child-stage2", ResultVar = "childState",
+                    CallArgs = new Dictionary<string, CallArgSpec> { ["target"] = new("string", "literal", "确定") } }.Row() with { Prefix = "\n", Depth = 0 },
+                new FlowStep { Kind = FlowKind.Switch, Id = "sw_s2", PairId = "sw_s2", SwitchSourceMode = "var", SwitchVar = "childState" }.Row() with { Prefix = "\n", Depth = 0 },
+                new FlowStep { Kind = FlowKind.SwitchEval, Id = "swe_s2", PairId = "sw_s2", SwitchSourceMode = "var", SwitchVar = "childState" }.Row() with { Prefix = "\n  ", Depth = 1 },
+                new FlowStep { Kind = FlowKind.SwitchCase, Id = "swc1_s2", PairId = "sw_s2", CaseType = "文本", CaseValue = "done", IsFirstBranch = true }.Row() with { Prefix = "\n  ", Depth = 1 },
+                new FlowStep { Kind = FlowKind.Hotkey, Id = "hk_s2", Keys = ["ctrl", "shift", "s"] }.Row() with { Prefix = "\n    ", Depth = 2 },
+                new FlowStep { Kind = FlowKind.ReturnValue, Id = "ret_s2_ok", ReturnMode = "布尔", ReturnValue = "true" }.Row() with { Prefix = "\n    ", Depth = 2 },
+                new FlowStep { Kind = FlowKind.SwitchCase, Id = "swc2_s2", PairId = "sw_s2", CaseType = "文本", CaseValue = "missed", IsFirstBranch = false }.Row() with { Prefix = "\n  ", Depth = 1 },
+                new FlowStep { Kind = FlowKind.ReturnValue, Id = "ret_s2_miss", ReturnMode = "布尔", ReturnValue = "false" }.Row() with { Prefix = "\n    ", Depth = 2 },
+                new FlowStep { Kind = FlowKind.SwitchIfEnd, Id = "swie_s2", PairId = "sw_s2" }.Row() with { Prefix = "\n  ", Depth = 1 },
+                new(null, [], "end") { Boundary = true, Prefix = "\n", Depth = 0 }
+            };
+            FlowValidator.Reconcile(parentStage2);
+            FlowValidator.ValidateAll(parentStage2, stageScripts);
+            string parentGenLua = ScriptAssembly.Write(parentStage2, "");
+            var parentReloaded = ScriptAssembly.Read(parentGenLua, out _);
+            var parentLineMap = FlowValidator.BuildLineMap(parentReloaded);
+            int swCase1Idx = parentReloaded.FindIndex(s => s.Flow?.Id == "swc1_s2");
+            Require(parentReloaded.Count == parentStage2.Count && parentGenLua.Contains("hotkey(\"ctrl\", \"shift\", \"s\")", StringComparison.Ordinal)
+                    && parentGenLua.Contains("__st_sw_sw_s2", StringComparison.Ordinal) && parentGenLua.Contains("call_script(\"child-stage2\"", StringComparison.Ordinal)
+                    && parentLineMap.Count == parentReloaded.Count && parentLineMap[swCase1Idx].StartLine > parentLineMap[0].StartLine,
+                "Stage2 generated parent flow roundtrip failed");
+            return Task.FromResult<object?>(new { cards_roundtripped = reopened.Count, stage2_parent_lines = parentGenLua.Split('\n').Length });
         });
     }
 

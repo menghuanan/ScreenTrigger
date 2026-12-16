@@ -11,6 +11,8 @@
     <Compile Include="../ScreenTrigger.User/ReleaseChecker.cs" Link="ReleaseChecker.cs" />
     <Compile Include="../ScreenTrigger.User/RecordingFields.cs" Link="RecordingFields.cs" />
     <Compile Include="../ScreenTrigger.User/VariableStep.cs" Link="VariableStep.cs" />
+    <Compile Include="../ScreenTrigger.User/FlowStep.cs" Link="FlowStep.cs" />
+    <Compile Include="../ScreenTrigger.User/FlowValidator.cs" Link="FlowValidator.cs" />
     <Compile Include="../ScreenTrigger.User/LuaSyntax.cs" Link="LuaSyntax.cs" />
     <Compile Include="../ScreenTrigger.User/ActionPolicyCodec.cs" Link="ActionPolicyCodec.cs" />
     <Compile Include="../ScreenTrigger.User/ExecutionHub.cs" Link="ExecutionHub.cs" />
