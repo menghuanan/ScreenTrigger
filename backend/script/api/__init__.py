@@ -10,6 +10,7 @@ from ...types.anchor import AnchoredPoint
 from ...types.action_policy import effective_policy, validate_policy
 from ..cancel import CheckpointCancelled
 from .vision import Resample, ScreenApi, fail
+from .variables import execution_counter, regex_extract
 
 
 def number(value, field, minimum=None, maximum=None, default=None):
@@ -406,6 +407,8 @@ class ScriptApi:
     def install(self, vm):
         s = self.screen
         functions = {
+            "regex_extract_v2": lambda *args: regex_extract(self.root.gate, *args),
+            "execution_counter_v2": lambda *args: execution_counter(self.root, *args),
             "find_target_v2": s.find_target_v2, "find_text_v2": s.find_text_v2,
             "find_color_v2": s.find_color_v2, "ocr_v2": s.ocr_v2,
             "capture_screen_v2": s.capture_screen_v2, "get_pixel_color_v2": s.get_pixel_color_v2,

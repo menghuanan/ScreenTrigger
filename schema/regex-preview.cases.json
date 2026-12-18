@@ -1,0 +1,74 @@
+[
+  {
+    "params": {
+      "text": "订单 AB-123，金额 45.60",
+      "pattern": "([A-Z]+-\\d+)",
+      "group": 1,
+      "mode": "first"
+    },
+    "data": {
+      "value": "AB-123"
+    }
+  },
+  {
+    "params": {
+      "text": "文",
+      "pattern": "(?=文)",
+      "group": 0,
+      "mode": "all"
+    },
+    "data": {
+      "value": [
+        ""
+      ]
+    }
+  },
+  {
+    "params": {
+      "text": "文",
+      "pattern": "a",
+      "group": 0,
+      "mode": "first"
+    },
+    "data": {
+      "value": null
+    }
+  },
+  {
+    "params": {
+      "text": "",
+      "pattern": "(",
+      "group": 0,
+      "mode": "first"
+    },
+    "field": "pattern"
+  },
+  {
+    "params": {
+      "text": "",
+      "pattern": "x",
+      "group": 1,
+      "mode": "first"
+    },
+    "field": "group"
+  },
+  {
+    "params": {
+      "text": "",
+      "pattern": "x",
+      "group": true,
+      "mode": "first"
+    },
+    "field": "group"
+  },
+  {
+    "params": {
+      "text": "",
+      "pattern": "x",
+      "group": 0,
+      "mode": "all",
+      "extra": 0
+    },
+    "field": "extra"
+  }
+]

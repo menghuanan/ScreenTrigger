@@ -12,6 +12,7 @@ CARD_GROUPS = {
     **{f"{n:03}": "026" for n in (58, 60, 61, 62, 63, 64)},
     **{f"{n:03}": "027" for n in (65, 66, 67)},
     **{f"{n:03}": "027" for n in range(68, 78)},
+    **{f"{n:03}": "027" for n in range(84, 89)},
     "078": "029",
     "079": "028",
     "080": "028 029",
@@ -32,6 +33,7 @@ EXPECTED = {
     "migration": "所选迁移场景保持目标互斥、恢复可核实或源库不变",
     "input": "专窗接收正确，停止后无新增输入，崩溃释放持键",
     "recording": "窗口、区域、显示器三种录制均能结束、取消并返回原桌面",
+    "variables-ui": "五类变量步骤和遍历可保存重开，取消不改稿，保存源码在 Lua VM 返回预期值",
     "assembly-ui": "策略增改删后原源码保留，单次识别和字段比较可保存重开",
     "properties": "只保存指定字段，精确保留其余参数，取消不改修订",
     "conditions": "阈值及缩放分步保存，其他叶和锚点不变，无效修改可放弃",
@@ -63,6 +65,9 @@ def links(items, name, groups):
         and (
             c in items
             or (name in items and (int(c) < 58 or (68 <= int(c) <= 83 and name in ("flow-ui", "stage2-window", "engine", "assembly"))))
+            or ("variables-retest" in items and (
+                (name == "variables-ui" and 84 <= int(c) <= 88) or
+                (name == "engine" and c in ("086", "087"))))
             or ("stage2" in items and 68 <= int(c) <= 83)
             or ("stage2-core" in items and name in ("engine", "assembly") and 68 <= int(c) <= 83)
         )
@@ -263,6 +268,21 @@ def observations(folder, name, cards, ui, modes):
             raise ValueError("界面结果缺少终态")
         details = [str(x["detail"]) for x in data.get("steps", [])]
         missing = data.get("unobserved") or []
+        if name == "variables-ui":
+            probes = data.get("previews", [])
+            expected = ["正则表达式无效", "空串", "AB-123"]
+            if (len(probes) != 3 or data.get("preview_cleared") is not True
+                    or any(probe.get("matched") is not True or text not in (probe.get("actual") or "")
+                           for probe, text in zip(probes, expected))):
+                missing.append("正则错误、空串、正常结果及修改后清空旧预览")
+            saved = data.get("checks", {}).get("variables", {})
+            run = read("window/variable-run.json")
+            source_hash = digest(folder / "window/variables.lua")
+            if saved.get("sha256") != source_hash or run.get("sha256") != source_hash:
+                return "变量保存稿与运行来源不一致", "FAILED"
+            if (not saved.get("id") or saved.get("revision") != 1 or run.get("verified") is not True
+                    or run.get("state", {}).get("result") != [-115, ["甲", "", "乙"], "AB-123", 5, 3]):
+                missing.append("五类变量保存稿及运行结果")
         if name in ("assembly-ui", "flow-ui"):
             expected_phases = (["add", "change", "remove", "variables"] if name == "assembly-ui"
                                else ["before-manual", "flow-ui"])
@@ -323,6 +343,14 @@ def observations(folder, name, cards, ui, modes):
         bad = [r for r in rows if r["status"] != "PASS"]
         if bad:
             return f"{len(bad)}/{len(rows)} 项异常。{bad[0]['name']} {bad[0].get('error', '')[:300]}", "FAILED"
+        if name == "assembly" and set(cards).intersection(f"{n:03}" for n in range(84, 89)):
+            run = read("assembly/variable-run.json")
+            if run.get("sha256") != digest(folder / "assembly/variables.lua"):
+                return "变量契约脚本与运行来源不一致", "FAILED"
+            if (run.get("verified") is not True or len(run.get("rejections", [])) != 4
+                    or run.get("state", {}).get("iteration") != 5 or run.get("child", {}).get("status") != "completed"):
+                return "缺少变量脚本执行断言", "PARTIAL"
+            return f"{len(rows)} 项契约断言通过，已核对五轮返回及四项拒绝路径", None
         return f"{len(rows)} 项契约断言通过", None
     if name in ("storage", "engine", "native"):
         path = folder / "commands.log"

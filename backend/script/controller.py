@@ -76,6 +76,7 @@ class Root:
         self.output_token = None
         self.images, self.stack, self.logs = {}, [], deque(maxlen=1000)
         self.released_images = OrderedDict()
+        self.counters: dict[str, int] = {}
         self.trace_stage2 = bool(config.binding_id and os.environ.get("ST_STAGE2_TRACE") == "isolated-window")
         self.api = ScriptApi(self)
         self.debugger = DebugSession(self) if config.debug else None
@@ -304,6 +305,7 @@ class Root:
             error = error_data(exc)
             reason = "timeout" if error["code"] == "WAIT_TIMEOUT" else error["code"]
         finally:
+            self.counters.clear()
             if self.export_enabled:
                 try:
                     self.controller.text_output("close", self.id)

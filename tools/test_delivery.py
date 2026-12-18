@@ -25,7 +25,8 @@ EXE = BIN / "ScreenTrigger.exe"
 CONTRACT = Path("dist/desktop/bin/ScreenTrigger.ContractTests/debug/ScreenTrigger.ContractTests.dll")
 PY = [sys.executable, "-B", "-X", "utf8"]
 PS = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File"]
-UI = ("assembly-ui", "properties", "conditions", "navigation", "cancel", "stop", "hotkeys", "picker", "flow-ui")
+UI = ("assembly-ui", "properties", "conditions", "navigation", "cancel", "stop", "hotkeys", "picker", "flow-ui", "variables-ui")
+VARIABLE_CARDS = tuple(f"{n:03}" for n in range(84, 89))
 MODES = ("assembly", "execution", "config", "protocol", "types", "faults", "points", "updates")
 ENGINE_MODULES = {
     "058": ("recognition_v2", "vision_contract", "ipc_contract"),
@@ -49,6 +50,8 @@ ENGINE_MODULES = {
     "079": ("vision_condition_evaluator", "text_export", "flow_phase2"),
     "080": ("execution_runtime", "input_proxy", "text_export", "flow_phase2"),
     "082": ("execution_runtime", "text_export", "flow_phase2"),
+    **{card: ("execution_runtime", "debug_service") for card in VARIABLE_CARDS},
+    "086": ("execution_runtime", "debug_service", "script_commands"),
 }
 MIGRATION = ("046", "047", "048")
 
@@ -73,7 +76,8 @@ JOBS = {
     **{name: (Job(title, "约 5–15 分钟", 1800, True) if name == "flow-ui" else Job(title, "约 1–3 分钟", 480, True)) for name, title in zip(UI, (
         "装配台策略、识别变量和比较保存重开", "脚本属性逐字段保存与取消", "目标多叶、锚点和缩放",
         "日志跳转、OCR 和颜色回填", "目标及单项工具取消与换图", "识别期间多根停止",
-        "字母及功能键模拟重复", "取消录制程序选择器", "二阶段流程块、循环、快捷键与断言 UI"), strict=True)},
+        "字母及功能键模拟重复", "取消录制程序选择器", "二阶段流程块、循环、快捷键与断言 UI",
+        "变量处理五类表单、遍历、取消、保存重开与执行"), strict=True)},
     "stage2-diagnostic": Job("专窗快捷键占用、消息队列与单击复验", "约 1–3 分钟", 300, True),
     "stage2-window": Job("WinUI 保存重开、专窗六路径与四项边界验证", "约 2–6 分钟", 480, True),
     "user-shell": Job("用户端导航、设置、取点、框选、导入与执行", "约 3–10 分钟", 1200, True),
@@ -107,12 +111,16 @@ GROUPS = {
     "062": ["engine", "assembly"], "063": ["engine", "stop", "input"],
     "064": ["engine", "execution", "cancel", "navigation", "user-shell"],
     "065": ["assembly", "assembly-ui"], "066": ["assembly", "assembly-ui"], "067": ["assembly", "assembly-ui"],
+    **{card: ["engine", "assembly", "variables-ui"] for card in VARIABLE_CARDS},
+    "086": ["engine", "assembly", "variables-ui", "native"],
+    "variables-retest": ["engine", "variables-ui"],
     "stage2-core": ["engine", "assembly"],
     "stage2": ["engine", "assembly", "flow-ui", "stage2-window"],
     **{f"{n:03}": ["engine", "assembly", "flow-ui"] for n in (68, 70, 72, 73, 74, 75, 81)},
     **{f"{n:03}": ["engine", "assembly", "flow-ui", "stage2-window"] for n in (69, 71, 76, 77, 78, 79, 80, 82, 83)},
 }
 LIMITS = {
+    "variables-ui": "隔离 WinUI 表单与保存稿，使用固定文字和输入替身，不测试真实 OCR 或物理输入。",
     "migration": "调试宿主与可控故障，未验证正式包迁移或系统级源写入审计。",
     "execution": "在共享执行控制器注入迟到响应和停止失败，未对四个真实入口逐一注入。",
     "hotkeys": "模拟按键不能替代真人物理长按，主窗失活路径另需核对。",
@@ -211,6 +219,14 @@ def kit_folder(name, work):
 
 
 def commands(name, out, work, archive=None, installed=None, display=None, items=(), blocked_diagnostic=None):
+    if name == "engine" and set(items) == {"variables-retest"}:
+        runtime = "backend.tests.test_execution_runtime.ExecutionRuntime."
+        yield [*PY, "-m", "unittest", "-v",
+               runtime + "test_variable_counters_by_root_iteration_and_child",
+               runtime + "test_variable_regex_groups_limits_and_recovery",
+               runtime + "test_variable_regex_stop_reaps_worker_and_clears_counters",
+               "backend.tests.test_script_commands.ValidateScriptCommandTest.test_preview_regex_contract"]
+        return
     if name in ("storage", "engine"):
         modules = ["root_inspect", "storage_fsops_lock"]
         if name == "engine":
@@ -222,10 +238,15 @@ def commands(name, out, work, archive=None, installed=None, display=None, items=
                                          if all_cases or card in selected for m in cases))
         yield [*PY, "-m", "unittest", "-v", *["backend.tests.test_" + m for m in modules]]
     elif name == "native":
-        yield ["cargo", "test", "--offline", "--locked", "--manifest-path", "native/host/Cargo.toml",
-               "--target-dir", "dist/native-host"]
+        command = ["cargo", "test", "--offline", "--locked", "--manifest-path", "native/host/Cargo.toml",
+                   "--target-dir", "dist/native-host"]
+        if "086" in items and set(items).issubset(VARIABLE_CARDS):
+            command.extend(["--lib", "routing_table_covers_full_command_catalog"])
+        yield command
     elif name in MODES:
         yield ["dotnet", CONTRACT, name, out / name]
+        if name == "assembly" and set(items).intersection(VARIABLE_CARDS):
+            yield [*PY, REPAIR / "verify_variables.py", out / name]
     elif name in ("quick-rates", "rates"):
         yield [*PY, "tools/probes/windows/p2/monitor_rates.py", out / "rates",
                *(["--short"] if name == "quick-rates" else [])]
@@ -245,6 +266,8 @@ def commands(name, out, work, archive=None, installed=None, display=None, items=
         yield [*PY, REPAIR / "seed_ui_remediation.py", work / "seed", name]
         yield [*PS, REPAIR / "ui_remediation_verify.ps1", "-Exe", EXE, "-Output", out / "window",
                "-Seed", work / "seed", "-Case", name]
+        if name == "variables-ui":
+            yield [*PY, REPAIR / "verify_variables.py", out / "window", "--ui"]
         if name == "flow-ui":
             yield [*PY, REPAIR / "verify_flow_execution.py", work / "seed", out / "window", CONTRACT]
     elif name == "migration":
@@ -529,12 +552,18 @@ def main():
     print("本次待测项目  " + "、".join(items), flush=True)
     for name in names:
         job = JOBS[name]
+        if name == "engine" and set(items) == {"variables-retest"}:
+            print("  engine         计数并发、正则预览、超时与停止恢复  约 1 分钟")
+            continue
+        if name == "native" and "086" in items and set(items).issubset(VARIABLE_CARDS):
+            print("  native         Rust 正则预览命令路由  约 1 分钟")
+            continue
         print(f"  {name:<14} {job.title}  {job.estimate}" + ("  [占用桌面]" if job.desktop else ""))
     desktop = sum(JOBS[k].desktop for k in names)
     print(f"合计 {len(names)} 项，其中 {desktop} 项占用桌面。构建与介质准备时间另计。")
     if not args.run and "engine" in names:
         print("引擎模块", *next(commands("engine", ROOT, ROOT, items=items))[len(PY)+3:])
-    if len(names) >= 5 or "flow-ui" in names or {"stage2-window", "stage2-diagnostic"} <= set(names):
+    if len(names) >= 5 or "flow-ui" in names or {"native", "variables-ui"} <= set(names) or {"stage2-window", "stage2-diagnostic"} <= set(names):
         print("合计可能超过 10 分钟。")
     if desktop:
         print("请保持 Windows 解锁并让出前台和键鼠。" +

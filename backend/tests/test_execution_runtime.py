@@ -80,12 +80,12 @@ class ExecutionRuntime(unittest.TestCase):
     def start(self, script, **params):
         return self.controller.execute(dict(script_id=script, display_id="d", **params))["execution_id"]
 
-    def await_state(self, root_id, status=None):
+    def await_state(self, root_id, status=None, timeout=5):
         with self.controller.changed:
             def wait():
                 state = self.controller.command("get_script_state", dict(execution_id=root_id))["state"]
                 return state if (state["status"] in TERMINAL or state["status"] == status) else None
-            state = self.controller.changed.wait_for(wait, timeout=5)
+            state = self.controller.changed.wait_for(wait, timeout=timeout)
             if state is None:
                 self.fail(f"执行未返回状态 {root_id}")
             if status:
@@ -141,6 +141,76 @@ class ExecutionRuntime(unittest.TestCase):
                 self.assertEqual(result["result"], 42)
                 self.assertEqual(self.input.leases[execution]["region"], region)
                 self.assertEqual(self.input.leases[execution]["allow_exit"], allow_exit)
+
+    def test_variable_counters_by_root_iteration_and_child(self):
+        child = self.save('return {execution_counter_v2("runs","add",1,false),'
+                          'execution_counter_v2("children","add",1,true)}')
+        parent = self.save(f'''
+            local c = execution_counter_v2
+            c("runs","init",0,false)
+            local runs = c("runs","add",1,false)
+            if runs%2 == 0 then c("fail","add",1,false) end
+            wait(0.02)
+            return {{runs,c("fail","read",0,false),call_script({json.dumps(child)})}}
+        ''')
+        # Hold the start gate until both distinct roots and the duplicate request are registered.
+        with self.controller.changed:
+            first = self.start(parent, mode="count", iterations=5, client_run_id="count-1")
+            self.assertEqual(first, self.start(parent, mode="count", iterations=5, client_run_id="count-1"))
+            second = self.start(parent, mode="count", iterations=3)
+            self.assertNotEqual(first, second)
+            self.assertEqual(set(self.controller.roots), {first, second})
+        for root, n in [(first, 5), (second, 3)]:
+            self.assertEqual(self.await_state(root, "completed")["result"], [n, n//2, [n, n]])
+        self.assertEqual(self.await_state(self.start(parent), "completed")["result"], [1, 0, [1, 1]])
+
+    def test_variable_regex_stop_reaps_worker_and_clears_counters(self):
+        import multiprocessing
+        from unittest.mock import patch
+        from backend.script.api import variables
+
+        started = []
+        def track(**kwargs):
+            worker = original(**kwargs)
+            started.append(worker)
+            return worker
+
+        original = variables.WorkerProcess
+        script = self.save('execution_counter_v2("runs","add",1,false); '
+                           'regex_extract_v2(string.rep("a",2000).."!","(a+)+$",0,"first"); click()')
+        with patch.object(variables, "WorkerProcess", track):
+            root = self.start(script)
+            deadline = time.monotonic() + 3
+            while not (started and started[0].pid) and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertTrue(started and started[0].pid)
+            self.controller.stop_all()
+            self.await_state(root, "cancelled")
+        self.assertNotIn(started[0], multiprocessing.active_children())
+        self.assertEqual(self.input.actions, [])
+        next_script = self.save('return {execution_counter_v2("runs","read",0,false),'
+                                'regex_extract_v2("ok","ok",0,"first")}')
+        self.assertEqual(self.await_state(self.start(next_script), "completed")["result"], [0, "ok"])
+
+    def test_variable_regex_groups_limits_and_recovery(self):
+        source = r'''
+            local r = regex_extract_v2
+            local t = "订单 AB-123，金额 45.60"
+            local function rejected(s,p,g,code)
+                local ok,e = pcall(r,s,p,g,"all")
+                assert(not ok and e.code==code)
+            end
+            rejected(t,"(",0,"INVALID_PARAMS")
+            rejected(t,"abc",1,"INVALID_PARAMS")
+            rejected(string.rep("a",257),"a",0,"RESOURCE_LIMIT")
+            rejected(string.rep("a",32769),"a",0,"INVALID_PARAMS")
+            rejected(string.rep("a",2000).."!","(a+)+$",0,"WAIT_TIMEOUT")
+            return {r(t,"([A-Z]+-\\d+)",1,"first"),r(t,"\\d+\\.\\d+",0,"all"),
+                    r(t,"xyz",0,"first"),r(t,"xyz",0,"all"),r("a","(b)?a",1,"all"),
+                    r("ab","(?=b)",0,"first")}
+        '''
+        state = self.await_state(self.start(self.save(source)), "completed", timeout=30)
+        self.assertEqual(state["result"], ["AB-123", ["45.60"], None, [], [None], ""])
 
     def test_modes_calls_copy_logs_and_one_lease(self):
         child = self.save('args.a[1]=9; print("child", args.a[1]); return json_array({args.a[1],json_null})',

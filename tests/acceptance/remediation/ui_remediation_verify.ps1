@@ -551,6 +551,84 @@ function Test-StageSources {
     }
 }
 
+function Test-Variables {
+    Navigate-To 'NavScripts'
+    Click-Id 'NewScript'
+    Set-IdValue 'ScriptName' 'Variables084To088'
+    Set-Switch 'ScriptMode' $false
+
+    function Add-DataRow($group, $action, $name, $fields) {
+        Click-Id "AddStep_$group"
+        if ($action) { Select-Combo (Control 'DataOperation') $action }
+        foreach ($id in $fields.Keys) {
+            if ($id -in 'DataInputType','DataLeftUnit','DataScope') {
+                Select-Combo (Control $id) $fields[$id]
+            } else { Set-IdValue $id $fields[$id] }
+        }
+        if ($name -eq 'orderNo') {
+            $record['previews'] = @()
+            foreach ($probe in @(@('(', '正则表达式无效'), @('()', '空串'), @('([A-Z]+-\d+)', 'AB-123'))) {
+                $pattern, $expected = $probe
+                Set-IdValue 'DataRight' $pattern
+                $sample = [ordered]@{ pattern=$pattern; expected=$expected; actual=$null; matched=$false }
+                $record.previews += $sample
+                Click-Id 'DataPreview'
+                $null = Wait-For {
+                    $result = Find-Id 'DataPreviewResult'
+                    $sample.actual = if ($result) { $result.Current.Name } else { $null }
+                    $sample.ready = (Find-Id 'DataPreview').Current.IsEnabled
+                    $sample.input = Read-IdValue 'DataRight'
+                    $sample.matched = $sample.ready -and $sample.input -ceq $pattern -and
+                        $null -ne $sample.actual -and $sample.actual.Contains($expected)
+                    $sample.matched
+                } "regex preview $expected"
+                Observe 'preview' $sample.actual
+                if ($pattern -eq '(') { Screenshot 'regex-invalid' }
+                if ($pattern -eq '()') {
+                    Set-IdValue 'DataRight' 'changed'
+                    $null = Wait-For {
+                        $previous = Find-Id 'DataPreviewResult'
+                        !$previous -or !$previous.Current.Name
+                    } 'previous preview cleared on input change'
+                    $record['preview_cleared'] = $true
+                }
+            }
+        }
+        Set-IdValue 'DataName' $name
+        Click-Id 'PrimaryButton'
+        $null = Wait-For { !(Find-Id 'DataName') -and (Find-Id 'AssemblySteps').Current.IsEnabled } "added $name"
+        $null = Wait-For { Test-OwnedFocus 'AssemblySteps' } "keyboard focus after $name"
+    }
+
+    Add-DataRow '数学与坐标运算' '' 'pixel' ([ordered]@{ DataLeftUnit='screen_physical'; DataInput='-120'; DataRight='5' })
+    Add-DataRow '文本处理' '分割' 'parts' ([ordered]@{ DataInputType='文本'; DataInput='甲..乙'; DataRight='.' })
+    Add-DataRow 'OCR 正则提取' '' 'orderNo' ([ordered]@{ DataInputType='文本'; DataInput='订单 AB-123，金额 45.60'; DataRight='([A-Z]+-\d+)'; DataField='1' })
+    Add-DataRow '运行与失败计数' '增加' 'runCount' ([ordered]@{ DataScope='整次执行'; DataCounter='runs'; DataInput='1' })
+    Add-DataRow '列表与数组' '长度' 'size' ([ordered]@{ DataInput='parts' })
+    Click-Id 'AddStep_遍历列表与识别明细'
+    Set-IdValue 'FlowForVar' 'parts'
+    Click-Id 'PrimaryButton'
+    $null = Wait-For { !(Find-Id 'FlowForVar') -and (Find-Id 'AssemblySteps').Current.IsEnabled } 'traversal'
+    Set-Switch 'ScriptMode' $true
+    Assert-CurrentLuaSyntax 'variables'
+    $source = Read-IdValue 'ScriptSource'
+    $row = Save-FlowRevision 1 'variables.lua' $source 'Variables084To088'
+    Open-Script $row
+    Set-Switch 'ScriptMode' $false
+    $null = Find-AssemblyRow { (Item-Text $_) -match 'orderNo' } 'regex variable'
+    Click-Id 'EditStep'
+    if ((Read-IdValue 'DataRight') -cne '([A-Z]+-\d+)') { throw 'Lost regex pattern' }
+    Set-IdValue 'DataRight' 'discard'
+    Screenshot 'variables-cancel'
+    Click-Id 'CloseButton'
+    $null = Wait-For { !(Find-Id 'DataName') } 'cancel variable edit'
+    Set-Switch 'ScriptMode' $true
+    if ((Read-IdValue 'ScriptSource') -cne $source) { throw 'Variable source changed on reopen or cancel' }
+    $record.checks['variables'] = @{ sha256=$row.source_sha256; id=$row.id; revision=$row.revision }
+    Click-Id 'BackScripts'
+    Observe 'variables' 'Five forms, list traversal, keyboard focus, syntax, save/reopen, cancel'
+}
+
 function Test-FlowUi {
     Navigate-To 'NavScripts'
     Click-Id 'NewScript'
@@ -1216,6 +1294,7 @@ try {
     switch ($Case) {
         'stage2-sources' { Test-StageSources }
         'assembly-ui' { Test-Assembly }
+        'variables-ui' { Test-Variables }
         'properties'  { Test-Properties }
         'conditions'  { Test-Conditions }
         'navigation'  { Test-Navigation }

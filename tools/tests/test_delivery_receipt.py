@@ -28,6 +28,16 @@ def fixture(folder, name):
              dict(scenario=name, status="COMPLETED", steps=[dict(detail="模拟观察")], unobserved=[],
                   syntax_checks=[dict(phase=p, status="PASS", message="语法检查通过", unchanged=True)
                                  for p in ("add", "change", "remove", "variables")] if name=="assembly-ui" else []))
+        if name == "variables-ui":
+            source = folder / "window/variables.lua"
+            source.write_bytes(b"-- synthetic")
+            sha = hashlib.sha256(source.read_bytes()).hexdigest()
+            save(folder / "window/ui_remediation_receipt.json",
+                 dict(scenario=name, status="COMPLETED", checks={"variables": dict(id="sample", revision=1, sha256=sha)},
+                      previews=[dict(matched=True, actual=text) for text in ("正则表达式无效", "空串", "AB-123")],
+                      preview_cleared=True))
+            save(folder / "window/variable-run.json",
+                 dict(verified=True, sha256=sha, state=dict(result=[-115, ["甲", "", "乙"], "AB-123", 5, 3])))
         if name == "flow-ui":
             navigation = {
                 phase: dict(row=row, matched=True, foreground=True, owned=True, in_list=True,
@@ -232,6 +242,37 @@ class ReceiptTests(unittest.TestCase):
         self.finish(report, row)
         self.assertEqual(row["status"], "PARTIAL")
         self.assertIn("6 项通过，1 项忽略", row["actual"])
+
+    def test_variable_retest_and_missing_preview(self):
+        items = ["variables-retest"]
+        report = self.plan(items)
+        self.assertEqual([j["name"] for j in report["jobs"]], ["engine", "variables-ui"])
+        engine, ui = report["jobs"]
+        self.assertEqual(engine["cards"], ["086", "087"])
+        self.assertEqual(ui["cards"], list(delivery.VARIABLE_CARDS))
+        command, = delivery.commands("engine", self.base, self.base, items=items)
+        self.assertEqual(len(command[len(delivery.PY) + 3:]), 4)
+        self.assertTrue(any(c.endswith(".test_variable_counters_by_root_iteration_and_child") for c in command))
+        folder = self.base / "variables-ui"
+        fixture(folder, "variables-ui")
+        path = folder / "window/ui_remediation_receipt.json"
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        data["previews"][0]["actual"] = ""
+        save(path, data)
+        self.finish(report, ui)
+        self.assertEqual(ui["status"], "PARTIAL")
+
+    def test_variable_selection_and_source_binding(self):
+        report = self.plan(list(delivery.VARIABLE_CARDS))
+        jobs = {row["name"]: row for row in report["jobs"]}
+        self.assertEqual(set(jobs), {"engine", "native", "assembly", "variables-ui"})
+        self.assertTrue(all(row["tests"] == ["TEST-027"] for row in jobs.values()))
+        self.assertEqual(jobs["native"]["cards"], ["086"])
+        folder = self.base / "variables-ui"
+        fixture(folder, "variables-ui")
+        (folder / "window/variables.lua").write_bytes(b"-- changed")
+        self.finish(report, jobs["variables-ui"])
+        self.assertEqual(jobs["variables-ui"]["status"], "FAILED")
 
     def test_driver_formats(self):
         report = self.plan(list(delivery.JOBS), list(delivery.JOBS))

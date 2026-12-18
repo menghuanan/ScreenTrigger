@@ -666,15 +666,17 @@ public sealed partial class AssemblyView
     }
 
     // --- 070 Fixed For Loop ---
-    private async Task ConfigureFor(int editIndex = -1, FlowStep? prior = null)
+    private async Task ConfigureFor(int editIndex = -1, FlowStep? prior = null, bool traverse = false)
     {
+        traverse |= prior?.CountMode == "list";
         var plan = editIndex < 0 ? ResolveInsertion() : default;
         var scopeVars = FlowValidator.CollectVisibleVariables(steps, editIndex >= 0 ? editIndex : plan.At);
 
         var panel = new StackPanel { Spacing = 8, MinWidth = 340 };
         panel.Children.Add(new TextBlock
         {
-            Text = "局部定次循环仅控制当前脚本代码块（0 次不执行，负数或非整数将被拒绝），独立于工作页的“整脚本运行次数”。",
+            Text = traverse ? "输入列表或识别明细，如 result.matches。按顺序从 1 开始，空列表跳过，json_null 占一项。可在循环内读取 item.text 等字段。"
+                : "局部定次循环仅控制当前脚本代码块（0 次不执行，负数或非整数将被拒绝），独立于工作页的“整脚本运行次数”。",
             TextWrapping = TextWrapping.Wrap,
             Style = (Style)Application.Current.Resources["CaptionTextBlockStyle"]
         });
@@ -683,10 +685,18 @@ public sealed partial class AssemblyView
         var varPick = MakeCombo("可见次数变量", scopeVars.Keys.Prepend("选择变量…"));
         var varBox = MakeBox("变量 / 字段路径", prior?.CountVar ?? "", "FlowForVar");
         var idxBox = MakeBox("循环索引变量名（可选，留空用 _，如 i）", prior?.IndexVar ?? "", "FlowForIndex");
+        var itemBox = MakeBox("元素变量名", prior?.ResultVar ?? "item", "FlowForItem");
+        if (traverse)
+        {
+            modeBox.Visibility = Visibility.Collapsed;
+            varPick.Header = "可见变量";
+            idxBox.Header = "索引变量名";
+            idxBox.Text = prior?.IndexVar ?? "i";
+        }
 
         void RefreshVis()
         {
-            bool useVar = ((string)modeBox.SelectedItem).Contains("变量", StringComparison.Ordinal);
+            bool useVar = traverse || ((string)modeBox.SelectedItem).Contains("变量", StringComparison.Ordinal);
             literalBox.Visibility = useVar ? Visibility.Collapsed : Visibility.Visible;
             varPick.Visibility = varBox.Visibility = useVar ? Visibility.Visible : Visibility.Collapsed;
         }
@@ -694,12 +704,13 @@ public sealed partial class AssemblyView
         varPick.SelectionChanged += (_, _) => { if (varPick.SelectedIndex > 0) varBox.Text = (string)varPick.SelectedItem; };
         RefreshVis();
         panel.Children.Add(modeBox); panel.Children.Add(literalBox); panel.Children.Add(varPick); panel.Children.Add(varBox); panel.Children.Add(idxBox);
+        if (traverse) panel.Children.Add(itemBox);
 
         List<ScriptStep>? nextSteps = null;
         string? nextTrailing = null;
         int focusIdx = editIndex;
         bool openVirt = false;
-        bool ok = await RunValidatedDialogAsync(prior == null ? "定次循环 (For)" : "编辑定次循环", panel,
+        bool ok = await RunValidatedDialogAsync(traverse ? "遍历列表与识别明细" : prior == null ? "定次循环 (For)" : "编辑定次循环", panel,
             prior == null ? "添加循环" : "应用", _ =>
             {
                 bool useVar = ((string)modeBox.SelectedItem).Contains("变量", StringComparison.Ordinal);
@@ -711,7 +722,8 @@ public sealed partial class AssemblyView
                     Kind = FlowKind.For,
                     Id = id,
                     LoopId = prior?.LoopId ?? id,
-                    CountMode = useVar ? "variable" : "literal",
+                    CountMode = traverse ? "list" : useVar ? "variable" : "literal",
+                    ResultVar = traverse ? itemBox.Text.Trim() : null,
                     CountLiteral = literalBox.Text.Trim(),
                     CountVar = cVar,
                     CountAllowCustom = cCustom,

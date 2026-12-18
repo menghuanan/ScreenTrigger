@@ -179,7 +179,7 @@ internal sealed record FlowStep
     // Branches / Loops / Conditions
     public ConditionExpr? Condition { get; init; }
     public string? LoopId { get; init; }
-    public string? CountMode { get; init; }       // "literal" | "variable"
+    public string? CountMode { get; init; }       // literal | variable | list (ResultVar is the item)
     public string? CountLiteral { get; init; }
     public string? CountVar { get; init; }
     public bool CountAllowCustom { get; init; }
@@ -287,6 +287,7 @@ internal sealed record FlowStep
         FlowKind.Switch => $"多分支 Switch · {DescribeSwitchSource()}",
         FlowKind.SwitchCase => $"分支 Case · {DescribeCaseLiteral()}",
         FlowKind.SwitchDefault => "默认分支 Default",
+        FlowKind.For when CountMode == "list" => $"遍历 {CountVar} · {IndexVar}, {ResultVar}",
         FlowKind.For => $"定次循环 · {DescribeFor()}",
         FlowKind.While => $"条件循环 (While) · {Condition?.Describe() ?? ""}{FormatTimingTag()}",
         FlowKind.Repeat => $"后测循环 (Repeat){FormatTimingTag()}",
@@ -463,6 +464,14 @@ internal sealed record FlowStep
     private string RenderFor()
     {
         string idx = string.IsNullOrWhiteSpace(IndexVar) ? "_" : NeedIdent(IndexVar);
+        if (CountMode == "list")
+        {
+            string item = NeedIdent(ResultVar);
+            if (idx == item || string.IsNullOrWhiteSpace(IndexVar))
+                throw new FormatException("遍历需要不同的索引名和元素名。");
+            string list = VariableStep.Access(CountVar ?? "");
+            return $"for {idx}, {item} in ipairs((function(t) {DataOptions.CheckList}return t end)({list})) do";
+        }
         if (CountMode == "variable")
         {
             string expr = VariableStep.Access(CountVar ?? "", allowCustomFields: CountAllowCustom);

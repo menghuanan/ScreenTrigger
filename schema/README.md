@@ -36,3 +36,5 @@ TASK-031 的 `anchoredPoint` 使用 [共享坐标向量](anchor-cases.json)。Py
 - `contract-cases.json` version 2（TASK-006 扩展 type_validation/config_patch/configLimits）；envelope/types/config schema 随 TASK-005/006 初版交付。后续语义变更递增版本，旧证据按仓库约定登记 STALE。
 
 TASK-058 使用独立的[结果格式](recognition-v2.schema.json)与[共享向量](recognition-v2.cases.json)。三端读取相同样本。非有限数用字符串表示非法分数，另由 Python 构造 NaN。旧向量保持原样。
+
+TASK-086 的 preview_regex 使用通用请求和响应信封，参数与返回值见[正反向量](regex-preview.cases.json)和 [03](../docs/03-IPC协议.md)。Python 命令测试核对严格字段、类型及空值语义，Rust 仅路由，WinUI 解析 value。

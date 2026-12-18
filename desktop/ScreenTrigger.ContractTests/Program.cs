@@ -68,6 +68,7 @@ internal static class Program
 
     private static async Task AssemblyCases()
     {
+        await Check("084-088/variables", () => Task.FromResult<object?>(VariableCases.Write(output)));
         const string sample = "中文ñ🙂\n\"\\\t\u0001\"); stop_script() --";
         foreach (var action in ScreenTrigger.User.ScriptAssembly.Actions)
             await Check("assembly/" + action.Name, () => {

@@ -37,6 +37,7 @@ _SCRIPT_COMMAND_PARAMS: Dict[str, Tuple[str, ...]] = {
     "delete_script": ("script_id", "expected_revision"),
     "set_script_hotkey": ("script_id", "expected_revision", "hotkey"),
     "validate_script": ("source",),
+    "preview_regex": ("text", "pattern", "group", "mode"),
     "compile_recording": ("scope", "actions", "interrupted", "suggest_name"),
 }
 
@@ -99,7 +100,9 @@ def _optional_int(
 # ---------------------------------------------------------------------------
 
 def register_script_commands(dispatcher: Any, service: ScriptService) -> None:
-    """把 5 条脚本命令注册到 dispatcher；错误归一为 DispatcherError（06 四字段）。"""
+    """注册脚本命令并归一化错误。"""
+    from threading import Lock
+    preview_slot = Lock()
 
     def _wrap(command: str, handler: Callable[[Dict[str, Any]], Dict[str, Any]]):
         allowed = _SCRIPT_COMMAND_PARAMS[command]
@@ -191,6 +194,20 @@ def register_script_commands(dispatcher: Any, service: ScriptService) -> None:
     dispatcher.register("set_script_hotkey", _wrap("set_script_hotkey", _cmd_set_hotkey))
     dispatcher.register("delete_script", _wrap("delete_script", _cmd_delete_script))
     dispatcher.register("validate_script", _wrap("validate_script", _cmd_validate_script))
+
+    def _preview(params):
+        from ..script.api.variables import regex_extract
+        from ..script.cancel import ExecutionGate
+        if not preview_slot.acquire(blocking=False):
+            raise StorageError("BUSY", "正在预览正则表达式", retryable=True)
+        try:
+            args = [_require_present(params, key) for key in _SCRIPT_COMMAND_PARAMS["preview_regex"]]
+            return {"value": regex_extract(ExecutionGate(), *args)}
+        finally:
+            preview_slot.release()
+
+    dispatcher.register("preview_regex", _wrap("preview_regex", _preview))
+
     def _cmd_compile_recording(params):
         if "suggest_name" in params and type(params["suggest_name"]) is not bool:
             raise StorageError("INVALID_PARAMS", "suggest_name 必须为布尔值", field="suggest_name")

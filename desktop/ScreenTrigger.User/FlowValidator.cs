@@ -187,6 +187,7 @@ internal static class FlowValidator
                         var frame = new Dictionary<string, string>(StringComparer.Ordinal);
                         if (row.Flow?.Kind == FlowKind.For && FlowStep.IsValidLuaVarName(row.Flow.IndexVar))
                             frame[row.Flow.IndexVar!] = "数值";
+                        if (row.Flow is { CountMode: "list", ResultVar: { } item }) frame[item] = "任意";
                         scope.Push((false, frame));
                         break;
                     }
@@ -459,6 +460,7 @@ internal static class FlowValidator
 
     private static string InferVarStepType(VariableStep vs, Func<string, string> resolve)
     {
+        if (vs.Data != null) return vs.Data.ResultType(vs, resolve);
         if (vs.Query) return VariableStep.FieldType("result", vs.Field);
         if (!vs.Reference) return vs.Operation;
         string left = resolve(vs.Input);
@@ -683,6 +685,8 @@ internal static class FlowValidator
                         for (int k = 1; k < toks.Count && toks[k].Text is not ("=" or "in"); k++)
                             if (toks[k].Text != ",") next.Vars.TryAdd(toks[k].Text, "任意");
                     }
+                    if (row.Flow is { CountMode: "list", ResultVar: { } item, CountVar: { } path })
+                        next.Vars[item] = DataOptions.ItemType(ResolveTemp(path));
                     temp.Push(next);
                     continue;
                 }
@@ -842,7 +846,8 @@ internal static class FlowValidator
                         if (vs.Assign)
                         {
                             if (owner == null) Reject("变量尚未声明。");
-                            if (owner!.Vars[vs.Name] != resultType && owner.Vars[vs.Name] != "任意" && resultType != "任意")
+                            if (owner!.Vars[vs.Name] != resultType && owner.Vars[vs.Name] != "任意" && resultType != "任意"
+                                && !(owner.Vars[vs.Name] == "空数组" && resultType == "任意[]"))
                                 Reject("赋值类型与变量声明不一致。");
                             owner.Vars[vs.Name] = resultType;
                             owner.VarSteps[vs.Name] = vs;
@@ -910,6 +915,8 @@ internal static class FlowValidator
                         for (int k = 1; k < toks.Count && toks[k].Text is not ("=" or "in"); k++)
                             if (toks[k].Text != ",") l.Vars.TryAdd(toks[k].Text, "任意");
                     }
+                    if (row.Flow is { CountMode: "list", ResultVar: { } item, CountVar: { } path })
+                        l.Vars[item] = DataOptions.ItemType(ResolveStrict(lineNo, path));
                     scope.Push(l);
                 }
                 else if (op is "do" or "function" or "local_function")
@@ -943,6 +950,8 @@ internal static class FlowValidator
                         Reject("等待结果须赋给已声明的结果变量。");
                     break;
                 case FlowKind.For:
+                    if (f.CountMode == "list" && !DataOptions.IsList(resolveStrict(lineNo, f.CountVar ?? "")))
+                        Reject("遍历需要列表或识别结果的 matches 字段。");
                     if (f.CountMode == "variable")
                     {
                         string ct = resolveStrict(lineNo, f.CountVar ?? "");
@@ -1168,10 +1177,10 @@ internal static class FlowValidator
                             {
                                 (_, "任意") => true,
                                 ("string", "文本") => true,
-                                ("number", "数值") => true,
+                                ("number", var t) when DataOptions.Numeric(t) => true,
                                 ("boolean", "布尔") => true,
                                 ("object", "result" or "data" or "match" or "point" or "rect" or "rgb" or "image" or "dispatch") => true,
-                                ("array", var t) when t.EndsWith("[]", StringComparison.Ordinal) => true,
+                                ("array", var t) when DataOptions.IsList(t) => true,
                                 _ => false
                             };
                             if (!compat) Reject($"子脚本参数 {pName} 需要 {pType}，当前变量类型为 {varType}。");

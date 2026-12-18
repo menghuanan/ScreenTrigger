@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import io
 import itertools
+import json
+from pathlib import Path
 import os
 import sys
 import tempfile
@@ -213,6 +215,19 @@ class ValidateScriptCommandTest(_CommandFixture):
             response["data"]["diagnostics"],
             [{"line": 2, "column": None, "message": "boom"}],
         )
+
+    def test_preview_regex_contract(self):
+        vectors = Path(_REPO_ROOT, "schema", "regex-preview.cases.json")
+        for i, vector in enumerate(json.loads(vectors.read_bytes())):
+            with self.subTest(vector=i):
+                response = self._request("preview_regex", vector["params"], f"preview-{i}")
+                if "data" in vector:
+                    self.assertTrue(response["success"], response)
+                    self.assertEqual(response["data"], vector["data"])
+                else:
+                    self.assertFalse(response["success"], response)
+                    self.assertEqual(response["error"]["code"], "INVALID_PARAMS")
+                    self.assertEqual(response["error"]["details"]["field"], vector["field"])
 
     def test_validate_script_invalid_source(self):
         response = self._request("validate_script", {"source": 123})

@@ -79,6 +79,8 @@ public sealed partial class ScriptsView : UserControl
         this.session = session; this.work = work; this.hub = hub;
         recordingTimer.Tick += PollRecording;
         Assembly.Run = session.Run;
+        Assembly.PreviewRegex = async (text, pattern, group, mode) =>
+            (await session.Call("preview_regex", new { text, pattern, group, mode })).GetProperty("value");
         Assembly.Filter = () => (GroupFilter.SelectedItem as CatalogItem)?.Id;
         Assembly.PickPoint = work.PickPoint;
         Assembly.PickRect = work.PickRect;

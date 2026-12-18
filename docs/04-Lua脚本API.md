@@ -185,3 +185,10 @@ local r = find_text_v2("确定")
 local hit = r.found and r.matches[1].confidence >= 0.9
 return {hit=hit, matches=r.matches}
 ```
+
+## 变量处理（084–088）
+
+装配台把运算、字面文本处理、本次调用计数和数组操作生成普通 Lua 5.4。变量与常量分开编码。两个新增函数只在脚本 VM 内注册，沿用现有 JSON 桥、取消信号和错误表，装配台通过 preview_regex 预览固定样本，提取规则与运行时一致。
+
+- `regex_extract_v2(text, pattern, group, mode)` 使用 Python re。group 为非负整数，0 表示整体。模式 first 返回首个捕获文本，未命中或可选组未参与返回 json_null。all 返回按顺序非重叠匹配的数组，无匹配为 []，未参与的组保留 json_null。零长度命中是空串。例 `regex_extract_v2("订单 AB-123，金额 45.60", [[金额 (\d+\.\d+)]], 1, "first")` 返回 "45.60"。
+- `execution_counter_v2(name, op, value, include_children)` 返回整次执行内的当前整数。init 仅首次设初值，add 加有符号增量，reset 重新设值，read 只读（传 0）。未初始化读作 0。子调用传 false 只读，传 true 与根共享同名值。每次实际执行一次更新，查询状态不计数。根结束即清除，无磁盘写入。

@@ -136,6 +136,7 @@ TargetDraft 为 `{name,group_id?,image_id,anchor_condition_id,conditions,storage
 | set_script_hotkey | {script_id:string,expected_revision:int,hotkey:string或null} | {script:Script}。null 清除绑定，重复绑定返回原修订，同键占用返回 HOTKEY_CONFLICT。 |
 | delete_script | {script_id:string,expected_revision:int} | {ok:true} |
 | validate_script | {source:string} | {valid:boolean,diagnostics:array} |
+| preview_regex | {text:string,pattern:string,group:非负整数,mode:first 或 all} | {value:见 [02](02-数据结构.md) 正则预览}，只读、单并发，限额同 [06](06-边界条件与约束.md) |
 
 update_target 白名单：name/group_id/conditions/anchor_condition_id/metadata；替换图片使用 image_id+storage_mode（宿主转 ImageAsset），不得传任意路径。更新 script 必须同时提供 ID 和 expected_revision；新建两者均省略。修改与删除影响活动执行的规则见 F02。搜索合并到 list_targets.query，不另设 search_targets。
 
@@ -197,7 +198,7 @@ Breakpoint=`{id,script_id,source_hash,line,enabled}`，line 为 ≥1 的可执�
 | preview_catalog_restore | {backup_id} | {job_id}；result 含 backup_id、generation、counts、expected_current、expected_backup、current_state |
 | restore_catalog_backup | {backup_id,expected_current,expected_backup} | {job_id}；result 含 generation、protection。成功后发送 catalog_changed |
 
-P3 新增上述四条备份命令（当时公开目录 69 条），自动化扩展阶段后续补入图像裁剪、模型管理、录制控制等命令（详见 `native/host/src/ipc/types.rs` 静态路由表，共 86 条：含 19 条宿主命令与 67 条引擎命令；内部通道命令如 `stop_active_executions`、`binding_state_changed`、`register_host_frame` 不入公开 UI 路由表）。长操作用 get_job 查询。用户在确认恢复前可以取消对话框。存储写作业开始后 cancel_job 返回 cancelled=false，终态按实际指针提交结果记录。预览后当前指针或备份指纹改变返回 CONFLICT，客户端重新预览。CLI 复用相同的数据根锁、预览指纹和恢复实现。
+P3 新增上述四条备份命令（当时公开目录 69 条），自动化扩展阶段后续补入图像裁剪、模型管理、录制控制等命令（详见 `native/host/src/ipc/types.rs` 静态路由表，加入正则预览后共 87 条，含 19 条宿主命令与 68 条引擎命令；内部通道命令如 `stop_active_executions`、`binding_state_changed`、`register_host_frame` 不入公开 UI 路由表）。长操作用 get_job 查询。用户在确认恢复前可以取消对话框。存储写作业开始后 cancel_job 返回 cancelled=false，终态按实际指针提交结果记录。预览后当前指针或备份指纹改变返回 CONFLICT，客户端重新预览。CLI 复用相同的数据根锁、预览指纹和恢复实现。
 
 输入通过 host_request/input_action 处理；不向 WinUI 客户端提供绕过 execution_id/lease 的裸 move_mouse/click_mouse/type_text 入口。手动输入测试需专用一次性 RunConfig，同样受停止与区域约束。旧 set_region_limit/clear_region_limit 已合并入启动配置，运行中不能扩权。热键注册归配置事务管理，不给 UI 任意 unregister 停止热键的命令。
 

@@ -75,6 +75,11 @@ public sealed partial class AssemblyView : UserControl
         foreach (var label in new[] { "保存识别结果", "设置变量", "比较与逻辑" })
             AddFlowButton(label, () => ConfigureVariable(label));
 
+        AddHeader("变量处理");
+        foreach (var group in DataOptions.Groups.Keys)
+            AddFlowButton(group, () => ConfigureData(group));
+        AddFlowButton("遍历列表与识别明细", () => ConfigureFor(traverse: true));
+
         AddHeader("流程编排与分支");
         AddFlowButton("条件分支 (如果)", () => ConfigureIfOrElseIf(FlowKind.If));
         AddFlowButton("否则如果 (ElseIf)", () => InsertElseBranch(isElse: false), "否则如果");
@@ -585,6 +590,11 @@ public sealed partial class AssemblyView : UserControl
         int i = vr.StepIndex;
         if (steps[i].Variable is { } variable)
         {
+            if (variable.Data != null)
+            {
+                await ConfigureData(DataOptions.Group(variable.Operation), i);
+                return;
+            }
             await ConfigureVariable(variable.Query ? "保存识别结果" :
                 VariableStep.Tests.Contains(variable.Operation) ? "比较与逻辑" : "设置变量", i);
             return;

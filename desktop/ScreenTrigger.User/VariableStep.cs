@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 namespace ScreenTrigger.User;
@@ -9,6 +10,10 @@ namespace ScreenTrigger.User;
 internal sealed record VariableStep(string Name, string Display, string Operation, string Input = "",
     string Field = "", string Right = "", string RightType = "数值", bool Assign = false)
 {
+    // No extra bytes in existing v2 markers. Editing requires an exact source round trip.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DataOptions? Data { get; init; }
+
     internal static readonly Dictionary<string, string> Queries = new()
     {
         ["文字定位"] = "find_text", ["读取 OCR"] = "ocr", ["目标识别"] = "find_target",
@@ -131,6 +136,10 @@ internal sealed record VariableStep(string Name, string Display, string Operatio
 
     internal static void CheckCompareTypes(string op, string left, string right)
     {
+        if (DataOptions.Numeric(left) && DataOptions.Numeric(right) && left != "数值" && right != "数值" && left != right)
+            throw new FormatException("不能比较不同空间的坐标。");
+        if (DataOptions.Numeric(left)) left = "数值";
+        if (DataOptions.Numeric(right)) right = "数值";
         bool binary = BinaryOps.Contains(op);
         if (binary && left != "任意" && right != "任意" && left != right)
             throw new FormatException("左右值类型不同，请先显式转换。");
@@ -144,6 +153,7 @@ internal sealed record VariableStep(string Name, string Display, string Operatio
 
     string Expression()
     {
+        if (Data != null) return Data.Expression(this);
         if (Query) return QuerySource();
         if (!Reference) return FormatLiteral(Operation, Input);
         string left = Access(Input);
@@ -247,8 +257,9 @@ internal sealed record VariableStep(string Name, string Display, string Operatio
                 var next = s with
                 {
                     Name = s.Name == old ? name : s.Name,
-                    Input = s.Reference ? Replace(s.Input) : s.Input,
-                    Right = s.Binary && s.RightType == "引用字段" ? Replace(s.Right) : s.Right
+                    Input = s.Reference || s.Data?.InputType == "引用字段" ? Replace(s.Input) : s.Input,
+                    Right = (s.Binary || s.Data != null) && s.RightType == "引用字段" ? Replace(s.Right) : s.Right,
+                    Field = s.Data != null && s.Operation == "条件累加" ? Replace(s.Field) : s.Field
                 };
                 if (next != s) rows[i] = next.Row(rows[i]);
             }

@@ -650,6 +650,7 @@ class SidecarApp:
             if script_service is not None:
                 script_service.emitter = emitter
                 register_script_commands(self.dispatcher, script_service)
+                self.dispatcher.enable_workers("preview_regex")
 
         # TASK-013：识别基座服务（6 条识别命令：recognize_text/match_template/
         # match_contour/detect_color/evaluate_target_conditions/test_recognition）。

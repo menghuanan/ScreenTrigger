@@ -276,7 +276,7 @@ const HOST_COMMANDS: [&str; 6] = [
 
 /// 引擎业务命令（§5.2 第三类；转发 Python → 骨架期 UNKNOWN_COMMAND，
 /// 业务 handler 属 M03–M07）。
-const ENGINE_COMMANDS: [&str; 49] = [
+const ENGINE_COMMANDS: [&str; 50] = [
     "list_ocr_models",
     "preview_ocr_model_change",
     "apply_ocr_model_change",
@@ -309,6 +309,7 @@ const ENGINE_COMMANDS: [&str; 49] = [
     "set_script_hotkey",
     "delete_script",
     "validate_script",
+    "preview_regex",
     "compile_recording",
     // 运行与调试
     "execute_script",
@@ -468,7 +469,8 @@ mod tests {
             + HOST_HANDLED_COMMANDS.len()
             + HOST_COMMANDS.len()
             + ENGINE_COMMANDS.len();
-        assert_eq!(total, 86);
+        assert_eq!(total, 87);
+        assert!(ENGINE_COMMANDS.contains(&"preview_regex"));
         for cmd in ["list_execution_history", "clear_execution_logs", "list_catalog_backups",
                     "create_catalog_backup", "preview_catalog_restore", "restore_catalog_backup"] {
             assert!(ENGINE_COMMANDS.contains(&cmd));
