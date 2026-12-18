@@ -90,6 +90,7 @@ def recovery(app,output,result):
     finally:
         subprocess.run(['icacls',str(cache),'/remove:d','*S-1-1-0'],check=True)
     abi('reopened-after-cache-repair',copy,'load')
+    return copy
 
 
 def measure(app,output,result,operation,fixture):
@@ -106,5 +107,5 @@ def measure(app,output,result,operation,fixture):
         folder=app/'qa-logs/fixed-ocr'
         run(result,'cold-and-warm-fixed-ocr',app,[exe,'-I','-B','-X','utf8',HERE/'portable_trace_ocr.py',folder,fixture])
         shutil.copyfile(folder/'fixed-ocr.json',output/'fixed-ocr.json')
-    elif operation=='recovery':recovery(app,output,result)
+    elif operation=='recovery':return recovery(app,output,result)
     else:raise ValueError(operation)

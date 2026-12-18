@@ -8,11 +8,13 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from typing import Any
 import uuid
 
 import delivery_receipt as receipt
 import run_acceptance as gate
 from acceptance_version import AUTOMATION, FIRST, candidate_ref, ledger_path
+from scratch_space import release_kits
 
 ROOT = gate.ROOT
 SUITE = Path("tests/acceptance")
@@ -202,6 +204,12 @@ def independent_window_input(base, job):
     return job["evidence"][key]
 
 
+def kit_folder(name, work):
+    if name in ("startup", "models"):
+        return ROOT / "dist/automation-work" / ("startup040-" + work.parent.name + "-" + name)
+    return work / "app"
+
+
 def commands(name, out, work, archive=None, installed=None, display=None, items=(), blocked_diagnostic=None):
     if name in ("storage", "engine"):
         modules = ["root_inspect", "storage_fsops_lock"]
@@ -222,7 +230,7 @@ def commands(name, out, work, archive=None, installed=None, display=None, items=
         yield [*PY, "tools/probes/windows/p2/monitor_rates.py", out / "rates",
                *(["--short"] if name == "quick-rates" else [])]
     elif name in ("portable-shell", "desktop-soak"):
-        app = work / "app"
+        app = kit_folder(name, work)
         yield [*PY, SUITE / "portable_media.py", "extract", archive, app, "--report", out / "media.json"]
         if name == "desktop-soak":
             yield [*PS, SUITE / "desktop_soak.ps1", "-Executable", app / "ScreenTrigger.exe",
@@ -257,7 +265,7 @@ def commands(name, out, work, archive=None, installed=None, display=None, items=
         yield [*PS, REPAIR / "build_fixture.ps1", "-Output", fixture]
         yield [*PY, SUITE / "recording_isolated.py", DLL, fixture, out / "recording"]
     elif name in ("startup", "models"):
-        app = ROOT / "dist/automation-work" / ("startup040-" + work.parent.name + "-" + name)
+        app = kit_folder(name, work)
         yield [*PY, SUITE / "portable_media.py", "extract", archive, app]
         if name == "models":
             yield [*PY, SUITE / "portable_media.py", "attach", app]
@@ -270,6 +278,8 @@ def commands(name, out, work, archive=None, installed=None, display=None, items=
             for mode in ("cold", "warm"):
                 yield [*PY, SUITE / "startup_measure.py", archive, app, snap, out / mode, "--mode", mode]
     elif JOBS[name].package == FIRST:
+        if installed is None:
+            raise Blocked("未取得本批安装版本")
         if name == "reuse":
             fixture = work / "window-host"
             yield [*PY, SUITE / "installed_host.py", installed, fixture]
@@ -292,6 +302,8 @@ class Blocked(Exception):
 
 
 class Batch:
+    report: dict[str, Any]
+
     def __init__(self, items):
         self.items = items
         key = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
@@ -301,6 +313,7 @@ class Batch:
         self.work.mkdir(parents=True)
         self.ready = {}
         self.failed = {}
+        self.copies: dict[str, list[Path]] = {FIRST: [], AUTOMATION: []}
         self.log = self.out / "run.log"
 
     def note(self, message):
@@ -355,6 +368,7 @@ class Batch:
                     installed = program / "versions" / receipt["versions"][-1]
                     if (installed / "package.json").read_bytes() != (media / "package.json").read_bytes():
                         raise ValueError("安装版本和候选不一致")
+                    self.copies[FIRST].extend([media / "app", installed])
                 result = archive, installed
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as err:
             self.failed[key] = f"{key} 准备失败，详见批次 commands.log。{err}"
@@ -396,7 +410,8 @@ class Batch:
             self.prepare("ContractTests", env)
         if name in UI or name in ("user-shell", "migration", "recording", "input", "stage2-window", "stage2-diagnostic"):
             self.prepare("User", env)
-        archive, installed = self.prepare(job.package, env) if job.package else (None, None)
+        prepared = self.prepare(job.package, env) if job.package else None
+        archive, installed = prepared if prepared is not None else (None, None)
         display = primary_display() if name == "startup" else None
         deadline = time.monotonic() + job.timeout
         steps = commands(name, out, work, archive, installed, display, self.items, blocked_diagnostic)
@@ -405,6 +420,10 @@ class Batch:
                 raise Blocked("需要 Windows 解锁且位于默认桌面")
             try:
                 self.invoke(command, out, max(1, deadline - time.monotonic()), env)
+                if index == 0 and name in ("startup", "models", "portable-shell", "desktop-soak"):
+                    self.copies[AUTOMATION].append(kit_folder(name, work))
+                if index == 0 and name == "reuse":
+                    self.copies[FIRST].append(work / "window-host")
                 if name in ("portable-shell", "desktop-soak") and index == 0:
                     media = gate.load(out / "media.json")
                     if media["zip_sha256"] != self.report["artifacts"][AUTOMATION]["sha256"]:
@@ -466,6 +485,13 @@ class Batch:
         self.note(receipt.counts(self.report))
         # The log is evidence. Do not append to it after the hashes have been collected.
         result = receipt.write(self.report, ROOT, self.out, time.monotonic() - started)
+        # No cleanup during measurements, after an interrupted command, or before sealing evidence.
+        if not interrupted and not unsafe_timeout and not self.report["issues"]:
+            for version, copies in self.copies.items():
+                if copies and all(row["status"] == "DONE" for row in self.report["jobs"]
+                                  if row["package"] == version):
+                    ref = self.report["artifacts"][version]
+                    release_kits(ROOT, ROOT / ref["path"], ref["sha256"], copies, installed=version == FIRST)
         print(f"请打开并核对这份报告，只需将它发给 Agent。\n{result}", flush=True)
         if open_report:
             try:

@@ -16,6 +16,8 @@ from portable_media import attach, sha
 from portable_trace_files import review
 from portable_trace_controls import exercise as exercise_controls
 from portable_trace_scenes import measure, calibrate
+sys.path.insert(0, str(ROOT / "tools"))
+from scratch_space import release_kits
 
 
 def observe(archive,app,output,observer=None,orb_dataset=None,recover=False,calibration=False):
@@ -53,10 +55,11 @@ exit $job.ExitCode"""
             control.write(bytes(65536))
             os.fsync(control.fileno())
         exercise_controls(output,result)
+        recovery_copy = None
         if calibration:
             calibrate(app,output,result)
         else:
-            run_release_workload(archive,app,output,result,orb_dataset,recover)
+            recovery_copy = run_release_workload(archive,app,output,result,orb_dataset,recover)
     finally:
         (output/"trace.done").write_text("done","ascii")
         try:
@@ -72,6 +75,8 @@ exit $job.ExitCode"""
     summary=review(output,app,result,events)
     (output/"result.json").write_text(json.dumps(summary,ensure_ascii=False,indent=2),"utf8")
     if not summary["file_network_passed"]:raise RuntimeError("See result.json for file/network evidence failures")
+    if recovery_copy is not None:
+        release_kits(ROOT, archive, result["zip"], [recovery_copy])
 
 
 def run_release_workload(archive,app,output,result,orb_dataset,recover):
@@ -109,13 +114,14 @@ def run_release_workload(archive,app,output,result,orb_dataset,recover):
         profile=subprocess.Popen([str(exe),"-I","-B","-X","utf8",str(ROOT/"tests/acceptance/portable_profiles.py"),
                                   str(ROOT),str(archive),str(profile_data)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
         result["windows"].append(profile.pid)
+        assert profile.stdout is not None
         for line in profile.stdout: sink.write(line)
         if profile.wait(150): raise RuntimeError("Release model workload failed")
     assert json.loads((profile_data/"result.json").read_bytes())["passed"]
     shutil.copytree(profile_data,output/"profile-telemetry")
     measure(app,output,result,"fixed_ocr",profile_data/"zh.png")
     (output/"ocr-done").write_text("done","ascii")
-    if recover:measure(app,output,result,"recovery",None)
+    if recover:return measure(app,output,result,"recovery",None)
 
 
 if __name__=="__main__":

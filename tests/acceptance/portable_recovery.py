@@ -14,6 +14,8 @@ from uuid import uuid4
 from portable_media import MARKER, attach, metadata_dir, sha
 
 ROOT=Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+from scratch_space import release_kits
 
 
 def exercise(archive, clean, raw, previous_app=None, previous_zip=None):
@@ -97,6 +99,8 @@ def exercise(archive, clean, raw, previous_app=None, previous_zip=None):
         source_folder=moved
         if previous_app is not None:
             import zipfile
+            if previous_zip is None:
+                raise ValueError("Select the original ZIP with the previous app")
             with zipfile.ZipFile(previous_zip) as previous:
                 old_marker=metadata_dir(previous_app)/MARKER
                 marker=previous.read(old_marker.relative_to(previous_app).as_posix())
@@ -167,6 +171,7 @@ def exercise(archive, clean, raw, previous_app=None, previous_zip=None):
         report["passed"]=True
     finally:
         (raw/"result.json").write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf8")
+    release_kits(ROOT, archive, report["sha256"], [moved, second, upgrade, migrated])
 
 
 if __name__=="__main__":

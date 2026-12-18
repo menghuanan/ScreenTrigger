@@ -11,6 +11,7 @@ from uuid import uuid4
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/"tools"))
 from run_acceptance import baseline, digest, now, save
+from scratch_space import release_build
 
 
 def build(out, crt, pipelines):
@@ -56,6 +57,8 @@ def build(out, crt, pipelines):
     finally:
         record["finished"]=now()
         save(snapshot/"build.json",record,exclusive=True)
+        if "sha256" in record:
+            release_build(ROOT, snapshot)
 
 
 if __name__=="__main__":
