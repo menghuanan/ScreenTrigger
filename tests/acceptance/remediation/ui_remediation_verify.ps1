@@ -258,6 +258,34 @@ function Select-Row($listId, $pattern) {
     } "$listId : $pattern"
 }
 
+function Assert-CurrentLuaSyntax([string]$phaseName) {
+    $sourceBefore = Read-IdValue 'ScriptSource'
+    if ([string]::IsNullOrWhiteSpace($sourceBefore)) { throw "Empty Lua source at $phaseName" }
+    if (!$record.Contains('syntax_checks')) { $record['syntax_checks'] = @() }
+    $check = [ordered]@{ phase=$phaseName; started=(Get-Date).ToString('o'); status='WAITING' }
+    $record['syntax_checks'] += $check
+    $previous = Find-Id 'ScriptSyntaxResult'
+    if ($previous -and $previous.Current.Name -eq '语法检查通过') { throw "Stale syntax success at $phaseName" }
+    Click-Id 'CheckLua'
+    $null = Wait-For {
+        if (Find-Name '是否保存并退出？') {
+            $check['unexpected_prompt'] = (Get-Date).ToString('o')
+            throw "Unexpected save prompt during syntax check at $phaseName"
+        }
+        $feedback = Find-Id 'ScriptSyntaxResult'
+        if (!$feedback -or $feedback.Current.IsOffscreen) { return }
+        $message = $feedback.Current.Name
+        if (!$message) { return }
+        $check['message'] = $message
+        if ($message -match '^第 \d+ 行') { throw "Lua validation failed at $phaseName - $message" }
+        $message -ceq '语法检查通过'
+    } "syntax valid ($phaseName)"
+    if ((Read-IdValue 'ScriptSource') -cne $sourceBefore) { throw "Changed Lua source at $phaseName" }
+    $check['unchanged'] = $true
+    $check['status'] = 'PASS'
+    $check['finished'] = (Get-Date).ToString('o')
+}
+
 function Test-Assembly {
     Navigate-To 'NavScripts'
     $row = $seedSummary.s049
@@ -284,8 +312,7 @@ function Test-Assembly {
         Click-Id 'PrimaryButton'
         $null = Wait-For { -not (Find-Name '单步拟人策略（高级）') } 'step applied'
         Set-Switch 'ScriptMode' $true
-        Click-Id 'CheckLua'
-        $null = Wait-For { Find-Name '语法检查通过' } 'syntax valid'
+        Assert-CurrentLuaSyntax $phase
         $rev++
         Save-Script $row $rev
         Assert-Catalog $phase @('assembly',"$rev",$phase)
@@ -319,8 +346,7 @@ function Test-Assembly {
     if ([regex]::Matches($source,'find_text_v2\(').Count -ne 1 -or $source -notmatch 'local highScore =') {
         throw 'Missing variable or duplicated OCR'
     }
-    Click-Id 'CheckLua'
-    $null = Wait-For { Find-Name '语法检查通过' } 'variable syntax valid'
+    Assert-CurrentLuaSyntax 'variables'
     Save-Script $row ($rev + 1)
     Open-Script $row
     Set-Switch 'ScriptMode' $true
@@ -739,7 +765,14 @@ function Test-FlowUi {
     $manualPrefix += 'if false then' + [char]10 + '  click_anchor({version=1,scope="window",strategy="relative",reference_width=520,reference_height=260,x=260,y=130},"left",1,20); -- old recording' + [char]10 + '  action_with_policy({version=1,delay_ms={10,40},offset=false},"click_anchor",{version=1,scope="window",strategy="relative",reference_width=520,reference_height=260,x=260,y=130},"left",1,0)' + [char]10 + 'end' + [char]10 + ''
     $luaManual = $manualPrefix + $lua1
     [IO.File]::WriteAllText((Join-Path $folder.FullName 'manual.lua'), $luaManual, [Text.UTF8Encoding]::new($false))
+    Assert-CurrentLuaSyntax 'before-manual'
     Set-IdValue 'ScriptSource' $luaManual
+    $null = Wait-For {
+        if (!(Read-IdValue 'ScriptSource').StartsWith('-- manual-keep-line')) { return }
+        $feedback = Find-Id 'ScriptSyntaxResult'
+        !$feedback -or $feedback.Current.Name -cne '语法检查通过'
+    } 'previous syntax feedback cleared after manual edit'
+    $record['syntax_cleared_after_edit'] = $true
     $null = Wait-For { (Read-IdValue 'ScriptSource') -match 'manualMarker' } 'manual Lua edit reflected in source box'
 
     Set-Switch 'ScriptMode' $false
@@ -792,8 +825,7 @@ function Test-FlowUi {
     if ($normFinal -notmatch '确认修改' -or [regex]::Matches($normFinal, '::__st_cont_').Count -lt 2) {
         throw 'Assembly re-edit or For duplicate missing after returning to Lua'
     }
-    Click-Id 'CheckLua'
-    $null = Wait-For { Find-Name '语法检查通过' } '16-card roundtrip lua syntax valid'
+    Assert-CurrentLuaSyntax 'flow-ui'
 
     $savedRow = Save-FlowRevision 2 'saved.lua' $normFinal
     if ($savedRow.id -ne $first.id) { throw 'Script identity changed' }
@@ -1207,6 +1239,8 @@ try {
     $record.status = 'FAIL'
     $record.error = $_.Exception.Message
     $record.location = $_.ScriptStackTrace
+    $record['failed_at'] = (Get-Date).ToString('o')
+    try { $record['save_prompt_at_failure'] = [bool](Find-Name '是否保存并退出？') } catch {}
     try { Screenshot 'failure' } catch {}
     throw
 } finally {
@@ -1217,9 +1251,21 @@ try {
                 Invoke-WinUiDialogChoice '保存目标的修改？' 'SecondaryButton' '放弃修改'
                 $null = Wait-For { (Find-Id 'NavGroups').Current.IsEnabled } 'target dialog cleanup'
             }
+            $record['cleanup_started'] = (Get-Date).ToString('o')
+            if ($record['save_prompt_at_failure'] -and (Find-Name '是否保存并退出？')) {
+                Invoke-WinUiDialogChoice '是否保存并退出？' 'SecondaryButton' '放弃修改'
+            }
             $script:root.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close()
             $grace = [Diagnostics.Stopwatch]::StartNew()
             while (!$script:app.WaitForExit(100) -and $grace.Elapsed.TotalSeconds -lt 10) {
+                if (Find-Name '是否保存并退出？') {
+                    $record['save_prompt_during_close'] = (Get-Date).ToString('o')
+                    # Only discard the failed fixture's unsaved draft. Closing the
+                    # main window can end the process before the dialog wait returns.
+                    try { Invoke-WinUiDialogChoice '是否保存并退出？' 'SecondaryButton' '放弃修改' }
+                    catch { if (!$script:app.HasExited) { throw } }
+                    break
+                }
                 if (Find-Name '保存目标的修改？') {
                     Invoke-WinUiDialogChoice '保存目标的修改？' 'SecondaryButton' '放弃修改'
                     break

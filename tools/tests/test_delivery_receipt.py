@@ -25,7 +25,9 @@ def fixture(folder, name):
     log = "exit=0\n"
     if name in delivery.UI:
         save(folder / "window/ui_remediation_receipt.json",
-             dict(scenario=name, status="COMPLETED", steps=[dict(detail="模拟观察")], unobserved=[]))
+             dict(scenario=name, status="COMPLETED", steps=[dict(detail="模拟观察")], unobserved=[],
+                  syntax_checks=[dict(phase=p, status="PASS", message="语法检查通过", unchanged=True)
+                                 for p in ("add", "change", "remove", "variables")] if name=="assembly-ui" else []))
         if name == "flow-ui":
             navigation = {
                 phase: dict(row=row, matched=True, foreground=True, owned=True, in_list=True,
@@ -39,7 +41,9 @@ def fixture(folder, name):
                 hashes[source] = hashlib.sha256(source.encode()).hexdigest()
             saved = dict(script_id="saved", revision=2, sha256=hashes["saved"])
             save(folder / "window/ui_remediation_receipt.json", dict(scenario=name, status="COMPLETED",
-                 assembly_navigation=navigation, checks={"flow-ui-16-cards": saved}))
+                 assembly_navigation=navigation, checks={"flow-ui-16-cards": saved},
+                 syntax_cleared_after_edit=True, syntax_checks=[
+                     dict(phase=p, status="PASS", message="语法检查通过", unchanged=True) for p in ("before-manual", "flow-ui")]))
             runs = {}
             for run in ("high", "low", "fault", "miss", "debug", "assert", "region", "control"):
                 source = run if run in ("control", "region") else "saved"
@@ -132,9 +136,37 @@ def fixture(folder, name):
             window=dict(first=dict(keys=edges[:2]), keys=edges, settled=True, overflow=False,
                         snapshot=dict(held=[]), receiver=dict(queued_held=[]),
                         queue=[dict(direction=d, vk=k) for d, k in edges]))
+        empty = dict(keys=[], clicks=[], ups=[], queue=[], settled=True, overflow=False,
+                     snapshot=dict(held=[], monotonic_ns=3), receiver=dict(queued_held=[]))
+        stop_edges = edges[:2] + edges[-2:]
+        held = dict(status="PASS", execution_id="held", stop_ns=2, terminal=dict(status="cancelled"),
+                    before_stop=dict(keys=edges[:2], snapshot=dict(held=[16, 17], monotonic_ns=1)),
+                    logs=[dict(event="stage2_trace", message=m, execution_id="held", details=dict(kind="key"))
+                          for m in ("attempt", "attempt", "lease_released")],
+                    after=dict(empty, keys=stop_edges, queue=[dict(direction=d, vk=v) for d, v in stop_edges]))
+        for key in ("outside_start", "covered_start", "lost_focus", "move_paused"):
+            outside = key == "outside_start"
+            moved = key == "move_paused"
+            rejected = outside or key == "covered_start"
+            guard = dict(hwnd=1, cursor_owner=1, buttons=[], stage=dict(foreground=1))
+            case = scenarios[key] = dict(status="PASS", execution_id=key, window=empty,
+                observed=dict(samples=2 if moved else 1, releases=2 if moved else 1, clicks=0, button_ups=0,
+                              key_edges=0, attempts=int(rejected), action_ids=["action"] if rejected else []),
+                terminal=dict(status="completed" if moved else "failed" if outside else "cancelled"),
+                paused=dict(status="paused"), guard=guard, guard_after=guard, guard_restored=guard)
+            if rejected:
+                case.update(bounds_checks=[dict(before=dict(cursor_inside=not outside, target_inside=True))],
+                            logs=[dict(event="input_action", details=dict(action_id="action", dispatched=False,
+                                error_code="REGION_LIMIT_VIOLATION" if outside else "WINDOW_UNAVAILABLE"))])
+            if moved:
+                case["terminal"]["result"] = dict(frame_id="3", geometry_revision=3)
+                case.update(resume_ns=2, before=dict(client_origin=[1, 2]), moved=dict(snapshot=dict(client_origin=[3, 2])),
+                            logs=[dict(event="stage2_trace", message="capture", details=dict(
+                                geometry_revision=i, origin={"x": i, "y": 2}, monotonic_ns=i, frame_id=str(i))) for i in (1, 3)])
         save(folder / "stage2-window/stage2_window_report.json",
-             dict(status="PASS", held_key_cancel=dict(status="PASS"), scenarios=scenarios,
-                  cleanup=dict(host_closed=True, worker_exit=0, cursor=True, foreground=True),
+             dict(status="PASS", held_key_cancel=held, scenarios=scenarios,
+                  cleanup=dict(host_closed=True, worker_exit=0, cursor=True, foreground=True, held=[],
+                               cursor_expected=[5, 6], cursor_after=[5, 6]),
                   shortcut_before_host=dict(status="available", released=True)))
     else:
         raise AssertionError(name)
@@ -251,6 +283,56 @@ class ReceiptTests(unittest.TestCase):
                 self.finish(report, report["jobs"][0])
                 self.assertEqual(report["jobs"][0]["status"], status)
 
+    def test_syntax_result_must_belong_to_the_current_draft(self):
+        for name in ("assembly-ui", "flow-ui"):
+            report = self.plan([name])
+            row, = report["jobs"]
+            fixture(self.base / name, name)
+            path = self.base / name / "window/ui_remediation_receipt.json"
+            data = json.loads(path.read_text("utf-8-sig"))
+            self.finish(report, row)
+            self.assertEqual(row["status"], "DONE")
+            data["syntax_checks"][0]["unchanged"] = False
+            save(path, data)
+            self.finish(report, row)
+            self.assertEqual(row["status"], "FAILED")
+            del data["syntax_checks"]
+            save(path, data)
+            self.finish(report, row)
+            self.assertEqual(row["status"], "PARTIAL")
+
+    def test_window_requires_negative_and_stop_evidence(self):
+        report = self.plan(["stage2-window"])
+        row, = report["jobs"]
+        folder = self.base / row["name"]
+        fixture(folder, row["name"])
+        path = folder / "stage2-window/stage2_window_report.json"
+        data = json.loads(path.read_text("utf-8-sig"))
+        cases, held = data["scenarios"], data["held_key_cancel"]
+        for obj, key, value in (
+                (cases["outside_start"]["logs"][0]["details"], "dispatched", True),
+                (cases["covered_start"]["guard_after"], "buttons", [513]),
+                (cases["lost_focus"]["observed"], "attempts", 1),
+                (cases["move_paused"]["logs"][1]["details"], "geometry_revision", 1),
+                (cases["move_paused"]["before"], "client_origin", [0, 2]),
+                (cases["move_paused"]["moved"]["snapshot"], "client_origin", [3, 4]),
+                (cases["move_paused"]["terminal"]["result"], "frame_id", "1"),
+                (held["after"]["receiver"], "queued_held", [17]),
+                (held["after"], "keys", held["after"]["keys"][:-1]),
+                (held, "logs", held["logs"][:-1])):
+            with self.subTest(key=key):
+                old, obj[key] = obj[key], value
+                save(path, data)
+                self.finish(report, row)
+                self.assertEqual(row["status"], "FAILED")
+                obj[key] = old
+        for obj, key in ((cases, "covered_start"), (data["cleanup"], "cursor_after")):
+            old = obj.pop(key)
+            save(path, data)
+            self.finish(report, row)
+            self.assertEqual(row["status"], "PARTIAL")
+            obj[key] = old
+
     def test_window_binds_winui_revisions_and_calls(self):
         report = self.plan(["stage2-window"])
         row, = report["jobs"]
@@ -279,6 +361,16 @@ class ReceiptTests(unittest.TestCase):
         (folder / "window/ui_remediation_receipt.json").unlink()
         self.finish(report, row)
         self.assertEqual(row["status"], "MISSING")
+
+    def test_stage2_desktop_timeout_leaves_following_inputs_unstarted(self):
+        items = ["flow-ui", "stage2-diagnostic", "stage2-window"]
+        with patch.object(delivery, "ROOT", self.root), redirect_stdout(io.StringIO()):
+            batch = delivery.Batch(items)
+            with patch.object(batch, "execute", side_effect=delivery.subprocess.TimeoutExpired(["mock"], 2)) as run:
+                self.assertEqual(batch.run(delivery.select(items)), 1)
+            run.assert_called_once_with("flow-ui")
+            self.assertEqual([r["status"] for r in batch.report["jobs"]], ["FAILED", "NOT_RUN", "NOT_RUN"])
+            self.assertIn("无法确认", batch.report["jobs"][0]["actual"])
 
     def test_diagnostic_failure_blocks_second_input(self):
         items = ["stage2-window", "stage2-diagnostic"]

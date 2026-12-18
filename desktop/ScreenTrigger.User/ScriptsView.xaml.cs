@@ -60,6 +60,7 @@ public sealed partial class ScriptsView : UserControl
     private ScriptRow? editing;
     private List<CatalogItem> targets = [];
     private string originalName = "", originalSource = "", luaSource = "", displayedLua = "";
+    private string? syntaxSource;
     private string? originalHotkey, draftHotkey;
     private List<ParamDraft> originalParams = [], draftParams = [];
     private ActionPolicySpec originalPolicy = new(), draftPolicy = new();
@@ -235,7 +236,13 @@ public sealed partial class ScriptsView : UserControl
 
     private void SetLua(string value)
     {
+        ClearSyntaxResult();
         luaSource = value; Source.Text = value; displayedLua = Source.Text;
+    }
+    private void ClearSyntaxResult()
+    {
+        syntaxSource = null;
+        SyntaxResult.Text = "";
     }
     private string LuaText => Source.Text == displayedLua ? luaSource : ScriptAssembly.MergeEditorText(luaSource, Source.Text);
     private string Draft => ModeSwitch.IsOn ? LuaText : Assembly.Source;
@@ -264,7 +271,14 @@ public sealed partial class ScriptsView : UserControl
     });
 
     private async void CheckSyntax(object s, RoutedEventArgs e) => await session.Run(async () => {
-        var result = await session.Call("validate_script", new { source = LuaText });
+        var source = LuaText;
+        ClearSyntaxResult();
+        syntaxSource = source;
+        var result = await session.Call("validate_script", new { source });
+        bool current = ModeSwitch.IsOn && syntaxSource == source && LuaText == source;
+        if (Environment.GetEnvironmentVariable("ST_IPC_TRACE") == "1")
+            Console.Error.WriteLine($"[script-syntax] current={current} diagnostics={result.GetProperty("diagnostics").GetArrayLength()}");
+        if (!current) return;
         var diagnostics = result.GetProperty("diagnostics").EnumerateArray().ToList();
         SyntaxResult.Text = diagnostics.Count == 0 ? "语法检查通过" : string.Join("\n",
             diagnostics.Select(d => $"第 {d.GetProperty("line")} 行 · {d.GetProperty("message")}"));
@@ -309,7 +323,8 @@ public sealed partial class ScriptsView : UserControl
     }
     private void SourceChanged(object s, TextChangedEventArgs e)
     {
-        if (SyntaxResult != null) SyntaxResult.Text = "";
+        // TextChanged from SetLua can arrive after validation of that same draft.
+        if (syntaxSource != null && LuaText != syntaxSource) ClearSyntaxResult();
         if (!loading && ModeSwitch?.IsOn == true) RefreshExport();
     }
     private async void NewScript(object s, RoutedEventArgs e) => await session.Run(() => OpenEditor(null, ""));
@@ -552,6 +567,7 @@ public sealed partial class ScriptsView : UserControl
 
     private void ShowLibrary()
     {
+        ClearSyntaxResult();
         editing = null; recordingDraft = false; debugRunId = null;
         ResetDebugUi();
         Editor.Visibility = Visibility.Collapsed; Library.Visibility = Visibility.Visible;

@@ -66,7 +66,8 @@
                     <StackPanel Orientation="Horizontal" Spacing="8">
                         <Button Content="检查语法" Click="CheckSyntax" AutomationProperties.AutomationId="CheckLua"/>
                         <DropDownButton Content="插入目标引用"><DropDownButton.Flyout><MenuFlyout Placement="BottomEdgeAlignedLeft" Opening="ListLuaTargets"/></DropDownButton.Flyout></DropDownButton>
-                        <TextBlock x:Name="SyntaxResult" VerticalAlignment="Center" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+                        <TextBlock x:Name="SyntaxResult" VerticalAlignment="Center" TextWrapping="Wrap"
+                            AutomationProperties.AutomationId="ScriptSyntaxResult" AutomationProperties.LiveSetting="Polite"/>
                     </StackPanel>
                     <ToggleButton Grid.Column="1" x:Name="DebugToggle" Content="调试器" Click="ToggleDebug" AutomationProperties.AutomationId="DebugToggle"/>
                 </Grid>

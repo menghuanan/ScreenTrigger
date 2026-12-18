@@ -73,7 +73,7 @@ JOBS = {
         "日志跳转、OCR 和颜色回填", "目标及单项工具取消与换图", "识别期间多根停止",
         "字母及功能键模拟重复", "取消录制程序选择器", "二阶段流程块、循环、快捷键与断言 UI"), strict=True)},
     "stage2-diagnostic": Job("专窗快捷键占用、消息队列与单击复验", "约 1–3 分钟", 300, True),
-    "stage2-window": Job("WinUI 保存重开与专窗六路径联验", "约 2–5 分钟", 480, True),
+    "stage2-window": Job("WinUI 保存重开、专窗六路径与四项边界验证", "约 2–6 分钟", 480, True),
     "user-shell": Job("用户端导航、设置、取点、框选、导入与执行", "约 3–10 分钟", 1200, True),
     "portable-shell": Job("便携包校验、用户窗口、设置撤销、执行与重启", "约 3–10 分钟", 1200, True, AUTOMATION),
     "quick-rates": Job("2 秒监控冒烟（非正式采样）", "约 1 分钟", 120),
@@ -119,7 +119,7 @@ LIMITS = {
     "navigation": "需结合截图人工复核焦点与布局，输入派发总数另需核对。",
     "flow-ui": "隔离数据与 WinUI 3 自动化夹具，需保持桌面解锁并让出前台；逐卡覆盖以回执为准。",
     "stage2-diagnostic": "检查 Ctrl+Shift+S，注册成功立即释放。占用时不发原键。可用时仅运行一次手写链，核对点击和六条键消息。",
-    "stage2-window": "隔离 WinUI 与 Win32 专窗。宿主前确认原键占用时，仅核对独立子脚本单击及另五条路径，原键主链与持键停止仍阻塞。",
+    "stage2-window": "隔离 WinUI 与 Win32 专窗。含起点越界、遮挡、失焦、暂停移窗。原键占用时不派发组合键，主链与持键停止仍阻塞。",
     "user-shell": "使用隔离数据和专用窗口。需复核截图，未覆盖便携包、强制备用捕获路径和动态帧时延。",
     "portable-shell": "全新解压，需让出前台和键鼠。会点击检查更新并记录反馈。未覆盖性能、模型故障和长稳。",
     "picker": "只检查取消选择后的界面状态，完整录制请求仍需对照 IPC 记录。",
@@ -423,7 +423,7 @@ class Batch:
         self.report = receipt.plan(ROOT, self.out.name, self.items, names, JOBS, GROUPS, LIMITS)
         self.note("待测项目 " + "、".join(self.items))
         self.note(f"本次目录 {self.out}，隔离工作区 {self.work}")
-        interrupted = False
+        interrupted = unsafe_timeout = False
         for index, row in enumerate(self.report["jobs"], 1):
             name = row["name"]
             self.note(f"[{index}/{len(names)}] {name}  {row['title']}")
@@ -449,6 +449,9 @@ class Batch:
                 reason = f"退出码 {code}"
             except subprocess.TimeoutExpired as err:
                 status, reason = "FAILED", f"超过本次命令的 {err.timeout:.1f} 秒等待时间，已中止"
+                if name in ("stage2-window", "stage2-diagnostic", "flow-ui"):
+                    unsafe_timeout = True
+                    reason += "。超时强制结束后无法确认输入与前台清理，后续项目不再执行"
             except subprocess.SubprocessError as err:
                 status, reason = "FAILED", str(err)
             except KeyboardInterrupt:
@@ -458,7 +461,7 @@ class Batch:
             self.note(f"  {receipt.LABELS[row['status']]}  {row['seconds']:.1f} 秒  {row['actual']}")
             if row["limit"]:
                 self.note("  " + row["limit"])
-            if interrupted:
+            if interrupted or unsafe_timeout:
                 break
         self.note(receipt.counts(self.report))
         # The log is evidence. Do not append to it after the hashes have been collected.

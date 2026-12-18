@@ -22,7 +22,7 @@
 
 API 普通错误抛出 table `{code,message,details}`，可用 `pcall` 捕获；引擎在顶层归一化 Lua 原生错误。未命中按函数定义返回 false/空表，不抛异常。取消/停止是控制信号：即使 pcall 截获内部异常，执行闸门仍关闭且 hook 会继续退出，不可借此继续输入。运行结束只返回一个 JSON 可序列化值，无 return 为 null。
 
-运行上下文失效属于控制器处理：若动作尚未派发便发现 WINDOW_UNAVAILABLE，挂起当前API并进入paused；用户恢复后重新检查，目标类API重新识别，不把失焦直接变成普通Lua异常结束脚本。若动作已部分派发则释放持有输入、报告INPUT_FAILED并终止，禁止恢复时重播整段动作。STALE_FRAME且尚未派发时，click_target/move_to_target最多重新采样一次，仍过期才抛错；其他API不自动重试。上述重采样不属于重复已产生副作用的动作。
+控制器在动作尚未派发且收到 `WINDOW_UNAVAILABLE` 时挂起当前 API，进入 `paused`。用户恢复后重新检查上下文，目标类 API 重新识别。若已部分派发，释放持有输入，报告 `INPUT_FAILED` 并终止。明确尚未派发且收到 `STALE_FRAME` 时，`click_target`、`move_to_target` 和 `click_text_v2` 各自最多重新采样一次，仍过期则抛错。部分派发或结果未知均不得重播。其他 API 不自动重试。
 ## 目标检测
 
 表中 `?` 表示可选，签名是说明文本。

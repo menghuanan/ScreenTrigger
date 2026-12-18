@@ -42,7 +42,7 @@ EXPECTED = {
     "picker": "取消选择程序后不进入录制状态",
     "flow-ui": "二阶段 16 张卡生成和手改，折叠、展开、复制后焦点随选中行，Home 回首行，保存重开并执行",
     "stage2-diagnostic": "原主链目标内单击一次，Ctrl、Shift、S 顺序按下并逆序释放，共六条键消息",
-    "stage2-window": "WinUI 保存重开同一修订，专窗六条路径核对采样、调用栈、动作 ID 和终态，等待到期后已授权 TXT 字节不变",
+    "stage2-window": "WinUI 同修订专窗六路径、持键停止、起点越界及遮挡拒绝、失焦暂停、移窗后新帧、授权 TXT 不变与清理",
     "quick-rates": "5 Hz 短采样命中且正常停止，仅用于冒烟",
     "rates": "四档监控均命中且可停止",
     "load": "完成四档资源采样并停止，不测长稳",
@@ -177,6 +177,66 @@ def window_sources(folder, scenarios):
     return f"WinUI 重开与宿主执行核对 {len(parts)} 份源码", None
 
 
+def held_stop_confirmed(held):
+    before, after = held.get("before_stop", {}), held.get("after", {})
+    down = [["down", 17], ["down", 16]]
+    edges = after.get("keys", [])
+    logs = held.get("logs", [])
+    trace = [e for e in logs if e.get("event") == "stage2_trace"]
+    return (held.get("execution_id") and held.get("terminal", {}).get("status") == "cancelled"
+            and all(e.get("execution_id") == held["execution_id"] for e in logs)
+            and [e["details"]["kind"] for e in trace if e.get("message") == "attempt"] == ["key", "key"]
+            and sum(e.get("message") == "lease_released" for e in trace) == 1
+            and before.get("keys") == down and before.get("snapshot", {}).get("held") == [16, 17]
+            and before["snapshot"]["monotonic_ns"] <= held["stop_ns"] <= after["snapshot"]["monotonic_ns"]
+            and edges[:2] == down and sorted(edges[2:]) == [["up", 16], ["up", 17]]
+            and [[q["direction"], q["vk"]] for q in after.get("queue", [])] == edges
+            and after.get("settled") is True and after.get("overflow") is False
+            and after["snapshot"].get("held") == [] and after.get("receiver", {}).get("queued_held") == []
+            and after.get("clicks") == [] and after.get("ups") == [])
+
+
+def window_safety_confirmed(name, case):
+    obs = case.get("observed", {})
+    window = case.get("window", {})
+    if (not case.get("execution_id") or not obs.get("samples") or obs["samples"] != obs.get("releases")
+            or any(obs.get(k) != 0 for k in ("clicks", "button_ups", "key_edges"))
+            or any(window.get(k) != [] for k in ("clicks", "ups", "keys", "queue"))
+            or window.get("settled") is not True or window.get("overflow") is not False
+            or window.get("snapshot", {}).get("held") != [] or window.get("receiver", {}).get("queued_held") != []):
+        return False
+    status = case.get("terminal", {}).get("status")
+    if name != "outside_start" and case.get("paused", {}).get("status") != "paused":
+        return False
+    if name == "move_paused":
+        frames = [e["details"] for e in case["logs"]
+                  if e["event"] == "stage2_trace" and e["message"] == "capture"]
+        result = case["terminal"]["result"]
+        return (status == "completed" and obs.get("attempts") == 0 and len(frames) == obs["samples"] >= 2
+                and frames[0]["geometry_revision"] != frames[-1]["geometry_revision"]
+                and result["geometry_revision"] == frames[-1]["geometry_revision"]
+                and result["frame_id"] == frames[-1]["frame_id"] != frames[0]["frame_id"]
+                and all([frame["origin"][k] for k in ("x", "y")] == point for frame, point in
+                        ((frames[0], case["before"]["client_origin"]),
+                         (frames[-1], case["moved"]["snapshot"]["client_origin"])))
+                and frames[0]["origin"] != frames[-1]["origin"] and frames[-1]["monotonic_ns"] >= case["resume_ns"])
+    guard = case.get("guard", {})
+    end = case.get("guard_after", {})
+    if (not guard.get("hwnd") or guard["hwnd"] != end.get("hwnd") or end.get("buttons") != []
+            or case.get("guard_restored", {}).get("buttons") != []):
+        return False
+    if name == "lost_focus":
+        return status == "cancelled" and obs.get("attempts") == 0 and end["stage"]["foreground"] == guard["hwnd"]
+    outside = name == "outside_start"
+    actions = [e["details"] for e in case["logs"] if e["event"] == "input_action"]
+    return (status == ("failed" if outside else "cancelled") and obs.get("attempts") == len(actions) == 1
+            and not actions[0].get("dispatched") and obs.get("action_ids") == [actions[0]["action_id"]]
+            and actions[0].get("error_code") == ("REGION_LIMIT_VIOLATION" if outside else "WINDOW_UNAVAILABLE")
+            and guard.get("cursor_owner") == end.get("cursor_owner") == guard["hwnd"]
+            and case["bounds_checks"][0]["before"]["cursor_inside"] is (not outside)
+            and case["bounds_checks"][0]["before"]["target_inside"] is True)
+
+
 def observations(folder, name, cards, ui, modes):
     """Return one human-readable observation and any stricter status from the driver."""
     def read(rel):
@@ -203,7 +263,20 @@ def observations(folder, name, cards, ui, modes):
             raise ValueError("界面结果缺少终态")
         details = [str(x["detail"]) for x in data.get("steps", [])]
         missing = data.get("unobserved") or []
+        if name in ("assembly-ui", "flow-ui"):
+            expected_phases = (["add", "change", "remove", "variables"] if name == "assembly-ui"
+                               else ["before-manual", "flow-ui"])
+            validations = data.get("syntax_checks", [])
+            if [item.get("phase") for item in validations] != expected_phases:
+                missing.append("当前草稿语法检查记录")
+            elif any(item.get("status") != "PASS" or item.get("message") != "语法检查通过"
+                     or item.get("unchanged") is not True for item in validations):
+                return "语法检查与当前草稿不符", "FAILED"
+            else:
+                details.append(f"{len(validations)} 次语法检查与当前草稿一致")
         if name == "flow-ui":
+            if data.get("syntax_cleared_after_edit") is not True:
+                missing.append("手改后旧语法结果清除")
             evidence = read("window/flow-execution.json")
             if evidence["status"] != "PASS":
                 return evidence.get("error") or "装配台保存源码执行失败", "FAILED"
@@ -380,6 +453,19 @@ def observations(folder, name, cards, ui, modes):
         expected = [["down", 17], ["down", 16], ["down", 83], ["up", 83], ["up", 16], ["up", 17]]
         detail = []
         if name == "stage2-window":
+            extra = ("outside_start", "covered_start", "lost_focus", "move_paused")
+            for key in extra:
+                scenario = scenarios.get(key, {})
+                if scenario.get("status") != "PASS":
+                    pending.append(key)
+                elif not window_safety_confirmed(key, scenario):
+                    return f"{key} 的输入、窗口或采样记录与 PASS 不符", "FAILED"
+            detail.append(f"边界路径完成 {sum(k not in pending for k in extra)}/4")
+            held = data.get("held_key_cancel", {})
+            if held.get("status") == "PASS":
+                if not held_stop_confirmed(held):
+                    return "持键停止的边沿、租约或清理记录与 PASS 不符", "FAILED"
+                detail.append("中停两键释放，租约回收")
             conflict_hash = data.get("blocked_diagnostic_sha256")
             if conflict_hash:
                 prior = folder.parent / "stage2-diagnostic/stage2-window/stage2_window_report.json"
@@ -464,8 +550,11 @@ def observations(folder, name, cards, ui, modes):
                 pending.append("键消息确认")
             if main.get("observed", {}).get("action_ids") != [click.get("action_id"), keys.get("action_id")]:
                 pending.append("动作 ID 对照")
+        if data.get("status") == "PASS" or main.get("status") == "PASS":
             cleanup = data.get("cleanup", {})
             if (cleanup.get("host_closed") is not True or cleanup.get("worker_exit") != 0
+                    or cleanup.get("held") != [] or not cleanup.get("cursor_expected")
+                    or cleanup["cursor_expected"] != cleanup.get("cursor_after")
                     or cleanup.get("cursor") is not True or cleanup.get("foreground") is not True):
                 pending.append("专窗清理")
         summary = "，".join(detail)

@@ -102,7 +102,7 @@ def snapshot(hwnd):
     pt, rect = wt.POINT(), wt.RECT()
     assert user32.GetCursorPos(ct.byref(pt)) and user32.GetClientRect(hwnd, ct.byref(rect))
     return dict(monotonic_ns=time.monotonic_ns(), foreground=user32.GetForegroundWindow(), hwnd=hwnd,
-                client_origin=common.client_screen_origin_helper(hwnd), size=[rect.right, rect.bottom],
+                client_origin=list(common.client_screen_origin_helper(hwnd)), size=[rect.right, rect.bottom],
                 dpi=user32.GetDpiForWindow(hwnd), cursor=[pt.x, pt.y],
                 held=[v for v in (1, 2, 4, 16, 17, 18, 83, 91, 92) if user32.GetAsyncKeyState(v) & 0x8000])
 
@@ -275,9 +275,23 @@ def window_owner(hwnd):
     return (thread, pid.value) if thread else None
 
 
-def stage_window_worker(channel):
+class GuardWindow(common.MiniWindow):
+    """An inert second receiver owned by the fixture, never an external application."""
+
+    def __init__(self, title):
+        self.buttons = []
+        super().__init__(title, 32, 180, 40, 40, bg_brush=gdi32.GetStockObject(0), popup=True)
+
+    def _wndproc(self, hwnd, msg, wp, lp):
+        if msg in (WM_LBUTTONDOWN, WM_LBUTTONUP, 0x204, 0x205, 0x207, 0x208):
+            self.buttons.append([msg, time.monotonic_ns()])
+        return super()._wndproc(hwnd, msg, wp, lp)
+
+
+def stage_window_worker(channel, with_guard):
     common.set_per_monitor_v2()
     title = "ScreenTrigger Stage2 " + str(uuid4())[:8]
+    guard = GuardWindow(title + " observer") if with_guard else None
     win = StageWindow(title, 120, 120, 520, 260)
     try:
         user32.SetForegroundWindow(win.hwnd)
@@ -305,6 +319,36 @@ def stage_window_worker(channel):
             if isinstance(cmd, tuple) and cmd[0] == "settle":
                 channel.send(win.settle(*cmd[1:]))
                 continue
+            if isinstance(cmd, tuple) and cmd[0] == "guard":
+                _, mode = cmd
+                assert guard and guard.hwnd
+                if mode == "lose_focus":
+                    user32.SetForegroundWindow(guard.hwnd)
+                elif mode == "restore":
+                    if user32.GetForegroundWindow() == guard.hwnd:
+                        user32.SetForegroundWindow(win.hwnd)
+                    assert user32.SetWindowPos(guard.hwnd, -2, 32, 180, 0, 0, 0x11)
+                elif mode in ("outside_start", "covered_start"):
+                    info = snapshot(win.hwnd)
+                    x, y = info["cursor"]
+                    if mode == "outside_start":
+                        x = info["client_origin"][0] - 56
+                    # Topmost without activation. Only the start point changes.
+                    assert user32.SetWindowPos(guard.hwnd, -1, x - 20, y - 20, 0, 0, 0x11)
+                    assert user32.SetCursorPos(x, y)
+                win.pump(80)
+                info = snapshot(win.hwnd)
+                channel.send(dict(hwnd=guard.hwnd, buttons=list(guard.buttons), stage=info,
+                                  cursor_owner=user32.WindowFromPoint(wt.POINT(*info["cursor"]))))
+                continue
+            if cmd == "move_paused":
+                rect = wt.RECT()
+                assert user32.GetWindowRect(win.hwnd, ct.byref(rect))
+                assert user32.SetWindowPos(win.hwnd, None, rect.left + 24, rect.top + 16, 0, 0, 0x15)
+                win.set_text("确定")
+                win.pump(120)
+                channel.send(win.observation())
+                continue
             if isinstance(cmd, tuple):
                 if cmd[0] == "set":
                     win.reset_case()
@@ -329,6 +373,8 @@ def stage_window_worker(channel):
                 continue
             channel.send(win.observation())
     finally:
+        if guard:
+            guard.destroy()
         win.destroy()
         gdi32.DeleteObject(win.font)
 
@@ -367,6 +413,8 @@ return {{ok = false, stage = "no_confirm"}}
 
 TERMINAL = ("failed", "cancelled", "completed")
 SCENARIOS = ("main_chain", "miss", "timeout", "cancel", "child_error", "legacy_recording_roundtrip")
+GUARDS = ("outside_start", "covered_start", "lost_focus")
+EXTRA = (*GUARDS, "move_paused")
 
 
 def phases(logs, name):
@@ -420,7 +468,30 @@ def verify(name, row):
     assert calls == row["expected"]["calls"], calls
     assert ids == [a["action_id"] for a in attempts] and len(ids) == len(set(ids))
     assert [a["kind"] for a in actions] == row["expected"]["actions"]
-    assert all(a.get("dispatched") is True for a in actions)
+    if name in ("outside_start", "covered_start"):
+        code = "REGION_LIMIT_VIOLATION" if name == "outside_start" else "WINDOW_UNAVAILABLE"
+        assert len(actions) == len(frames) == 1 and attempts[0]["frame_id"] == frames[0]
+        assert actions[0].get("error_code") == code and not actions[0].get("dispatched"), actions
+        before = row["bounds_checks"][0]["before"]
+        assert before["target_inside"] is True and before["cursor_inside"] is (name == "covered_start")
+        assert [before["cursor"][k] for k in ("x", "y")] == row["guard"]["stage"]["cursor"]
+        if name == "outside_start":
+            assert state["error"]["code"] == code
+            assert row["bounds_checks"][0]["rejection"]["cursor_inside"] is False
+    else:
+        assert all(a.get("dispatched") is True for a in actions)
+    if name in GUARDS:
+        assert row["guard"]["hwnd"] == row["guard_after"]["hwnd"]
+        assert not row["guard_after"]["buttons"] and not row["guard_restored"]["buttons"]
+        if name != "outside_start":
+            assert row["paused"]["status"] == "paused"
+            assert any(e["event"] == "script_state_changed" and e["message"] == "paused"
+                       and e["details"]["reason"] == "window_unavailable" for e in logs)
+        if name == "lost_focus":
+            assert polls and not any(p["met"] for p in polls)
+            assert row["guard_after"]["stage"]["foreground"] == row["guard"]["hwnd"]
+        else:
+            assert row["guard_after"]["cursor_owner"] == row["guard"]["hwnd"]
     row["step"] = "window click"
     assert window["snapshot"]["foreground"] == window["snapshot"]["hwnd"]
     assert len(window["clicks"]) == len(window["ups"]) == row["expected"]["clicks"]
@@ -477,6 +548,19 @@ def verify(name, row):
         assert polls and not any(p["met"] for p in polls)
         assert len(frames) in (len(polls), len(polls) + 1)
         assert polls[0]["monotonic_ns"] < row["stop_ns"]
+    elif name == "move_paused":
+        row["step"] = "paused window geometry and resumed OCR frame"
+        first, last = (phases(logs, "capture")[i] for i in (0, -1))
+        assert row["paused"]["status"] == "paused" and row["moved"]["text"] == "确定"
+        assert result["condition_met"] and result["attempts"] == len(polls) >= 2
+        assert polls[-1]["met"] and not any(p["met"] for p in polls[:-1])
+        assert first["geometry_revision"] != last["geometry_revision"] and first["origin"] != last["origin"]
+        for phase, captured, observed in (("before", first, row["before"]), ("moved", last, row["moved"]["snapshot"])):
+            origin = captured["origin"]["x"], captured["origin"]["y"]
+            assert origin == tuple(observed["client_origin"]), (phase, origin, observed["client_origin"])
+        assert last["frame_id"] == polls[-1]["frame_id"] and last["monotonic_ns"] >= row["resume_ns"]
+        assert result["frame_id"] == last["frame_id"] and result["geometry_revision"] == last["geometry_revision"]
+        assert len(frames) in (len(polls), len(polls) + 1)
     elif name == "child_error":
         err = state["error"]
         assert not frames and err["code"] == "SCRIPT_RUNTIME_ERROR" and "child_stage2_fault" in err["message"]
@@ -543,7 +627,7 @@ def main():
     folder = args.output
     folder.mkdir(parents=True, exist_ok=False)
     path = folder / "stage2_window_report.json"
-    names = SCENARIOS[:1] if args.diagnostic else SCENARIOS
+    names = SCENARIOS[:1] if args.diagnostic else (*SCENARIOS, *EXTRA)
     cases = {key: dict(status="NOT_RUN", reason="等待前序场景") for key in names}
     report = dict(status="PARTIAL", scenarios=cases, cleanup={}, diagnostic=args.diagnostic)
 
@@ -556,7 +640,7 @@ def main():
     awareness = common.set_per_monitor_v2()
     report["environment"] = common.base_environment(awareness)
     ch, child = mp.Pipe()
-    proc = mp.Process(target=stage_window_worker, args=(child,), daemon=True)
+    proc = mp.Process(target=stage_window_worker, args=(child, not args.diagnostic), daemon=True)
     previous = user32.GetForegroundWindow()
     previous_owner = window_owner(previous)
     cursor = wt.POINT()
@@ -689,7 +773,7 @@ def main():
             row = cases[name]
             if row["status"] == "BLOCKED":
                 continue
-            if unsafe and name in ("child_click", "miss", "legacy_recording_roundtrip"):
+            if unsafe and name in ("child_click", "miss", "legacy_recording_roundtrip", *EXTRA):
                 row.update(status="BLOCKED", reason=unsafe)
                 persist()
                 continue
@@ -731,6 +815,19 @@ def main():
                     expected.update(status="failed")
                     nested = save("error", '\nerror("child_stage2_fault")')
                     sid = save(name, f'local r=call_script("{nested}", {{}})\nerror("parent unexpectedly resumed")')
+                elif name in ("covered_start", "outside_start"):
+                    label = "确定"
+                    expected.update(status="failed" if name == "outside_start" else "cancelled",
+                                    samples=1, actions=["click"])
+                    sid = save(name, 'return click_text_v2("确定","exact")')
+                elif name in ("lost_focus", "move_paused"):
+                    expected.update(status="cancelled" if name == "lost_focus" else "completed",
+                                    samples="polls (+0 or 1 in flight)")
+                    # A focus failure can never target another application. The
+                    # sentinel becomes reachable only if the text is changed.
+                    source = 'local w=wait_for_text_v2("确定","exact",0,0.2)\n'
+                    sid = save(name, source + ('if w.condition_met then return click_text_v2("确定") end'
+                                               if name == "lost_focus" else 'return w'))
                 else:
                     label = "确定"
                     expected.update(clicks=1, actions=["click_anchor"])
@@ -750,6 +847,12 @@ def main():
                         continue
                     assert user32.GetForegroundWindow() == hwnd and not snapshot(hwnd)["held"]
                 options = {}
+                if name in ("covered_start", "outside_start"):
+                    row["step"] = "guard start"
+                    guard = row["guard"] = wcmd(("guard", name))
+                    assert guard["cursor_owner"] == guard["hwnd"] != hwnd and not guard["buttons"]
+                    assert guard["stage"]["foreground"] == hwnd and not guard["stage"]["held"]
+                    persist()
                 if name == "timeout":
                     row["step"] = "authorize isolated TXT"
                     sentinel = "保留原文\r\nno OCR export\n".encode("utf-8")
@@ -766,7 +869,7 @@ def main():
                 active = host.request("execute_script", script_id=sid, binding_id=bound, **options)["execution_id"]
                 row["execution_id"] = active
                 persist()
-                if name in ("main_chain", "cancel"):
+                if name in ("main_chain", "cancel", "lost_focus", "move_paused"):
                     row["step"] = "first poll"
 
                     def progress():
@@ -777,15 +880,33 @@ def main():
                         if name == "main_chain":
                             row["confirm"] = wcmd(("show", "确定"))
                             assert row["confirm"]["text"] == "确定"
+                        elif name == "move_paused":
+                            host.request("pause_script", execution_id=active)
+                            row["paused"] = host.until(active, "paused")
+                            row["moved"] = wcmd("move_paused")
+                            assert row["moved"]["snapshot"]["foreground"] == hwnd
+                            row["resume_ns"] = time.monotonic_ns()
+                            host.request("resume_script", execution_id=active)
+                        elif name == "lost_focus":
+                            guard = row["guard"] = wcmd(("guard", "lose_focus"))
+                            assert guard["stage"]["foreground"] == guard["hwnd"] != hwnd
                         else:
                             row["stop_ns"] = time.monotonic_ns()
                             host.request("stop_script", execution_id=active)
+                if name in ("covered_start", "lost_focus"):
+                    row["step"] = "confirm automatic pause before stop"
+                    row["paused"] = host.until(active, "paused")
+                    row["stop_ns"] = time.monotonic_ns()
+                    host.request("stop_script", execution_id=active)
                 row["step"] = "terminal"
                 row["terminal"] = terminal(active)
                 row["terminal_seen_ns"] = time.monotonic_ns()
                 active = None
                 row["step"] = "verify"
                 row["logs"] = logs(row["execution_id"])
+                if name in GUARDS:
+                    row["guard_after"] = wcmd(("guard", "observe"))
+                    row["guard_restored"] = wcmd(("guard", "restore"))
                 row["window"] = wcmd(("settle", expected["clicks"], len(expected["keys"])))
                 if name == "timeout":
                     after = output.read_bytes()
@@ -802,13 +923,12 @@ def main():
                 row.update(status="PASS", step="complete")
                 if name == "legacy_recording_roundtrip":
                     if cases["main_chain"]["status"] == "BLOCKED":
-                        # The cancellation fixture contains an S action following the wait.
                         report["held_key_cancel"] = dict(status="BLOCKED", reason="原组合不可用，未启动持键停止")
                         continue
                     # Separate bound lease. Cancel after both downs are physically observed.
                     # Never synthesize releases in the probe or repeat an uncertain action.
                     row = held = report["held_key_cancel"] = dict(status="RUNNING", step="held-key cancellation", sources={})
-                    hold = save("held", 'key_down("ctrl"); key_down("shift"); wait(10); hotkey("ctrl","s")')
+                    hold = save("held", 'key_down("ctrl"); key_down("shift"); wait(10); error("stop missed")')
                     focus_stage()
                     wcmd(("set", "停止"))
                     active = host.request("execute_script", script_id=hold, binding_id=bound)["execution_id"]
@@ -821,6 +941,7 @@ def main():
                         return obs if obs["snapshot"]["held"] == [16, 17] and obs["keys"] == KEY_EDGES[:2] else None
 
                     held["before_stop"] = wait(both_down, "both modifiers held", 4)
+                    held["stop_ns"] = time.monotonic_ns()
                     host.request("stop_script", execution_id=active)
                     held["terminal"] = terminal(active, 5)
                     active = None
@@ -839,7 +960,7 @@ def main():
                     held.update(status="PASS", step="complete")
             except BaseException as exc:
                 row.update(status="FAIL", error=repr(exc), traceback=traceback.format_exc())
-                if (active or row["step"] in ("start", "focus", "held-key cancellation")
+                if (active or name in GUARDS or row["step"] in ("start", "focus", "held-key cancellation")
                         or name in ("main_chain", "child_click", "miss") and "execution_id" in row
                         or phases(row.get("logs", []), "attempt")
                         or row.get("window", {}).get("snapshot", {}).get("held")):
@@ -852,6 +973,11 @@ def main():
                         active = None
                     except Exception as stop_error:
                         row["stop_error"] = repr(stop_error)
+                if name in GUARDS and "guard_restored" not in row and active is None:
+                    try:
+                        row["guard_restored"] = wcmd(("guard", "restore"))
+                    except Exception as restore_error:
+                        row["guard_error"] = repr(restore_error)
                 if "execution_id" in row and "logs" not in row:
                     try:
                         row["logs"] = logs(row["execution_id"])
@@ -899,7 +1025,12 @@ def main():
         ch.close()
         child.close()
         if started:
-            cleanup["cursor"] = bool(user32.SetCursorPos(cursor.x, cursor.y))
+            point = wt.POINT()
+            cleanup["cursor_expected"] = [cursor.x, cursor.y]
+            requested = bool(user32.SetCursorPos(cursor.x, cursor.y))
+            cleanup["cursor_after"] = [point.x, point.y] if user32.GetCursorPos(ct.byref(point)) else None
+            cleanup["cursor"] = requested and cleanup["cursor_after"] == cleanup["cursor_expected"]
+            cleanup["held"] = [v for v in (1, 2, 4, 16, 17, 18, 83, 91, 92) if user32.GetAsyncKeyState(v) & 0x8000]
         if started and previous_owner and window_owner(previous) == previous_owner:
             deadline = time.monotonic() + 1
             while user32.GetForegroundWindow() != previous and time.monotonic() < deadline:
@@ -908,9 +1039,9 @@ def main():
             cleanup["foreground"] = (cleanup["foreground_after_exit"] == previous
                                      and window_owner(previous) == previous_owner)
         elif started:
-            cleanup["foreground"] = "previous window unavailable"
+            cleanup.update(foreground=False, reason="previous window unavailable")
         report["status"] = ("FAIL" if "error" in cleanup or cleanup.get("worker_exit", 0) != 0
-                            or started and (not cleanup["cursor"] or cleanup["foreground"] is False)
+                            or started and (not cleanup["cursor"] or not cleanup["foreground"] or cleanup["held"])
                             or report.get("held_key_cancel", {}).get("status") == "FAIL"
                             or any(r["status"] == "FAIL" for r in cases.values())
                             else "BLOCKED" if "error" in report or cases["main_chain"]["status"] == "BLOCKED" else

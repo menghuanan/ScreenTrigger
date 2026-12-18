@@ -779,6 +779,22 @@ return {wa = wa.condition_met, wd = wd.condition_met, wx = wa.matches[1].bbox.x}
         self.assertEqual(self.input.confirmed, [])
         self.assertEqual(self.store.bytes_used, 0)
 
+    def test_080_occluded_stop_never_replays_or_confirms(self):
+        self.vision.on_ocr = lambda i, p: {"blocks": [make_ocr_block("确定", 12, 13, 35, 20)]}
+        self.input.faults = [StorageError("WINDOW_UNAVAILABLE", "covered")]
+        rid = self.start(self.save('click_text_v2("确定"); error("unexpected resume")'), binding_id="b1")
+        try:
+            self.await_state(rid, "paused")
+            self.assertEqual(self.vision.ocr_calls, 1)
+            self.assertEqual(len(self.input.actions), 1)
+            self.assertEqual(self.store.bytes_used, 0)
+        finally:
+            self.controller.command("stop_script", {"execution_id": rid})
+        self.await_state(rid, "cancelled")
+        self.assertEqual(len(self.input.actions), 1)
+        self.assertEqual(self.input.confirmed, [])
+        self.assertEqual(self.input.releases, [rid])
+
     def test_080_stop_during_ocr_drops_hit_and_releases_frame(self):
         entered, release = threading.Event(), threading.Event()
 
@@ -836,6 +852,8 @@ return {wa = wa.condition_met, wd = wd.condition_met, wx = wa.matches[1].bbox.x}
     def test_080_ambiguous_stale_and_rejected_points(self):
         for code, details in (("STALE_FRAME", {"delivery_unknown": True}),
                               ("STALE_FRAME", {"partially_dispatched": True}),
+                              ("WINDOW_UNAVAILABLE", {"partially_dispatched": True}),
+                              ("WINDOW_UNAVAILABLE", {"delivery_unknown": True}),
                               ("REGION_LIMIT_VIOLATION", {}), ("WINDOW_NOT_FOUND", {})):
             with self.subTest(code=code, details=details):
                 self.input.faults = [StorageError(code, code, details=details)]
@@ -945,7 +963,7 @@ return {app = w_app.condition_met, dis = w_dis.condition_met, ocr_calls = 0}
             return {"blocks": [make_ocr_block("加载中", 70, 10, 80, 24)]}
         self.vision.on_ocr = pause_ocr
         s082_pause = self.save('return wait_for_text_v2("加载中", "exact", 0.35, 0.05)')
-        rid_p = self.start(s082_pause)
+        rid_p = self.start(s082_pause, output_token="fixture")
         try:
             self.assertTrue(wait_started.wait(timeout=3))
             self.controller.command("pause_script", {"execution_id": rid_p})
@@ -961,23 +979,35 @@ return {app = w_app.condition_met, dis = w_dis.condition_met, ocr_calls = 0}
         self.assertEqual(st_p["result"]["matches"][0]["bbox"]["x"], -300 + 70)
         self.assertLess(st_p["result"]["elapsed_ms"], 350)
         self.assertEqual(self.screen.captures, 3)
-        inf_started = threading.Event()
+        inf_started, inf_release = threading.Event(), threading.Event()
+
         def never_ocr(idx, p):
             inf_started.set()
+            if not inf_release.wait(4):
+                raise AssertionError("infinite polling barrier timed out")
             return {"blocks": []}
         self.vision.on_ocr = never_ocr
         s082_inf = self.save('return wait_for_text_v2("永不出现", "exact", 0, 0.02)')
-        rid_inf = self.start(s082_inf)
-        self.assertTrue(inf_started.wait(timeout=3))
-        self.controller.command("stop_script", {"execution_id": rid_inf})
+        rid_inf = self.start(s082_inf, output_token="fixture")
+        try:
+            self.assertTrue(inf_started.wait(timeout=3))
+            self.controller.command("stop_script", {"execution_id": rid_inf})
+        finally:
+            inf_release.set()
         self.await_state(rid_inf, "cancelled")
-
+        self.assertEqual([(op, rid) for op, rid, _ in self.text_outputs],
+                         [(op, rid) for rid in (rid_p, rid_inf) for op in ("bind", "close")])
+        self.assertEqual(self.vision.ocr_calls, self.screen.captures)
         self.assertEqual(self.store.bytes_used, 0)
 
     def test_082_model_fault(self):
         self.vision.on_ocr = lambda idx, p: StorageError("MODEL_UNAVAILABLE", "missing")
         sid = self.save('return wait_until_text_disappear_v2("加载中")')
-        self.assertEqual(self.await_state(self.start(sid), "failed")["error"]["code"], "MODEL_UNAVAILABLE")
+        rid = self.start(sid, output_token="fixture")
+        self.assertEqual(self.await_state(rid, "failed")["error"]["code"], "MODEL_UNAVAILABLE")
+        self.assertEqual([(op, eid) for op, eid, _ in self.text_outputs], [("bind", rid), ("close", rid)])
+        self.assertEqual((self.screen.captures, self.vision.ocr_calls), (1, 1))
+        self.assertEqual(self.input.actions, [])
         self.assertEqual(self.store.bytes_used, 0)
 
     def test_083_saved_and_fresh(self):
