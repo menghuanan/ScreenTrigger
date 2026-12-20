@@ -9,6 +9,31 @@ internal static class RunFeedback
         "stopping" => "正在停止", "completed" => "已完成", "cancelled" => "已取消", "failed" => "失败", _ => status ?? ""
     };
 
+    // Inspect only values already present in the paused snapshot, never re-sample.
+    internal static string DebugMetrics(JsonElement fields)
+    {
+        static JsonElement Read(JsonElement rows, string key)
+        {
+            if (rows.ValueKind == JsonValueKind.Array)
+                foreach (var row in rows.EnumerateArray())
+                    if (row.GetProperty("name").GetString() == key &&
+                        (!row.TryGetProperty("truncated", out var cut) || cut.ValueKind != JsonValueKind.True))
+                        return row.GetProperty("value");
+            return default;
+        }
+        List<string> parts = [];
+        var data = Read(fields, "data");
+        void Add(JsonElement value, string label, string unit)
+        {
+            if (value.ValueKind == JsonValueKind.Number) parts.Add($"{label} {value}{unit}");
+        }
+        Add(Read(data, "progress_percent"), "进度", "%");
+        Add(Read(data, "change_percent"), "变化率", "%");
+        Add(Read(data, "stable_ms"), "连续稳定", " ms");
+        Add(Read(Read(Read(fields, "matches"), "1"), "confidence"), "首个候选分数", "");
+        return parts.Count == 0 ? "" : string.Join(" · ", parts) + "\n";
+    }
+
     internal static string Match(JsonElement result)
     {
         var matches = result.GetProperty("matches");

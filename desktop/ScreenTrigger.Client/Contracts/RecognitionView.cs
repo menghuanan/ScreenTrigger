@@ -35,6 +35,16 @@ internal static class RecognitionView
                 .All(key => v.GetProperty("error").TryGetProperty(key, out _)));
         if ((kind.StartsWith("wait_", StringComparison.Ordinal) || status == "timeout")
             && (v.GetProperty("attempts").GetInt64() < 1 || v.GetProperty("condition_met").GetBoolean() != (status == "completed"))) return false;
+        if (kind is "wait_screen_change" or "wait_screen_stable" or "read_progress")
+        {
+            var data = v.GetProperty("data");
+            string key = kind == "read_progress" ? "progress_percent" : "change_percent";
+            if (count != 0 || !v.TryGetProperty("frame_id", out _)) return false;
+            if (data.TryGetProperty(key, out var percent)
+                ? percent.GetDouble() is not (>= 0 and <= 100)
+                : status != "timeout" || kind == "read_progress") return false;
+            return kind != "wait_screen_stable" || data.GetProperty("stable_ms").GetInt64() >= 0;
+        }
         if (kind == "get_pixel_color")
             return count == 0 && new[] {"r","g","b"}.All(k => v.GetProperty("data").GetProperty("rgb").GetProperty(k).TryGetByte(out _));
         if (kind == "capture_screen")

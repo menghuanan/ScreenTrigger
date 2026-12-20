@@ -16,7 +16,7 @@ CARD_GROUPS = {
     "078": "029",
     "079": "028",
     "080": "028 029",
-    **{f"{n:03}": "028" for n in (81, 82, 83)},
+    **{f"{n:03}": "028" for n in (81, 82, 83, 89, 90, 91, 92)},
 }
 EXTRA_GROUPS = {
     "portable-shell": "001 003 007 012 013 017 018 022 025",
@@ -33,6 +33,7 @@ EXPECTED = {
     "migration": "所选迁移场景保持目标互斥、恢复可核实或源库不变",
     "input": "专窗接收正确，停止后无新增输入，崩溃释放持键",
     "recording": "窗口、区域、显示器三种录制均能结束、取消并返回原桌面",
+    "sampling-ui": "四项采样步骤可保存重开，取消不改稿，运行副本返回预期状态、稳定时长和百分比",
     "variables-ui": "五类变量步骤和遍历可保存重开，取消不改稿，保存源码在 Lua VM 返回预期值",
     "assembly-ui": "策略增改删后原源码保留，单次识别和字段比较可保存重开",
     "properties": "只保存指定字段，精确保留其余参数，取消不改修订",
@@ -268,6 +269,15 @@ def observations(folder, name, cards, ui, modes):
             raise ValueError("界面结果缺少终态")
         details = [str(x["detail"]) for x in data.get("steps", [])]
         missing = data.get("unobserved") or []
+        if name == "sampling-ui":
+            run = read("window/sampling-run.json")
+            source_hash = digest(folder / "window/sampling.lua")
+            if (data.get("checks", {}).get("sampling", {}).get("sha256") != source_hash
+                    or run.get("sha256") != source_hash or run.get("verified") is not True):
+                return "画面采样的保存稿、运行来源或断言不一致", "FAILED"
+            if run.get("state", {}).get("result") != [True, "timeout", 0, True, 200, 100, True, 0]:
+                return "采样保存稿的运行结果不符合预期", "FAILED"
+            details.append("保存稿在内存帧上验证颜色、变化到期、稳定和进度，输入派发为零")
         if name == "variables-ui":
             probes = data.get("previews", [])
             expected = ["正则表达式无效", "空串", "AB-123"]

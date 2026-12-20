@@ -277,3 +277,5 @@ Windows 鼠标来源是可见录制时段内的鼠标事件。键盘来源 `focu
 ## 显式选择识别结果 v2
 
 hello 请求可传 result_version=2，支持的引擎在 data 回显同值。缺失时客户端提示升级，旧请求、七类能力及 IPC 主版本保持原样。六条识别作业命令可加 result_version=2，完成事件和查询按同一 job_id 返回相同结构化 result。错误、取消沿用原通道，客户端投影 status=error 或 cancelled。宿主按会话、请求、作业关联，透传业务错误和字段，不根据命中触发输入。监控 recognition_stats 可带 result_v2，旧 target_detected.result 和注入参数不变。调试局部变量按原快照预算展示。
+
+TASK-089 至 092 只增加 [Lua 入口](04-Lua脚本API.md)及 v2 data 统计字段。沿用执行返回值和调试变量通道，无新增 IPC 命令、帧像素或图像句柄。旧引擎不提供新函数，旧脚本签名不变。

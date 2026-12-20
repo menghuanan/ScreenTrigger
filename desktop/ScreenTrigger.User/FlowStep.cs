@@ -16,7 +16,7 @@ internal enum FlowKind
     ContinueAnchor,
     Break, Continue, StopScript, ReturnValue,
     Label, Goto, CallScript,
-    Hotkey, FindText, ClickText, WaitTarget, WaitText, VisualAssert
+    Hotkey, FindText, ClickText, WaitTarget, WaitText, VisualAssert, WaitColor, WaitChange, WaitStable, Progress
 }
 
 internal sealed record FlowRegion(int X, int Y, int Width, int Height)
@@ -232,6 +232,7 @@ internal sealed record FlowStep
     public string? TargetIdInput { get; init; }
     public double? TimeoutSec { get; init; }
     public double? IntervalSec { get; init; }
+    public SamplingOptions? Sampling { get; init; }
     public string? AssertMode { get; init; }       // "saved" | "target" | "text"
     public string? AssertExpect { get; init; }     // "found" | "missing" | "min_confidence"
     public string? Message { get; init; }
@@ -258,12 +259,14 @@ internal sealed record FlowStep
     internal static bool IsValidLuaVarName(string? name) => !string.IsNullOrEmpty(name) && LuaSyntax.Identifier(name);
 
     internal static bool IsPlainLuaVarAssign(FlowKind kind) => kind is
-        FlowKind.CallScript or FlowKind.FindText or FlowKind.ClickText or FlowKind.WaitTarget or FlowKind.WaitText;
+        FlowKind.CallScript or FlowKind.FindText or FlowKind.ClickText or FlowKind.WaitTarget or FlowKind.WaitText
+        or FlowKind.WaitColor or FlowKind.WaitChange or FlowKind.WaitStable or FlowKind.Progress;
 
     internal static string EffectiveResultType(FlowKind kind) => kind switch
     {
         FlowKind.CallScript => "任意",
-        FlowKind.WaitUntil or FlowKind.FindText or FlowKind.ClickText or FlowKind.WaitTarget or FlowKind.WaitText => "result",
+        FlowKind.WaitUntil or FlowKind.FindText or FlowKind.ClickText or FlowKind.WaitTarget or FlowKind.WaitText
+        or FlowKind.WaitColor or FlowKind.WaitChange or FlowKind.WaitStable or FlowKind.Progress => "result",
         FlowKind.For => "数值",
         _ => ""
     };
@@ -305,6 +308,8 @@ internal sealed record FlowStep
         FlowKind.ClickText => $"OCR 文字点击 · \"{TextQuery}\" ({Button ?? "left"})" + (IsValidLuaVarName(ResultVar) ? $" → {ResultVar}" : ""),
         FlowKind.WaitTarget => $"{(WaitMode == "disappear" ? "等待目标消失" : "等待目标出现")} · {TargetIdInput}" + (IsValidLuaVarName(ResultVar) ? $" → {ResultVar}" : ""),
         FlowKind.WaitText => $"{(WaitMode == "disappear" ? "等待文字消失" : "等待文字出现")} · \"{TextQuery}\"" + (IsValidLuaVarName(ResultVar) ? $" → {ResultVar}" : ""),
+        FlowKind.WaitColor or FlowKind.WaitChange or FlowKind.WaitStable or FlowKind.Progress =>
+            $"{SamplingOptions.Title(Kind)} · {ResultVar}" + (Kind == FlowKind.Progress ? ".data.progress_percent (%)" : ""),
         FlowKind.VisualAssert => $"视觉断言 · {DescribeAssert()}",
         _ => Kind.ToString()
     };
@@ -440,6 +445,8 @@ internal sealed record FlowStep
         FlowKind.ClickText => RenderClickText(policy),
         FlowKind.WaitTarget => RenderWaitTarget(),
         FlowKind.WaitText => RenderWaitText(),
+        FlowKind.WaitColor or FlowKind.WaitChange or FlowKind.WaitStable or FlowKind.Progress =>
+            BindOptionalResult((Sampling ?? throw new FormatException("缺少采样设置。")).Render(this)),
         FlowKind.VisualAssert => RenderVisualAssert(),
         _ => throw new FormatException($"不支持的流程节点类型：{Kind}")
     };

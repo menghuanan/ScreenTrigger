@@ -57,7 +57,8 @@ class ColorProvider(BaseAlgorithmProvider):
         cv2 = require_cv2()
         np = require_numpy()
         # 命令形态：params = {image_id, params:{ColorParams}}；亦兼容直接传 ColorParams。
-        color_params = params.get("params") if isinstance(params.get("params"), dict) else params
+        nested = params.get("params")
+        color_params = nested if isinstance(nested, dict) else params
         run_leaf_validator(_validate_color_params, color_params)
 
         full_source = self._read(frame.image_ref.image_id)
@@ -96,6 +97,31 @@ class ColorProvider(BaseAlgorithmProvider):
                                clamp01(confidence), space=frame.space)
             )
         return self._provider_result(candidates=tuple(candidates))
+
+    def progress_percent(self, frame, params, mode, cancel) -> float:
+        """Measure the entire inner ROI. A length never crosses an empty line."""
+        np = require_numpy()
+        source = self._read(frame.image_ref.image_id)
+        pixels = np.frombuffer(source.bgr, dtype=np.uint8).reshape(source.height, source.width, 3)
+        horizontal = mode in ("left", "right")
+        length, span = ((source.width, source.height) if horizontal
+                        else (source.height, source.width))
+        hits = np.zeros(length, dtype=np.int64)
+        # Reuse the RGB mask in strips to avoid full-screen channel copies.
+        stride = max(1, 131072 // source.width)
+        for y in range(0, source.height, stride):
+            cancel.throw_if_cancelled()
+            mask = ColorProvider._build_mask(pixels[y:y + stride], params, None, np)
+            if horizontal:
+                hits += mask.sum(axis=0)
+            else:
+                hits[y:y + stride] = mask.sum(axis=1)
+        if mode == "area":
+            return 100.0 * int(hits.sum()) / (length * span)
+        if mode in ("left", "up"):
+            hits = hits[::-1]
+        gaps = np.flatnonzero(hits * 2 < span)
+        return 100.0 * (int(gaps[0]) if gaps.size else length) / length
 
     @staticmethod
     def _build_mask(arr: Any, color_params: Dict[str, Any], cv2: Any, np: Any) -> Any:

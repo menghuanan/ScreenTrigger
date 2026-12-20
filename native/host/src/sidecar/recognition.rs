@@ -89,6 +89,26 @@ pub(crate) fn valid_result(v: &Value) -> bool {
     {
         return false;
     }
+    if matches!(
+        kind,
+        "wait_screen_change" | "wait_screen_stable" | "read_progress"
+    ) {
+        let data = &v["data"];
+        let key = if kind == "read_progress" {
+            "progress_percent"
+        } else {
+            "change_percent"
+        };
+        let percent_ok = match data.get(key) {
+            Some(p) => p.as_f64().is_some_and(|n| (0.0..=100.0).contains(&n)),
+            None => v["status"] == "timeout" && kind != "read_progress",
+        };
+        return items.is_empty()
+            && v["frame_id"].is_string()
+            && data.is_object()
+            && percent_ok
+            && (kind != "wait_screen_stable" || data["stable_ms"].is_u64());
+    }
     if kind == "get_pixel_color" {
         return items.is_empty()
             && ["r", "g", "b"]

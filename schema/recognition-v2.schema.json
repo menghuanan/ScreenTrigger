@@ -73,7 +73,12 @@
       }
     },
     "data": {
-      "type": "object"
+      "type": "object",
+      "properties": {
+        "change_percent": {"type": "number", "minimum": 0, "maximum": 100},
+        "stable_ms": {"type": "integer", "minimum": 0},
+        "progress_percent": {"type": "number", "minimum": 0, "maximum": 100}
+      }
     },
     "dispatch": {
       "type": "object",

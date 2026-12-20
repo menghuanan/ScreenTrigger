@@ -25,7 +25,8 @@ EXE = BIN / "ScreenTrigger.exe"
 CONTRACT = Path("dist/desktop/bin/ScreenTrigger.ContractTests/debug/ScreenTrigger.ContractTests.dll")
 PY = [sys.executable, "-B", "-X", "utf8"]
 PS = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File"]
-UI = ("assembly-ui", "properties", "conditions", "navigation", "cancel", "stop", "hotkeys", "picker", "flow-ui", "variables-ui")
+UI = ("assembly-ui", "properties", "conditions", "navigation", "cancel", "stop", "hotkeys", "picker", "flow-ui", "variables-ui", "sampling-ui")
+SAMPLING_CARDS = tuple(f"{n:03}" for n in range(89, 93))
 VARIABLE_CARDS = tuple(f"{n:03}" for n in range(84, 89))
 MODES = ("assembly", "execution", "config", "protocol", "types", "faults", "points", "updates")
 ENGINE_MODULES = {
@@ -51,6 +52,8 @@ ENGINE_MODULES = {
     "080": ("execution_runtime", "input_proxy", "text_export", "flow_phase2"),
     "082": ("execution_runtime", "text_export", "flow_phase2"),
     **{card: ("execution_runtime", "debug_service") for card in VARIABLE_CARDS},
+    **{card: ("sampling", "recognition_v2", "capture_service", "vision_providers_color")
+       for card in SAMPLING_CARDS},
     "086": ("execution_runtime", "debug_service", "script_commands"),
 }
 MIGRATION = ("046", "047", "048")
@@ -77,7 +80,8 @@ JOBS = {
         "装配台策略、识别变量和比较保存重开", "脚本属性逐字段保存与取消", "目标多叶、锚点和缩放",
         "日志跳转、OCR 和颜色回填", "目标及单项工具取消与换图", "识别期间多根停止",
         "字母及功能键模拟重复", "取消录制程序选择器", "二阶段流程块、循环、快捷键与断言 UI",
-        "变量处理五类表单、遍历、取消、保存重开与执行"), strict=True)},
+        "变量处理五类表单、遍历、取消、保存重开与执行",
+        "颜色变化、画面变化、稳定与进度表单，保存重开和执行"), strict=True)},
     "stage2-diagnostic": Job("专窗快捷键占用、消息队列与单击复验", "约 1–3 分钟", 300, True),
     "stage2-window": Job("WinUI 保存重开、专窗六路径与四项边界验证", "约 2–6 分钟", 480, True),
     "user-shell": Job("用户端导航、设置、取点、框选、导入与执行", "约 3–10 分钟", 1200, True),
@@ -114,12 +118,14 @@ GROUPS = {
     **{card: ["engine", "assembly", "variables-ui"] for card in VARIABLE_CARDS},
     "086": ["engine", "assembly", "variables-ui", "native"],
     "variables-retest": ["engine", "variables-ui"],
+    **{card: ["engine", "native", "assembly", "execution", "sampling-ui"] for card in SAMPLING_CARDS},
     "stage2-core": ["engine", "assembly"],
     "stage2": ["engine", "assembly", "flow-ui", "stage2-window"],
     **{f"{n:03}": ["engine", "assembly", "flow-ui"] for n in (68, 70, 72, 73, 74, 75, 81)},
     **{f"{n:03}": ["engine", "assembly", "flow-ui", "stage2-window"] for n in (69, 71, 76, 77, 78, 79, 80, 82, 83)},
 }
 LIMITS = {
+    "sampling-ui": "隔离 WinUI 保存稿在真实 Lua VM 配合内存帧运行。未测真实动态窗口、物理输入和长稳。",
     "variables-ui": "隔离 WinUI 表单与保存稿，使用固定文字和输入替身，不测试真实 OCR 或物理输入。",
     "migration": "调试宿主与可控故障，未验证正式包迁移或系统级源写入审计。",
     "execution": "在共享执行控制器注入迟到响应和停止失败，未对四个真实入口逐一注入。",
@@ -240,6 +246,8 @@ def commands(name, out, work, archive=None, installed=None, display=None, items=
     elif name == "native":
         command = ["cargo", "test", "--offline", "--locked", "--manifest-path", "native/host/Cargo.toml",
                    "--target-dir", "dist/native-host"]
+        if items and set(items).issubset(SAMPLING_CARDS):
+            command.extend(["--lib", "recognition_v2_vectors"])
         if "086" in items and set(items).issubset(VARIABLE_CARDS):
             command.extend(["--lib", "routing_table_covers_full_command_catalog"])
         yield command
@@ -266,6 +274,8 @@ def commands(name, out, work, archive=None, installed=None, display=None, items=
         yield [*PY, REPAIR / "seed_ui_remediation.py", work / "seed", name]
         yield [*PS, REPAIR / "ui_remediation_verify.ps1", "-Exe", EXE, "-Output", out / "window",
                "-Seed", work / "seed", "-Case", name]
+        if name == "sampling-ui":
+            yield [*PY, REPAIR / "verify_sampling.py", out / "window"]
         if name == "variables-ui":
             yield [*PY, REPAIR / "verify_variables.py", out / "window", "--ui"]
         if name == "flow-ui":
@@ -554,6 +564,9 @@ def main():
         job = JOBS[name]
         if name == "engine" and set(items) == {"variables-retest"}:
             print("  engine         计数并发、正则预览、超时与停止恢复  约 1 分钟")
+            continue
+        if name == "native" and set(items).issubset(SAMPLING_CARDS):
+            print("  native         Rust 结构化识别结果共享向量  约 1 分钟")
             continue
         if name == "native" and "086" in items and set(items).issubset(VARIABLE_CARDS):
             print("  native         Rust 正则预览命令路由  约 1 分钟")

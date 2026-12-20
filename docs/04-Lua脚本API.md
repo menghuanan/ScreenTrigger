@@ -192,3 +192,12 @@ return {hit=hit, matches=r.matches}
 
 - `regex_extract_v2(text, pattern, group, mode)` 使用 Python re。group 为非负整数，0 表示整体。模式 first 返回首个捕获文本，未命中或可选组未参与返回 json_null。all 返回按顺序非重叠匹配的数组，无匹配为 []，未参与的组保留 json_null。零长度命中是空串。例 `regex_extract_v2("订单 AB-123，金额 45.60", [[金额 (\d+\.\d+)]], 1, "first")` 返回 "45.60"。
 - `execution_counter_v2(name, op, value, include_children)` 返回整次执行内的当前整数。init 仅首次设初值，add 加有符号增量，reset 重新设值，read 只读（传 0）。未初始化读作 0。子调用传 false 只读，传 true 与根共享同名值。每次实际执行一次更新，查询状态不计数。根结束即清除，无磁盘写入。
+
+## 画面变化与进度
+
+四个入口各接收一张选项表，返回 v2。region 为当前运行空间的矩形，省略时取运行区，进度必须指定完整内区。color 为 {r=255,g=0,b=0} 形式，tolerance 为 0–255 的整数，对 RGB 各通道分别应用，默认 0。等待均支持 timeout（秒，默认 30，0 无限）与 interval（正秒数，默认按运行频率）。结果看 condition_met 与 status，首轮即可满足指定颜色条件。错误和取消沿用宿主通道，均不触发到期分支。
+
+- `wait_color_change_v2{point={x=120,y=85},color={r=13,g=11,b=7},tolerance=2,direction="disappear"}` 使用屏幕物理点，返回 data.rgb。去掉 point 可用 region 代替，复用 find_color_v2，任一像素命中即存在，保留最后的 matches。appear 等待存在，disappear 等待不存在。点与区域互斥。
+- `wait_screen_change_v2{reference="initial",mode="exact",threshold=1}` 比较初始帧或 previous 上一有效帧。exact 按像素哈希判同，tolerant 支持 tolerance。data.change_percent 大于零且达到 threshold（0–100）才满足。
+- `wait_screen_stable_v2{duration=1,threshold=0,mode="tolerant",tolerance=3}` 固定稳定段首帧。超过 threshold 以当前帧重新计时。duration 为正秒数，data.stable_ms 返回连续有效毫秒。
+- `read_progress_v2{region={x=100,y=80,width=100,height=10},color={r=0,g=255,b=0},mode="right"}` 单帧读取 data.progress_percent。area 为面积，right、left、down、up 是从相反边缘开始的填充方向。比较示例 `if bar.data.progress_percent >= 37 then return true end`。

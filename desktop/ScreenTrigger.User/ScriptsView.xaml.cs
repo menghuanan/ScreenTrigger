@@ -913,7 +913,8 @@ public sealed partial class ScriptsView : UserControl
         var items = variableData.GetProperty("variables");
         DebugVariables.Text = string.Join("\n", items.EnumerateArray().Skip(variablePage * 10).Take(10)
             .Select(v => $"{v.GetProperty("name")} ({v.GetProperty("type")}) = " +
-                (v.TryGetProperty("result_preview", out var p) ? p.ToString() + "\n" : "") + v.GetProperty("value"))) +
+                (v.TryGetProperty("result_preview", out var p)
+                    ? Status.RunFeedback.DebugMetrics(v.GetProperty("value")) + p.ToString() + "\n" : "") + v.GetProperty("value"))) +
             (variableData.GetProperty("truncated").GetBoolean() ? "\n已达快照预算，部分变量已截断。" : "");
         PrevVars.IsEnabled = variablePage > 0;
         NextVars.IsEnabled = (variablePage + 1) * 10 < items.GetArrayLength();

@@ -11,6 +11,7 @@ from ...types.action_policy import effective_policy, validate_policy
 from ..cancel import CheckpointCancelled
 from .vision import Resample, ScreenApi, fail
 from .variables import execution_counter, regex_extract
+from .sampling import SamplingApi
 
 
 def number(value, field, minimum=None, maximum=None, default=None):
@@ -406,7 +407,12 @@ class ScriptApi:
 
     def install(self, vm):
         s = self.screen
+        sampling = SamplingApi(s)
         functions = {
+            "wait_color_change_v2": sampling.wait_color,
+            "wait_screen_change_v2": sampling.wait_change,
+            "wait_screen_stable_v2": sampling.wait_stable,
+            "read_progress_v2": sampling.progress,
             "regex_extract_v2": lambda *args: regex_extract(self.root.gate, *args),
             "execution_counter_v2": lambda *args: execution_counter(self.root, *args),
             "find_target_v2": s.find_target_v2, "find_text_v2": s.find_text_v2,

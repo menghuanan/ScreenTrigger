@@ -106,6 +106,10 @@ public sealed partial class AssemblyView : UserControl
         AddFlowButton("等待文字出现/消失", () => ConfigureWaitText(), "等待文字出现或消失");
         AddFlowButton("视觉断言", () => ConfigureVisualAssert());
 
+        AddHeader("画面变化与进度");
+        foreach (var kind in new[] { FlowKind.WaitColor, FlowKind.WaitChange, FlowKind.WaitStable, FlowKind.Progress })
+            AddFlowButton(SamplingOptions.Title(kind), () => ConfigureSampling(kind));
+
         foreach (var group in ScriptAssembly.Actions.GroupBy(a => a.Category))
         {
             AddHeader(group.Key);

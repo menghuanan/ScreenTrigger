@@ -3,6 +3,7 @@ from copy import deepcopy
 from dataclasses import asdict
 import json
 import math
+from typing import Any
 
 from ..types.capabilities import REGIONS_SPACES
 from ..types.region import Rect
@@ -32,7 +33,7 @@ def _point(p):
     return isinstance(p, dict) and all(type(p.get(k)) is int for k in ("x", "y"))
 
 
-def validate(value):
+def validate(value: dict[str, Any]) -> dict[str, Any]:
     _budget(value)
     require(len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()) <= 1048576, "size")
     _validate(value)
@@ -59,6 +60,14 @@ def _validate(v):
     if v["kind"].startswith("wait_") or v["status"] == "timeout":
         require(type(v.get("attempts")) is int and v["attempts"] > 0
                 and v.get("condition_met") is (v["status"] == "completed"), "condition_met")
+    if v["kind"] in ("wait_screen_change", "wait_screen_stable", "read_progress"):
+        data = v.get("data", {})
+        require(not matches and "data" in v and isinstance(data, dict) and v.get("frame_id"), "data")
+        key = "progress_percent" if v["kind"] == "read_progress" else "change_percent"
+        if key in data or v["status"] != "timeout" or key == "progress_percent":
+            require(type(data.get(key)) in (int, float) and 0 <= data[key] <= 100, key)
+        if v["kind"] == "wait_screen_stable":
+            require(type(data.get("stable_ms")) is int and data["stable_ms"] >= 0, "stable_ms")
     if v["kind"] in ("capture_screen", "get_pixel_color"):
         data = v.get("data", {})
         require(not matches and isinstance(data, dict), "data")

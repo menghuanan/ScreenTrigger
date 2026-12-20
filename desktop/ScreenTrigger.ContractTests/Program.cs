@@ -68,6 +68,44 @@ internal static class Program
 
     private static async Task AssemblyCases()
     {
+        await Check("089-092/sampling", () =>
+        {
+            var region = new FlowRegion(-120, 0, 100, 10);
+            var samples = new FlowStep[]
+            {
+                new() { Kind = FlowKind.WaitColor, Id = "c89", ResultVar = "colorWait",
+                    Sampling = new("disappear", 5, "#FF0010", -80, 8) },
+                new() { Kind = FlowKind.WaitChange, Id = "c90", ResultVar = "changed", Region = region,
+                    Sampling = new("tolerant", 4, Reference: "previous", Threshold: 1.5) },
+                new() { Kind = FlowKind.WaitStable, Id = "c91", ResultVar = "stable", TimeoutSec = 3,
+                    Sampling = new("exact", Duration: 0.5) },
+                new() { Kind = FlowKind.Progress, Id = "c92", ResultVar = "bar", Region = region,
+                    Sampling = new("left", 3, "#00FF00") }
+            };
+            var source = string.Join("\n", samples.Select(s => s.Source()));
+            var read = ScriptAssembly.Read(source);
+            Require(read.Select(r => r.Flow).SequenceEqual(samples), "采样步骤重开丢失");
+            FlowValidator.ValidateAll(read);
+            Require(ScriptAssembly.UsesResults(source) && ScriptAssembly.OcrUsage(source) == (false, false)
+                && source.Contains("point={x=-80,y=8}") && source.Contains("threshold=1.5")
+                && source.Contains("duration=0.5") && source.Contains("color={r=0,g=255,b=0}"), "采样源码无效");
+            foreach (var field in new[] { "progress_percent", "change_percent", "stable_ms" })
+                Require(VariableStep.FieldType("result", ".data." + field) == "数值", "统计字段无法比较");
+            var snapshot = JsonSerializer.SerializeToElement(new object[] {
+                new { name = "data", value = new[] { new { name = "progress_percent", value = 37 } } },
+                new { name = "matches", value = new[] { new { name = "1", value = new[] { new { name = "confidence", value = 0.96 } } } } }
+            });
+            Require(ScreenTrigger.User.Status.RunFeedback.DebugMetrics(snapshot).Trim() == "进度 37% · 首个候选分数 0.96",
+                "调试预览混淆了分数与进度");
+            foreach (var bad in new[] { samples[3] with { Region = null },
+                samples[1] with { Sampling = new("exact", 2) },
+                samples[0] with { Sampling = new("appear", 0, "0);stop_script()") } })
+            {
+                try { bad.Source(); throw new Exception("未拒绝无效采样选项"); }
+                catch (FormatException) { }
+            }
+            return Task.FromResult<object?>(source);
+        });
         await Check("084-088/variables", () => Task.FromResult<object?>(VariableCases.Write(output)));
         const string sample = "中文ñ🙂\n\"\\\t\u0001\"); stop_script() --";
         foreach (var action in ScreenTrigger.User.ScriptAssembly.Actions)

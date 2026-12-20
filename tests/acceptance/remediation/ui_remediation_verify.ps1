@@ -551,6 +551,57 @@ function Test-StageSources {
     }
 }
 
+function Test-Sampling {
+    Navigate-To 'NavScripts'
+    Click-Id 'NewScript'
+    Set-IdValue 'ScriptName' 'Sampling089To092'
+    Set-Switch 'ScriptMode' $false
+    foreach ($pair in @(@('等待颜色变化','colorWait'), @('检测画面变化','changed'),
+                        @('等待画面稳定','stable'), @('进度条识别','bar'))) {
+        $title, $name = $pair
+        Click-Id "AddStep_$title"
+        Set-IdValue 'SampleResult' $name
+        if ($name -ne 'bar') {
+            Set-IdValue 'SampleTimeout' $(if ($name -eq 'changed') { '0.3' } else { '3' })
+            Set-IdValue 'SampleInterval' '0.1'
+        }
+        if ($name -eq 'colorWait') {
+            Click-Id 'SamplePoint'
+            Set-IdValue 'SampleX' '120'
+            Set-IdValue 'SampleY' '85'
+        } else {
+            Click-Id 'FlowRegionEnable'
+            Set-IdValue 'FlowRegionX' '100'
+            Set-IdValue 'FlowRegionY' '80'
+            Set-IdValue 'FlowRegionW' '40'
+            Set-IdValue 'FlowRegionH' '10'
+        }
+        if ($name -eq 'stable') { Set-IdValue 'SampleDuration' '0.2' }
+        if ($name -eq 'bar') { Set-IdValue 'SampleColor' '#0D0B07' }
+        Click-Id 'PrimaryButton'
+        $null = Wait-For { !(Find-Id 'SampleResult') -and (Find-Id 'AssemblySteps').Current.IsEnabled } "added $name"
+        $null = Wait-For { Test-OwnedFocus 'AssemblySteps' } "focus after $name"
+    }
+    Set-Switch 'ScriptMode' $true
+    Assert-CurrentLuaSyntax 'sampling'
+    $source = Read-IdValue 'ScriptSource'
+    $row = Save-FlowRevision 1 'sampling.lua' $source 'Sampling089To092'
+    Open-Script $row
+    Set-Switch 'ScriptMode' $false
+    $null = Find-AssemblyRow { (Item-Text $_) -match '进度条识别' } 'progress'
+    Click-Id 'EditStep'
+    if ((Read-IdValue 'SampleColor') -cne '#0D0B07') { throw 'Progress color was lost' }
+    Set-IdValue 'SampleColor' '#FFFFFF'
+    Screenshot 'sampling-cancel'
+    Click-Id 'CloseButton'
+    $null = Wait-For { !(Find-Id 'SampleResult') } 'cancel sampling edit'
+    Set-Switch 'ScriptMode' $true
+    if ((Read-IdValue 'ScriptSource') -cne $source) { throw 'Sampling source changed on reopen or cancel' }
+    $record.checks['sampling'] = @{ sha256=$row.source_sha256; id=$row.id; revision=$row.revision }
+    Click-Id 'BackScripts'
+    Observe 'sampling' 'Four forms, focus, syntax, save/reopen, cancel'
+}
+
 function Test-Variables {
     Navigate-To 'NavScripts'
     Click-Id 'NewScript'
@@ -1295,6 +1346,7 @@ try {
         'stage2-sources' { Test-StageSources }
         'assembly-ui' { Test-Assembly }
         'variables-ui' { Test-Variables }
+        'sampling-ui' { Test-Sampling }
         'properties'  { Test-Properties }
         'conditions'  { Test-Conditions }
         'navigation'  { Test-Navigation }

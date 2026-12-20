@@ -425,7 +425,8 @@ internal static class ScriptAssembly
             t.Text is "find_target_v2" or "ocr_v2" or "find_text_v2" or "find_color_v2" or "get_pixel_color_v2"
             or "capture_screen_v2" or "click_target_v2" or "move_to_target_v2" or "click_text_v2"
             or "wait_for_target_v2" or "wait_for_any_target_v2" or "wait_for_all_targets_v2"
-            or "wait_until_target_disappear_v2" or "wait_for_text_v2" or "wait_until_text_disappear_v2")
+            or "wait_until_target_disappear_v2" or "wait_for_text_v2" or "wait_until_text_disappear_v2"
+            or "wait_color_change_v2" or "wait_screen_change_v2" or "wait_screen_stable_v2" or "read_progress_v2")
             || Enumerable.Range(0, tokens.Count).Any(i => PolicyAction(tokens, i) is
                 "click_text_v2" or "click_target_v2" or "move_to_target_v2");
     }

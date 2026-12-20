@@ -30,7 +30,7 @@ internal sealed record VariableStep(string Name, string Display, string Operatio
         "matches[1].center", "matches[1].center.x", "matches[1].center.y", "matches[1].bbox",
         "matches[1].polygon", "matches[1].target_id", "frame_id", "status", "elapsed_ms", "truncated",
         "condition_met", "attempts", "results", "dispatch.dispatched", "data.rgb", "data.rgb.r", "data.rgb.g",
-        "data.rgb.b", "data.image"];
+        "data.rgb.b", "data.image", "data.change_percent", "data.stable_ms", "data.progress_percent"];
     internal bool Query => Queries.ContainsKey(Operation);
     internal bool Binary => BinaryOps.Contains(Operation);
     internal bool Reference => Operation is "引用字段" or "转数值" or "转文本" or "转布尔" || Tests.Contains(Operation);
@@ -40,7 +40,7 @@ internal sealed record VariableStep(string Name, string Display, string Operatio
     private static readonly Regex Segments = new(@"[A-Za-z_][A-Za-z0-9_]*|\[[0-9]+\]");
     private static readonly HashSet<string> Members = new(("version kind status elapsed_ms found count matches truncated frame_id geometry_revision space " +
         "target_id sample_no target_revision evidence condition_id matched skipped confidence text center bbox x y width height polygon model_id language " +
-        "condition_met attempts results dispatch dispatched action_id data rgb point r g b image image_id format sha256 origin sample_elapsed_ms").Split(' '));
+        "condition_met attempts results dispatch dispatched action_id data rgb point r g b image image_id format sha256 origin sample_elapsed_ms change_percent stable_ms progress_percent").Split(' '));
 
     internal static string Quote(string text) => text.Length == 0 ? "\"\"" : new StepField("文本", FieldKind.Text).Literal(text);
 
@@ -226,6 +226,7 @@ internal sealed record VariableStep(string Name, string Display, string Operatio
                 ("leaf", "skipped" or "matched") or ("dispatch", "dispatched") => "布尔",
                 ("data", "image") => "image",
                 ("data", "rgb") => "rgb",
+                ("data", "change_percent" or "stable_ms" or "progress_percent") => "数值",
                 ("image", "image_id" or "sha256" or "format") => "文本",
                 ("point" or "rect", "x" or "y") or ("rect" or "image", "width" or "height") or ("rgb", "r" or "g" or "b") => "数值",
                 _ => throw new FormatException($"字段路径 {path} 在 {key} 处不适用于当前值。")

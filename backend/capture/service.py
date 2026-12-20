@@ -143,6 +143,7 @@ class CaptureService:
     def capture_point(self, x, y, region, cancel, *, window_mode="foreground"):
         """Read one physical pixel with the same identity checks as a whole frame."""
         self._check_mode(window_mode, region.binding_id)
+        snapshot = None
         if region.binding_id:
             snapshot = self._resolve_window(region.binding_id, window_mode)
             left, top = snapshot.client_rect.x + region.x, snapshot.client_rect.y + region.y
@@ -160,6 +161,7 @@ class CaptureService:
             raise invalid_region("point", "像素位于有效识别区之外")
         cancel.throw_if_cancelled()
         if window_mode == "background":
+            assert snapshot is not None and self._background is not None  # checked by _check_mode
             raw = self._background.read(snapshot, x-bounds.x, y-bounds.y, 1, 1, cancel)
         else:
             raw = self._capture_with_retry(x, y, 1, 1, cancel, valid)
@@ -193,7 +195,7 @@ class CaptureService:
             display = find_display(self.list_displays(), region.display_id or "")
             if display is None:
                 raise display_not_found(region.display_id or "")
-            if not rect_within(region, display.rect):
+            if not rect_within(Rect(region.x, region.y, region.width, region.height), display.rect):
                 raise invalid_region(
                     "region",
                     "区域越出显示器 %s 的有效范围（不自动裁剪）" % display.id,
@@ -225,7 +227,9 @@ class CaptureService:
         screen_y = snapshot.client_rect.y + region.y
         read = None
         if window_mode == "background":
-            read = lambda: self._background.read(snapshot, region.x, region.y, region.width, region.height, token)
+            background = self._background
+            assert background is not None  # checked by _check_mode
+            read = lambda: background.read(snapshot, region.x, region.y, region.width, region.height, token)
         return self._capture_physical(
             x=screen_x,
             y=screen_y,
@@ -296,6 +300,39 @@ class CaptureService:
         )
 
     # -- 图像引用 -------------------------------------------------------------
+
+    def change_percent(self, baseline: Frame, current: Frame, tolerance: int,
+                       cancel: CancelToken) -> Optional[float]:
+        """Compare only like-for-like captures. None means a new baseline is needed."""
+        def identity(frame):
+            ref = frame.image_ref
+            return (frame.space, frame.binding_id, frame.origin, frame.geometry_revision,
+                    ref.width, ref.height)
+
+        cancel.throw_if_cancelled()
+        if identity(baseline) != identity(current):
+            return None
+        before = self._store.get(baseline.image_ref.image_id)
+        after = self._store.get(current.image_ref.image_id)
+        if before.sha256 == after.sha256:
+            return 0.0
+
+        try:
+            import numpy as np
+        except ImportError as exc:
+            raise CaptureError("ENGINE_UNAVAILABLE", "画面比较需要 NumPy") from exc
+
+        count = before.width * before.height
+        left = np.frombuffer(before.data, dtype=np.uint8).reshape(count, 3)
+        right = np.frombuffer(after.data, dtype=np.uint8).reshape(count, 3)
+        changed = 0
+        # Bound temporary memory and check cancellation even for full-screen ROIs.
+        for start in range(0, count, 131072):
+            cancel.throw_if_cancelled()
+            part = slice(start, start + 131072)
+            diff = np.subtract(left[part], right[part], dtype=np.int16)
+            changed += int(np.count_nonzero((np.abs(diff) > tolerance).any(axis=1)))
+        return 100.0 * changed / count
 
     def release_image(self, image_id: str) -> bool:
         """释放会话图像引用，返回是否（本次或之前）已释放。

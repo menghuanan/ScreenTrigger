@@ -77,6 +77,8 @@ public sealed partial class AssemblyView
         FlowKind.ClickText => ConfigureClickText(index, flow),
         FlowKind.WaitTarget => ConfigureWaitTarget(index, flow),
         FlowKind.WaitText => ConfigureWaitText(index, flow),
+        FlowKind.WaitColor or FlowKind.WaitChange or FlowKind.WaitStable or FlowKind.Progress =>
+            ConfigureSampling(flow.Kind, index, flow),
         FlowKind.VisualAssert => ConfigureVisualAssert(index, flow),
         _ => Task.CompletedTask
     };
@@ -1545,7 +1547,7 @@ public sealed partial class AssemblyView
         string? nextTrailing = null;
         int focusIdx = editIndex;
         bool openVirt = false;
-        bool ok = await RunValidatedDialogAsync(title, panel, prior == null ? "添加等待" : "应用", _ =>
+        bool ok = await RunValidatedDialogAsync(title, panel, prior == null ? "添加步骤" : "应用", _ =>
         {
             var flow = buildFlow();
             string tMode = getTimeoutMode?.Invoke() ?? "";
