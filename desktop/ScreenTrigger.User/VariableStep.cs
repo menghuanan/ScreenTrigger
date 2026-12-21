@@ -36,7 +36,9 @@ internal sealed record VariableStep(string Name, string Display, string Operatio
     internal bool Query => Queries.ContainsKey(Operation);
     internal bool Binary => BinaryOps.Contains(Operation);
     internal bool Reference => Operation is "引用字段" or "转数值" or "转文本" or "转布尔" || Tests.Contains(Operation);
-    internal string Title => $"{(Assign ? "赋值" : "保存")} · {Display} ({Name})";
+    internal string Title => Data is { Scope: "局部" or "执行" or "会话共享" or "持久化" } data
+        ? $"{data.Scope} · {Operation} · {data.Counter} → {Display} ({Name})"
+        : $"{(Assign ? "赋值" : "保存")} · {Display} ({Name})";
     private const string Marker = "--[[ScreenTrigger.v2:";
     private static readonly Regex PathPattern = new(@"\A[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*|\[[1-9][0-9]{0,3}\])*\z", RegexOptions.CultureInvariant);
     private static readonly Regex Segments = new(@"[A-Za-z_][A-Za-z0-9_]*|\[[0-9]+\]");

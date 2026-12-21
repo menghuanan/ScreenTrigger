@@ -130,6 +130,60 @@ internal static class Program
 
     private static async Task AssemblyCases()
     {
+        await Check("115/shared-variables", () =>
+        {
+            VariableStep Store(string name, string scope, string op, string key, string input = "",
+                string type = "文本", string revision = "", bool assign = false) =>
+                new(name, name, op, input, Right: revision, RightType: revision.Contains('.') ? "引用字段" : "数值",
+                    Assign: assign) { Data = new(type, Counter: key) { Scope = scope } };
+            var steps = new VariableStep[] {
+                Store("payload", "局部", "写入变量", "payload", "{\"nested\":[false,0,null,[]]}"),
+                Store("textCopy", "局部", "读取变量", "payload"),
+                Store("payload", "局部", "删除变量", "payload", assign: true),
+                new("obj", "对象", "提取 JSON 值", "textCopy", "[]") { Data = new() },
+                Store("before", "会话共享", "读取变量", "订单"),
+                Store("saved", "会话共享", "写入变量", "订单", "obj", "引用字段", "before.revision"),
+                Store("counter", "执行", "原子累加", "订单", "1", "数值"),
+                Store("deleted", "执行", "删除变量", "订单", revision: "counter.revision")
+            };
+            var rows = steps.Select(v => v.Row() with { Prefix = "\n" }).ToList();
+            string source = ScriptAssembly.Write(rows, "");
+            var parsed = ScriptAssembly.Read(source, out var tail);
+            FlowValidator.ValidateAll(parsed);
+            Require(parsed.Select(r => r.Variable).SequenceEqual(steps) && ScriptAssembly.Write(parsed, tail) == source,
+                "共享变量保存重开丢失范围、值或修订");
+            var form = new[] {
+                Store("initial", "局部", "写入变量", "initial", "7", "数值"),
+                Store("ownCount", "执行", "原子累加", "订单", "1", "数值"),
+                Store("before", "会话共享", "读取变量", "订单"),
+                Store("savedState", "会话共享", "写入变量", "订单", "initial", "引用字段", "before.revision"),
+                Store("removedState", "会话共享", "删除变量", "订单", revision: "savedState.revision")
+            };
+            var formRows = ScriptAssembly.Read(ScriptAssembly.Write(form.Select(v => v.Row() with { Prefix = "\n" }).ToList(), ""));
+            FlowValidator.ValidateAll(formRows);
+            string[] Choices(int at, string scope, string key) => DataOptions.RevisionChoices(formRows, at,
+                FlowValidator.CollectVisibleVariables(formRows, at), scope, key);
+            Require(Choices(3, "会话共享", "订单").SequenceEqual(["before.revision"]) &&
+                Choices(4, "会话共享", "订单").SequenceEqual(["savedState.revision", "before.revision"]) &&
+                Choices(4, "执行", "订单").SequenceEqual(["ownCount.revision"]) &&
+                Choices(4, "会话共享", "其他").Length == 0, "修订候选必须匹配作用域、键和插入位置");
+            foreach (var invalid in new[] {
+                Store("a", "局部", "原子累加", "a", "1", "数值"),
+                Store("a", "执行", "原子累加", "n", "0.5", "数值"),
+                Store("a", "会话共享", "原子累加", "n", "9007199254740992", "数值"),
+                Store("a", "执行", "写入变量", "k", "x", revision: "-1"),
+                Store("a", "会话共享", "读取变量", new string('中', 43))
+            })
+            {
+                try { invalid.Source(); throw new Exception("接受了无效共享变量步骤"); }
+                catch (FormatException) { }
+            }
+            string writer = source + "\nobj.nested[1]=true; saved.value.nested[1]=true" +
+                "\nassert(payload==nil and counter.value==1 and not deleted.present and deleted.revision==2)" +
+                "\nreturn {before.present,saved.revision,saved.type}";
+            File.WriteAllText(Path.Combine(output, "shared-writer.lua"), writer);
+            return Task.FromResult<object?>(writer);
+        });
         await Check("111-117/data-tools", () =>
         {
             var steps = new VariableStep[] {

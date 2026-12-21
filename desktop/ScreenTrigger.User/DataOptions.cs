@@ -142,6 +142,13 @@ internal sealed record DataOptions(string InputType = "引用字段", string Rou
         return s.Operation == "提取 JSON 值" ? $"({call})" : $"(function(_,exists) return exists end)({call})";
     }
 
+    internal static string[] RevisionChoices(IEnumerable<ScriptStep> steps, int at,
+        IReadOnlyDictionary<string, string> visible, string scope, string key) =>
+        steps.Take(at).Reverse().Select(row => row.Variable).OfType<VariableStep>()
+            .DistinctBy(v => v.Name)
+            .Where(v => v.Data is { } data && data.Scope == scope && data.Counter == key && visible.ContainsKey(v.Name))
+            .Select(v => v.Name + ".revision").ToArray();
+
     private string Variable(VariableStep s)
     {
         if (string.IsNullOrWhiteSpace(Counter) || System.Text.Encoding.UTF8.GetByteCount(Counter) > 128)
@@ -157,6 +164,10 @@ internal sealed record DataOptions(string InputType = "引用字段", string Rou
         }
         string scope = Scope switch { "执行" => "execution", "会话共享" => "session", "持久化" => "persistent",
             _ => throw new FormatException("请选择变量范围。") };
+        if (op == "add" && InputType != "引用字段" &&
+            (InputType != "数值" || !long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var delta)
+             || delta is < -9007199254740991 or > 9007199254740991))
+            throw new FormatException("原子累加需要安全整数或整数变量，范围为 ±9007199254740991。");
         string args = op == "read" ? "" : $",{value}";
         if (op is "set" or "delete")
         {

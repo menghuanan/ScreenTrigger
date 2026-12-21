@@ -527,6 +527,11 @@ class ExecutionRuntime(unittest.TestCase):
                           [dict(name="image", type="object", required=True, default=None, description="")])
         source = """
             local s=capture_screen_v2({x=103,y=84,width=20,height=15})
+            for _,scope in ipairs({"execution","session"}) do
+                local stored,err=pcall(variable_v2,scope,"image","set",{nested={s.data.image}},0)
+                assert(not stored and err.code=="INVALID_PARAMS")
+                assert(variable_v2(scope,"image","read").revision==0)
+            end
             local result=call_script("%s",{image=s.data.image})
             release_image(s.data.image)
             release_image(s.data.image)

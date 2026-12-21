@@ -26,7 +26,7 @@ EXE = BIN / "ScreenTrigger.exe"
 CONTRACT = Path("dist/desktop/bin/ScreenTrigger.ContractTests/debug/ScreenTrigger.ContractTests.dll")
 PY = [sys.executable, "-B", "-X", "utf8"]
 PS = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File"]
-UI = ("assembly-ui", "properties", "conditions", "navigation", "cancel", "stop", "hotkeys", "picker", "flow-ui", "variables-ui", "sampling-ui", "automation-ui")
+UI = ("assembly-ui", "properties", "conditions", "navigation", "cancel", "stop", "hotkeys", "picker", "flow-ui", "variables-ui", "sampling-ui", "automation-ui", "shared-ui")
 SAMPLING_CARDS = tuple(f"{n:03}" for n in range(89, 93))
 AUTOMATION_CARDS = TARGET_CARDS + ACTION_CARDS
 VARIABLE_CARDS = tuple(f"{n:03}" for n in range(84, 89))
@@ -89,7 +89,8 @@ JOBS = {
         "字母及功能键模拟重复", "取消录制程序选择器", "二阶段流程块、循环、快捷键与断言 UI",
         "变量处理五类表单、遍历、取消、保存重开与执行",
         "颜色变化、画面变化、稳定与进度表单，保存重开和执行",
-        "相对识别、截图、指针、移动和按键序列保存重开"), strict=True)},
+        "相对识别、截图、指针、移动和按键序列保存重开",
+        "共享变量的作用域、修订选择、保存重开与取消"), strict=True)},
     "stage2-diagnostic": Job("专窗快捷键占用、消息队列与单击复验", "约 1–3 分钟", 300, True),
     "stage2-window": Job("WinUI 保存重开、专窗六路径与四项边界验证", "约 2–6 分钟", 480, True),
     "user-shell": Job("用户端导航、设置、取点、框选、导入与执行", "约 3–10 分钟", 1200, True),
@@ -140,6 +141,7 @@ LIMITS = {
     "automation-ui": "隔离目录检查表单、源码和焦点。实际接收由专窗另测。",
     "sampling-ui": "隔离 WinUI 保存稿在真实 Lua VM 配合内存帧运行。未测真实动态窗口、物理输入和长稳。",
     "variables-ui": "隔离 WinUI 表单与保存稿，使用固定文字和输入替身，不测试真实 OCR 或物理输入。",
+    "shared-ui": "WinUI 隔离目录核对三种范围和冲突提示，进程换代由装配契约单独验证。",
     "migration": "调试宿主与可控故障，未验证正式包迁移或系统级源写入审计。",
     "execution": "在共享执行控制器注入迟到响应和停止失败，未对四个真实入口逐一注入。",
     "hotkeys": "模拟按键不能替代真人物理长按，主窗失活路径另需核对。",
@@ -258,6 +260,16 @@ def commands(name, out, work, archive=None, installed=None, display=None, items=
         if "096" in items:
             yield [*PY, SUITE / "orb_instances.py", out / "orb-instances"]
         return
+    if name == "engine" and "115" in items and set(items) <= {"115", "shared-ui"}:
+        runtime = "backend.tests.test_execution_runtime.ExecutionRuntime."
+        variables = "backend.tests.test_data_tools.VariableTests."
+        yield [*PY, "-m", "unittest", "-v",
+               variables + "test_session_vectors", variables + "test_session_limits_and_interrupted_commit",
+               variables + "test_resources_and_session_ownership", runtime + "test_data_tools_in_isolated_vms",
+               runtime + "test_shared_variables_child_vm_and_execution_boundary",
+               runtime + "test_variable_counters_by_root_iteration_and_child",
+               runtime + "test_image_child_ownership_and_cleanup"]
+        return
     if name == "engine" and set(items) == {"variables-retest"}:
         runtime = "backend.tests.test_execution_runtime.ExecutionRuntime."
         yield [*PY, "-m", "unittest", "-v",
@@ -294,6 +306,8 @@ def commands(name, out, work, archive=None, installed=None, display=None, items=
         yield ["dotnet", CONTRACT, mode, out / name]
         if name == "assembly" and set(items).intersection(DATA_CARDS) and not suite:
             yield [*PY, REPAIR / "verify_data_tools.py", out / name]
+            if "115" in items:
+                yield [*PY, REPAIR / "verify_shared_variables.py", CONTRACT.with_name(DLL.name), out / name, work]
         if name == "assembly" and set(items).intersection(VARIABLE_CARDS):
             yield [*PY, REPAIR / "verify_variables.py", out / name]
     elif name in ("quick-rates", "rates"):
@@ -468,7 +482,7 @@ class Batch:
             modules.add("PIL")
         if name in ("stage2-window", "stage2-diagnostic", "flow-ui"):
             modules.update(("cv2", "numpy", "lupa"))
-        if name in ("startup", "input", "rates", "quick-rates"):
+        if name in ("startup", "input", "rates", "quick-rates") or name == "assembly" and "115" in self.items:
             modules.add("psutil")
         if name in ("rates", "quick-rates"):
             modules.update(("cv2", "numpy", "lupa"))

@@ -661,6 +661,90 @@ function Test-Sampling {
     Observe 'sampling' 'Four forms, focus, syntax, save/reopen, cancel'
 }
 
+function Test-SharedVariables {
+    Navigate-To 'NavScripts'
+    Click-Id 'NewScript'
+    Set-IdValue 'ScriptName' 'Shared115'
+    Set-Switch 'ScriptMode' $false
+    $record['revision_choices'] = @()
+    function Add-SharedRow($range, $operation, $key, $name, $kind='', $value='', $revision='') {
+        Click-Id 'AddStep_共享与持久变量'
+        Select-Combo (Control 'DataScope') $range
+        Select-Combo (Control 'DataOperation') $operation
+        Set-IdValue 'DataKey' $key
+        if ($kind) {
+            Select-Combo (Control 'DataInputType') $kind
+            Set-IdValue 'DataInput' $value
+        }
+        if ($revision) {
+            $probe = [ordered]@{ operation=$operation; key=$key; expected=$revision; candidates=@(); actual=$null }
+            $record.revision_choices += $probe
+            $button = Wait-For {
+                if ((Read-IdValue 'DataKey') -cne $key) { return }
+                $buttons = $script:root.FindAll($scope, [Windows.Automation.PropertyCondition]::new(
+                    $ae::ControlTypeProperty, [Windows.Automation.ControlType]::Button))
+                $probe.candidates = @($buttons | Where-Object { $_.Current.AutomationId -like 'DataRevision_*' } |
+                    ForEach-Object { $_.Current.Name })
+                $buttons | Where-Object {
+                    $_.Current.AutomationId -ceq "DataRevision_$revision" -and $_.Current.Name -ceq $revision -and
+                    $_.Current.IsEnabled
+                } | Select-Object -First 1
+            } "receipt button $revision"
+            if ($probe.candidates -ccontains 'ownCount.revision') { throw 'Execution receipt leaked into session choices' }
+            if ($operation -eq '删除变量' -and $probe.candidates -cnotcontains 'before.revision') {
+                throw 'Read receipt missing when selecting the write revision'
+            }
+            Click-El $button
+            $null = Wait-For {
+                $probe.actual = Read-IdValue 'DataRight'
+                $probe.actual -ceq $revision
+            } "selected $revision"
+            Screenshot "shared-revision-$name"
+            if ((Control 'DataScopeNote').Current.Name -notmatch '冲突') { throw 'Conflict guidance missing' }
+        }
+        Set-IdValue 'DataName' $name
+        $null = Wait-For { (Read-IdValue 'DataName') -ceq $name } "result name $name"
+        Click-Id 'PrimaryButton'
+        $null = Wait-For { !(Find-Id 'DataName') -and (Find-Id 'AssemblySteps').Current.IsEnabled } "added $name"
+        $null = Wait-For { Test-OwnedFocus 'AssemblySteps' } "focus after $name"
+        Observe 'shared-row' "$operation $name"
+    }
+    Add-SharedRow '局部' '写入变量' 'initial' 'initial' '数值' '7'
+    Add-SharedRow '执行' '原子累加' '订单' 'ownCount' '数值' '1'
+    Add-SharedRow '会话共享' '读取变量' '订单' 'before'
+    Add-SharedRow '会话共享' '写入变量' '订单' 'savedState' '引用字段' 'initial' 'before.revision'
+    Add-SharedRow '会话共享' '删除变量' '订单' 'removedState' '' '' 'savedState.revision'
+    Set-Switch 'ScriptMode' $true
+    Assert-CurrentLuaSyntax 'shared'
+    $source = Read-IdValue 'ScriptSource'
+    if (!$source.Contains("variable_v2('session'") -or !$source.Contains("variable_v2('execution'") -or
+        !$source.Contains("local initial =") -or !$source.Contains("'delete'")) { throw 'Scope generation mismatch' }
+    $row = Save-FlowRevision 1 'shared.lua' $source 'Shared115'
+    Open-Script $row
+    Set-Switch 'ScriptMode' $false
+    $null = Find-AssemblyRow { (Item-Text $_) -match 'removedState' } 'shared delete'
+    Click-Id 'EditStep'
+    if ((Read-IdValue 'DataRight') -cne 'savedState.revision' -or (Read-IdValue 'DataKey') -cne '订单') {
+        throw 'Shared delete lost its key or revision'
+    }
+    Click-Id 'CloseButton'
+    $null = Wait-For { !(Find-Id 'DataName') -and (Test-OwnedFocus 'AssemblySteps') } 'cancel shared delete'
+    $null = Find-AssemblyRow { (Item-Text $_) -match '写入变量.*savedState' } 'shared write'
+    Click-Id 'EditStep'
+    if ((Read-IdValue 'DataRight') -cne 'before.revision' -or (Read-IdValue 'DataKey') -cne '订单') {
+        throw 'Shared write lost its key or revision'
+    }
+    Screenshot 'shared-write'
+    Set-IdValue 'DataKey' 'discard'
+    Click-Id 'CloseButton'
+    $null = Wait-For { !(Find-Id 'DataName') -and (Test-OwnedFocus 'AssemblySteps') } 'cancel shared edit'
+    Set-Switch 'ScriptMode' $true
+    if ((Read-IdValue 'ScriptSource') -cne $source) { throw 'Shared source changed on reopen or cancel' }
+    $record.checks['shared'] = @{ sha256=$row.source_sha256; id=$row.id; revision=$row.revision }
+    Click-Id 'BackScripts'
+    Observe 'shared' 'Three scopes, revision picker, conflict guidance, focus, save/reopen, cancel'
+}
+
 function Test-Variables {
     Navigate-To 'NavScripts'
     Click-Id 'NewScript'
@@ -1405,6 +1489,7 @@ try {
         'stage2-sources' { Test-StageSources }
         'assembly-ui' { Test-Assembly }
         'variables-ui' { Test-Variables }
+        'shared-ui' { Test-SharedVariables }
         'automation-ui' { Test-AutomationForms }
         'sampling-ui' { Test-Sampling }
         'properties'  { Test-Properties }

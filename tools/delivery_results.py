@@ -27,6 +27,10 @@ def suite_for(cards):
 
 
 def suite_title(items, name, default):
+    if name == "engine" and "115" in items and set(items) <= {"115", "shared-ui"}:
+        return "共享变量、并发计数、冲突与资源隔离"
+    if name == "assembly" and "115" in items:
+        return "装配契约、会话对象副本及引擎换代"
     if name == "migration" and "migration-046" in items:
         return "046 双宿主竞争、解锁重开与会话锁"
     return SUITE_TITLES.get(suite_for(items) or "", {}).get(name, default)
@@ -69,6 +73,7 @@ EXPECTED = {
     "automation-ui": "相对识别、截图、指针、移动与连续按键步骤保存重开一致",
     "sampling-ui": "四项采样步骤可保存重开，取消不改稿，运行副本返回预期状态、稳定时长和百分比",
     "variables-ui": "五类变量步骤和遍历可保存重开，取消不改稿，保存源码在 Lua VM 返回预期值",
+    "shared-ui": "局部、执行和会话共享可保存重开，选取同键修订，取消后源码不变",
     "assembly-ui": "策略增改删后原源码保留，单次识别和字段比较可保存重开",
     "properties": "只保存指定字段，精确保留其余参数，取消不改修订",
     "conditions": "阈值及缩放分步保存，其他叶和锚点不变，无效修改可放弃",
@@ -113,6 +118,8 @@ def links(items, name, groups):
     ]
     if name == "stage2-diagnostic":
         cards = ["078", "080"]
+    if name == "shared-ui":
+        cards = ["115"]
     numbers = {n for c in cards for n in CARD_GROUPS[c].split()}
     numbers.update(EXTRA_GROUPS.get(name, "").split())
     return cards, ["TEST-" + n for n in sorted(numbers)]
@@ -319,6 +326,16 @@ def observations(folder, name, cards, ui, modes):
                     return "装配台场景与本组清单不匹配", "FAILED"
             if data.get("checks", {}).get("automation", {}).get("sha256") != digest(folder / "window/automation.lua"):
                 return "装配台保存稿哈希不一致", "FAILED"
+        if name == "shared-ui":
+            choices = data.get("revision_choices", [])
+            if ([(p.get("operation"), p.get("actual")) for p in choices] !=
+                    [("写入变量", "before.revision"), ("删除变量", "savedState.revision")] or
+                    any(p.get("key") != "订单" or p["actual"] not in p.get("candidates", [])
+                        or "ownCount.revision" in p["candidates"] for p in choices) or
+                    "before.revision" not in choices[1]["candidates"]):
+                return "缺少同键读取和写入回执的选择、回填或范围隔离记录", "PARTIAL"
+            if data.get("checks", {}).get("shared", {}).get("sha256") != digest(folder / "window/shared.lua"):
+                return "共享变量保存稿与目录哈希不一致", "FAILED"
         if name == "sampling-ui":
             run = read("window/sampling-run.json")
             source_hash = digest(folder / "window/sampling.lua")
@@ -412,6 +429,21 @@ def observations(folder, name, cards, ui, modes):
             if (run.get("verified") is not True or run.get("sha256") != digest(folder / "assembly/data-tools.lua")
                     or len(run.get("actions", [])) != 3 or len(run.get("rejections", [])) != 2):
                 return "缺少生成脚本回读、移动或拒绝证据", "PARTIAL"
+            if "115" in cards:
+                if not (folder / "assembly/shared-run.json").is_file():
+                    return "缺少会话对象副本与真实引擎换代记录", "PARTIAL"
+                shared = read("assembly/shared-run.json")
+                engines = shared.get("engines", [])
+                if (shared.get("verified") is not True or len(engines) != 2
+                        or shared.get("writer_sha256") != digest(folder / "assembly/shared-writer.lua")
+                        or engines[0]["data_root"] != engines[1]["data_root"]
+                        or engines[0]["session_id"] == engines[1]["session_id"] or engines[0]["pid"] == engines[1]["pid"]
+                        or shared["before_restart"]["script_id"] != shared["after_restart"]["script_id"]
+                        or shared["before_restart"]["result"]["value"] != {"nested": [False, 0, None, []]}
+                        or shared["after_restart"]["result"]["present"] is not False):
+                    return "共享对象、原始脚本或引擎换代记录不一致", "FAILED"
+                if not set(cards).intersection(f"{n:03}" for n in range(84, 89)):
+                    return f"{len(rows)} 项契约断言通过，同一数据根换代引擎后会话键缺失", None
         if name == "assembly" and set(cards).intersection(f"{n:03}" for n in range(84, 89)):
             run = read("assembly/variable-run.json")
             if run.get("sha256") != digest(folder / "assembly/variables.lua"):
