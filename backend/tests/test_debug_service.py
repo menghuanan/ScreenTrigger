@@ -2,6 +2,7 @@
 import unittest
 from unittest.mock import Mock
 from backend.script.controller import ExecutionController
+from backend.scripts import ScriptService
 
 from backend.debug.lines import executable_lines
 from backend.storage.errors import StorageError
@@ -9,12 +10,14 @@ from backend.tests import test_execution_runtime as fixtures
 
 
 class DebugTests(unittest.TestCase):
+    scripts: ScriptService
     vision: Mock
     input: fixtures.Input
     controller: ExecutionController
     setUp = fixtures.ExecutionRuntime.setUp
     cleanup_roots = fixtures.ExecutionRuntime.cleanup_roots
     save = fixtures.ExecutionRuntime.save
+    configure_target_matches = fixtures.ExecutionRuntime.configure_target_matches
     await_state = fixtures.ExecutionRuntime.await_state
 
     def breakpoint(self, script, line):
@@ -43,6 +46,24 @@ class DebugTests(unittest.TestCase):
         self.assertEqual(self.await_state(run, "completed")["result"], [True,"确定",105])
         self.assertEqual(self.vision.run_sync.call_count, 1)
         self.assertFalse(self.input.actions)
+
+    def test_positions_preview_survives_detail_limit(self):
+        self.configure_target_matches()
+        script = self.save('local p=find_positions_v2("b")\nreturn p.data.total')
+        self.breakpoint(script, 2)
+        run = self.run_debug(script)
+        self.await_state(run, "debug_paused")
+        frame = self.command("get_stack", run)["frames"][0]
+        page = self.command("get_variables", run, frame_id=frame["frame_id"])
+        self.assertTrue(page["truncated"])
+        row = next(r for r in page["variables"] if r["name"] == "p")
+        self.assertEqual(row["result_preview"]["count"], 100)
+        fields = {v["name"]: v["value"] for v in row["value"]}
+        self.assertEqual(next(v["value"] for v in fields["data"] if v["name"] == "total"), 101)
+        self.assertEqual(fields["matches"][0]["name"], "1")
+        self.command("continue_execution", run)
+        self.assertEqual(self.await_state(run, "completed")["result"], 101)
+        self.assertEqual(self.vision.run_sync.call_count, 1)
 
     def test_compile_only_and_stale_breakpoint(self):
         script = self.save('-- comment\nlocal function nested(a)\n return a+1\nend\nreturn nested(2)')

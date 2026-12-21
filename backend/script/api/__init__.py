@@ -12,6 +12,7 @@ from ..cancel import CheckpointCancelled
 from .vision import Resample, ScreenApi, fail
 from .variables import execution_counter, regex_extract
 from .sampling import SamplingApi
+from .targets import TargetApi
 
 
 def number(value, field, minimum=None, maximum=None, default=None):
@@ -62,6 +63,12 @@ def validate_hotkey_keys(keys: tuple[Any, ...]) -> list[str]:
 
 def milliseconds(value, default):
     return math.ceil(number(value, "duration", 0, 5, default) * 1000)
+
+
+def hold_fields(hold_ms):
+    if hold_ms is None:
+        return {}
+    return {"hold_ms": number(integer(hold_ms, "hold_ms"), "hold_ms", 0, 1800000)}
 
 
 class ScriptApi:
@@ -163,18 +170,25 @@ class ScriptApi:
         return self.dispatch("move", x=integer(x, "x"), y=integer(y, "y"),
                              duration_ms=self.move_ms if duration is None else milliseconds(duration, .2))
 
-    def click_at(self, x, y, button=None, clicks=None):
+    def click_at(self, x, y, button=None, clicks=None, hold_ms=None):
         return self.dispatch("click", x=integer(x, "x"), y=integer(y, "y"),
-                             button="left" if button is None else button, clicks=1 if clicks is None else clicks)
+                             button="left" if button is None else button, clicks=1 if clicks is None else clicks, **hold_fields(hold_ms))
 
-    def click(self, button=None, clicks=None):
-        return self.click_at(*self.pointer(), button, clicks)
+    def click(self, button=None, clicks=None, hold_ms=None):
+        return self.click_at(*self.pointer(), button, clicks, hold_ms)
+
+    def mouse_edge(self, kind, button):
+        if getattr(self.root.config, "window_mode", "foreground") == "background":
+            raise StorageError("CAPABILITY_DENIED", "后台窗口未声明独立鼠标边沿能力")
+        if button not in ("left", "middle", "right"):
+            fail("button", "鼠标按钮无效")
+        return self.dispatch(kind, button=button)
 
     def click_anchor(self, anchor, button=None, clicks=None, hold_ms=None):
         AnchoredPoint.parse(anchor)
         return self.dispatch("click_anchor", anchor=anchor, button="left" if button is None else button,
                              clicks=1 if clicks is None else clicks,
-                             **({} if hold_ms is None else {"hold_ms": integer(hold_ms, "hold_ms")}))
+                             **hold_fields(hold_ms))
 
     def drag_anchor(self, points, duration_ms):
         return self.dispatch("drag_anchor", points=points, duration_ms=integer(duration_ms, "duration_ms"))
@@ -191,7 +205,7 @@ class ScriptApi:
         end = {"x": integer(to_x, "to_x"), "y": integer(to_y, "to_y")}
         return self.dispatch("drag", **{"from": start, "to": end}, duration_ms=milliseconds(duration, 1))
 
-    def _dispatch_hit(self, kind, hit, ox, oy, option, generation, *, clicks=1, structured=False, diag=None):
+    def _dispatch_hit(self, kind, hit, ox, oy, option, generation, *, clicks=1, hold_ms=None, structured=False, diag=None):
         if hit.get("space") == "image_pixel":
             fail("space", "图内坐标不能派发输入")
         point = dict(x=hit["center"]["x"] + ox, y=hit["center"]["y"] + oy)
@@ -201,7 +215,7 @@ class ScriptApi:
             button = "left" if option is None else option
             if button not in ("left", "right", "middle"):
                 fail("button", "鼠标按钮必须为 left、right 或 middle")
-            point.update(button=button, clicks=clicks)
+            point.update(button=button, clicks=clicks, **hold_fields(hold_ms))
         self.root.gate.checkpoint()
         if generation != self.root.pause_generation:
             raise Resample()
@@ -211,7 +225,10 @@ class ScriptApi:
         return self._dispatch(kind, hit["geometry_revision"], point,
                               generation=generation, receipt=structured, diag=merged_diag)
 
-    def target_action(self, kind, target_id, ox=None, oy=None, option=None, *, structured=False):
+    def target_action(self, kind, target_id, ox=None, oy=None, option=None, hold_ms=None, clicks=1, *, structured=False):
+        if kind == "move" and (hold_ms is not None or clicks != 1):
+            fail("hold_ms", "移动不接受点击属性")
+        hold_fields(hold_ms)
         ox = integer(0 if ox is None else ox, "offset_x")
         oy = integer(0 if oy is None else oy, "offset_y")
         for attempt in range(2):
@@ -227,7 +244,7 @@ class ScriptApi:
                     found, matches = self.screen.find_target(target_id)
                 if not found:
                     return result if structured else False
-                receipt = self._dispatch_hit(kind, matches[0], ox, oy, option, generation, structured=structured)
+                receipt = self._dispatch_hit(kind, matches[0], ox, oy, option, generation, structured=structured, hold_ms=hold_ms, clicks=clicks)
                 if structured:
                     result["dispatch"] = receipt
                     return result
@@ -339,6 +356,12 @@ class ScriptApi:
         self.root.wait(number(seconds, "seconds", 0))
         return ()
 
+    def step_delay(self):
+        stack = self.root.stack
+        policy = (self.root.scripts[stack[-1][0]].get("action_policy") or {}) if stack else {}
+        lo, hi = policy.get("delay_ms") or (0, 0)
+        return lo / 1000, hi / 1000
+
     def wait_random(self, minimum, maximum):
         lo = number(minimum, "min", 0)
         return self.wait(random.uniform(lo, number(maximum, "max", lo)))
@@ -408,7 +431,15 @@ class ScriptApi:
     def install(self, vm):
         s = self.screen
         sampling = SamplingApi(s)
+        targets = TargetApi(self)
         functions = {
+            "find_targets_v2": lambda ids: targets.query(ids),
+            "priority_target_v2": lambda ids: targets.query(ids, True),
+            "find_first_target_v2": targets.first,
+            "find_positions_v2": targets.positions,
+            "next_positions_v2": targets.next_page,
+            "find_relative_v2": targets.relative,
+            "drag_targets_v2": targets.drag,
             "wait_color_change_v2": sampling.wait_color,
             "wait_screen_change_v2": sampling.wait_change,
             "wait_screen_stable_v2": sampling.wait_stable,
@@ -436,6 +467,9 @@ class ScriptApi:
             "wait_for_any_target": lambda ids, timeout=None: s.poll("any", ids, timeout),
             "wait_for_all_targets": lambda ids, timeout=None: s.poll("all", ids, timeout),
             "wait_until_target_disappear": lambda id, timeout=None: s.poll("gone", [id], timeout),
+            "pointer_mode": lambda: getattr(self.root.config, "window_mode", "foreground"),
+            "mouse_down": lambda button: self.mouse_edge("mouse_down", button),
+            "mouse_up": lambda button: self.mouse_edge("mouse_up", button),
             "move_to": self.move_to, "click": self.click, "click_at": self.click_at,
             "click_anchor": self.click_anchor, "drag": self.drag,
             "drag_anchor": self.drag_anchor, "scroll_anchor": self.scroll_anchor, "recorded_keys": self.recorded_keys,
@@ -448,15 +482,15 @@ class ScriptApi:
             "hotkey": lambda *keys: self.dispatch("hotkey", keys=validate_hotkey_keys(keys)),
             "type_text": lambda text, interval=None: self.dispatch("text", text=text,
                 interval_ms=self.type_ms if interval is None else milliseconds(interval, .05)),
-            "capture_screen": s.capture_screen, "release_image": s.release_image, "ocr": s.ocr,
+            "save_png": s.save_png, "capture_screen": s.capture_screen, "release_image": s.release_image, "ocr": s.ocr,
             "find_text": s.find_text, "find_color": s.find_color, "get_pixel_color": s.get_pixel_color,
             "get_screen_size": self.screen_size, "get_mouse_position": self.pointer,
-            "wait": self.wait, "wait_random": self.wait_random, "random": self.random, "beep": self.beep,
+            "wait": self.wait, "wait_random": self.wait_random, "step_delay_v2": self.step_delay, "random": self.random, "beep": self.beep,
             "get_time": self.root.active_time, "log": self.log, "stop_script": self.stop,
             "should_stop": self.root.gate.is_cancelled, "set_recognition_frequency": self.frequency,
             "call_script": self.root.call,
         }
-        input_names = ("move_to","move_to_target","move_to_target_v2","click","click_at","click_anchor",
+        input_names = ("drag_targets_v2","mouse_down","mouse_up","move_to","move_to_target","move_to_target_v2","click","click_at","click_anchor",
                        "click_target","click_target_v2","click_text_v2",
                        "drag","scroll","press_key","key_down","key_up","hotkey","type_text",
                        "drag_anchor","scroll_anchor","recorded_keys")

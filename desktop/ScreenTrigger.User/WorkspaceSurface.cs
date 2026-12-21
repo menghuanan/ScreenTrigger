@@ -68,7 +68,7 @@ internal sealed class WorkspaceSurface(Window owner, UserSession session)
         try
         {
             var data = await host.CallAsync(new { op = "pick_text_output", session_id = active, mode });
-            if (host.Events.Session != active) throw new InvalidOperationException("引擎会话已结束，请重新选择 TXT。");
+            if (host.Events.Session != active) throw new InvalidOperationException("引擎会话已结束，请重新选择输出文件。");
             return data.GetProperty("output_token").GetString() is string token
                 ? (token, pickedOutputPath ?? data.GetProperty("name").GetString()!) : null;
         }

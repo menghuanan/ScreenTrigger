@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory)][string]$Seed,
     [Parameter(Mandatory)][string]$Case,
     [Parameter(Mandatory)][string]$Output,
-    [string]$Contract
+    [string]$Contract,
+    [ValidateSet("targets","actions")][string]$Suite
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
@@ -549,6 +550,64 @@ function Test-StageSources {
         }
         Observe $part "Edited and reopened $scriptName revision $revision"
     }
+}
+
+function Test-AutomationForms {
+    Navigate-To 'NavScripts'
+    Click-Id 'NewScript'
+    if ($Suite -eq 'targets') {
+        $scriptName = 'Targets093To101'
+        $ops = @('batch','priority','positions','page','relative','targetClick','capture','ocr','png','release')
+        $apis = @('find_targets_v2','priority_target_v2','find_positions_v2','next_positions_v2','find_relative_v2',
+                  'click_target_v2','capture_screen_v2','ocr_v2','save_png','release_image')
+        $editName = '相对位置识别'
+    } elseif ($Suite -eq 'actions') {
+        $scriptName = 'Actions102To110'
+        $ops = @('pointer','move','sequence')
+        $apis = @('get_mouse_position','move_to','press_key')
+        $editName = '相对移动'
+    } else { throw 'Select one automation suite' }
+    Set-IdValue 'ScriptName' $scriptName
+    Set-Switch 'ScriptMode' $false
+    foreach ($op in $ops) {
+        Click-Id "AddStep_Automation_$op"
+        if ($op -in @('batch','priority')) {
+            foreach ($target in @('#1　T056-MultiLeaf','#2　T054-SlowScale')) {
+                Select-Combo (Control 'AutomationAvailable') $target
+                Click-Id 'AutomationOrder添加'
+            }
+        }
+        if ($op -eq 'positions') { Select-Combo (Control 'AutomationMode') '全部（分页）' }
+        if ($op -eq 'page') { Select-Combo (Control 'AutomationInput') 'vpositions' }
+        if ($op -in @('ocr','png','release')) { Select-Combo (Control 'AutomationInput') 'vcapture' }
+        if ($op -in @('batch','priority','positions','page','relative','targetClick','capture','ocr','pointer')) {
+            Set-IdValue 'AutomationResult' "v$op"
+        }
+        if ($op -in @('relative','move')) { Set-IdValue 'AutomationX' '-12' }
+        Click-Id 'PrimaryButton'
+        $null = Wait-For { !(Find-Id 'PrimaryButton') -and (Find-Id 'AssemblySteps').Current.IsEnabled } "added $op"
+        $null = Wait-For { Test-OwnedFocus 'AssemblySteps' } "focus after $op"
+    }
+    Set-Switch 'ScriptMode' $true
+    Assert-CurrentLuaSyntax 'automation'
+    $source = Read-IdValue 'ScriptSource'
+    foreach ($api in $apis) {
+        if (!$source.Contains($api)) { throw "Missing $api" }
+    }
+    $row = Save-FlowRevision 1 'automation.lua' $source $scriptName
+    Open-Script $row
+    Set-Switch 'ScriptMode' $false
+    $null = Find-AssemblyRow { (Item-Text $_) -match $editName } $editName
+    Click-Id 'EditStep'
+    if ((Read-IdValue 'AutomationX') -cne '-12') { throw 'Negative offset lost' }
+    Screenshot "automation-$Suite"
+    Click-Id 'CloseButton'
+    $null = Wait-For { !(Find-Id 'AutomationX') } 'cancel automation edit'
+    Set-Switch 'ScriptMode' $true
+    if ((Read-IdValue 'ScriptSource') -cne $source) { throw 'Automation source changed on reopen' }
+    $record.checks['automation'] = @{ suite=$Suite; forms=$ops; sha256=$row.source_sha256; id=$row.id; revision=$row.revision }
+    Click-Id 'BackScripts'
+    Observe 'automation' "$Suite ($($ops.Count) forms), syntax, focus, save/reopen, cancel"
 }
 
 function Test-Sampling {
@@ -1346,6 +1405,7 @@ try {
         'stage2-sources' { Test-StageSources }
         'assembly-ui' { Test-Assembly }
         'variables-ui' { Test-Variables }
+        'automation-ui' { Test-AutomationForms }
         'sampling-ui' { Test-Sampling }
         'properties'  { Test-Properties }
         'conditions'  { Test-Conditions }

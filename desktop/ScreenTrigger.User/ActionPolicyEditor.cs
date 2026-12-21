@@ -16,7 +16,7 @@ internal static class ActionPolicyEditor
         {
             var box = new ComboBox { Header = header, HorizontalAlignment = HorizontalAlignment.Stretch };
             box.Items.Add(new ComboBoxItem { Content = inheritText, Tag = PolicyMode.Inherit });
-            box.Items.Add(new ComboBoxItem { Content = "禁用此项", Tag = PolicyMode.Disabled });
+            box.Items.Add(new ComboBoxItem { Content = header.Contains("曲线") || header.Contains("贝塞尔") ? "关闭曲线，使用线性路径" : "禁用此项", Tag = PolicyMode.Disabled });
             box.Items.Add(new ComboBoxItem { Content = "自定义", Tag = PolicyMode.Custom });
             box.SelectedIndex = selected switch { PolicyMode.Disabled => 1, PolicyMode.Custom => 2, _ => 0 };
             return box;

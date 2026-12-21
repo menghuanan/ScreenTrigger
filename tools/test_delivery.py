@@ -12,6 +12,7 @@ from typing import Any
 import uuid
 
 import delivery_receipt as receipt
+from delivery_results import ACTION_CARDS, TARGET_CARDS, SUITES, SUITE_NAMES, suite_for, suite_title
 import run_acceptance as gate
 from acceptance_version import AUTOMATION, FIRST, candidate_ref, ledger_path
 from scratch_space import release_kits
@@ -25,11 +26,14 @@ EXE = BIN / "ScreenTrigger.exe"
 CONTRACT = Path("dist/desktop/bin/ScreenTrigger.ContractTests/debug/ScreenTrigger.ContractTests.dll")
 PY = [sys.executable, "-B", "-X", "utf8"]
 PS = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File"]
-UI = ("assembly-ui", "properties", "conditions", "navigation", "cancel", "stop", "hotkeys", "picker", "flow-ui", "variables-ui", "sampling-ui")
+UI = ("assembly-ui", "properties", "conditions", "navigation", "cancel", "stop", "hotkeys", "picker", "flow-ui", "variables-ui", "sampling-ui", "automation-ui")
 SAMPLING_CARDS = tuple(f"{n:03}" for n in range(89, 93))
+AUTOMATION_CARDS = TARGET_CARDS + ACTION_CARDS
 VARIABLE_CARDS = tuple(f"{n:03}" for n in range(84, 89))
 MODES = ("assembly", "execution", "config", "protocol", "types", "faults", "points", "updates")
 ENGINE_MODULES = {
+    **{card: ("execution_runtime","vision_condition_evaluator","input_proxy","recognition_v2","flow_phase2","text_export","vision_providers_color","vision_providers_contour")
+       for card in AUTOMATION_CARDS},
     "058": ("recognition_v2", "vision_contract", "ipc_contract"),
     "060": ("vision_jobs", "vision_cache", "vision_worker_cancel", "vision_registry", "vision_providers_degrade"),
     "061": ("vision_condition_evaluator", "vision_condition_serializer"),
@@ -81,7 +85,8 @@ JOBS = {
         "日志跳转、OCR 和颜色回填", "目标及单项工具取消与换图", "识别期间多根停止",
         "字母及功能键模拟重复", "取消录制程序选择器", "二阶段流程块、循环、快捷键与断言 UI",
         "变量处理五类表单、遍历、取消、保存重开与执行",
-        "颜色变化、画面变化、稳定与进度表单，保存重开和执行"), strict=True)},
+        "颜色变化、画面变化、稳定与进度表单，保存重开和执行",
+        "相对识别、截图、指针、移动和按键序列保存重开"), strict=True)},
     "stage2-diagnostic": Job("专窗快捷键占用、消息队列与单击复验", "约 1–3 分钟", 300, True),
     "stage2-window": Job("WinUI 保存重开、专窗六路径与四项边界验证", "约 2–6 分钟", 480, True),
     "user-shell": Job("用户端导航、设置、取点、框选、导入与执行", "约 3–10 分钟", 1200, True),
@@ -118,13 +123,17 @@ GROUPS = {
     **{card: ["engine", "assembly", "variables-ui"] for card in VARIABLE_CARDS},
     "086": ["engine", "assembly", "variables-ui", "native"],
     "variables-retest": ["engine", "variables-ui"],
+    "actions-retest": ["native", "assembly", "input"],  # historical receipt lookup
+    **{"migration-" + card: ["migration"] for card in MIGRATION},
     **{card: ["engine", "native", "assembly", "execution", "sampling-ui"] for card in SAMPLING_CARDS},
+    **{card: ["engine", "native", "assembly", "execution", "automation-ui", "input"] for card in AUTOMATION_CARDS},
     "stage2-core": ["engine", "assembly"],
     "stage2": ["engine", "assembly", "flow-ui", "stage2-window"],
     **{f"{n:03}": ["engine", "assembly", "flow-ui"] for n in (68, 70, 72, 73, 74, 75, 81)},
     **{f"{n:03}": ["engine", "assembly", "flow-ui", "stage2-window"] for n in (69, 71, 76, 77, 78, 79, 80, 82, 83)},
 }
 LIMITS = {
+    "automation-ui": "隔离目录检查表单、源码和焦点。实际接收由专窗另测。",
     "sampling-ui": "隔离 WinUI 保存稿在真实 Lua VM 配合内存帧运行。未测真实动态窗口、物理输入和长稳。",
     "variables-ui": "隔离 WinUI 表单与保存稿，使用固定文字和输入替身，不测试真实 OCR 或物理输入。",
     "migration": "调试宿主与可控故障，未验证正式包迁移或系统级源写入审计。",
@@ -225,6 +234,26 @@ def kit_folder(name, work):
 
 
 def commands(name, out, work, archive=None, installed=None, display=None, items=(), blocked_diagnostic=None):
+    suite = suite_for(items)
+    if name == "engine" and suite:
+        runtime = "execution_runtime.ExecutionRuntime."
+        if suite == "targets":
+            cases = ["vision_condition_evaluator", "recognition_v2", "text_export", "vision_providers_color",
+                     "vision_providers_contour", runtime + "test_same_frame_priority_relative_and_page",
+                     runtime + "test_target_order_errors_and_limits", runtime + "test_positions_capacity_and_invalidation",
+                     runtime + "test_target_expiry_negative_origin_and_stale_click",
+                     runtime + "test_image_child_ownership_and_cleanup", "debug_service.DebugTests",
+                     runtime + "test_png_output", runtime + "test_waits_same_frame_timeout_nil_and_disappear",
+                     runtime + "test_target_fresh_retry_and_partial_error_cannot_be_swallowed",
+                     runtime + "test_structured_wait_terminal_frame_and_receipt"]
+        else:
+            cases = ["input_proxy", runtime + "test_drag_targets", runtime + "test_input_properties",
+                     runtime + "test_image_ownership_coordinates_pointer_and_cleanup",
+                     runtime + "test_modes_calls_copy_logs_and_one_lease"]
+        yield [*PY, "-m", "unittest", "-v", *["backend.tests.test_" + case for case in cases]]
+        if "096" in items:
+            yield [*PY, SUITE / "orb_instances.py", out / "orb-instances"]
+        return
     if name == "engine" and set(items) == {"variables-retest"}:
         runtime = "backend.tests.test_execution_runtime.ExecutionRuntime."
         yield [*PY, "-m", "unittest", "-v",
@@ -243,16 +272,22 @@ def commands(name, out, work, archive=None, installed=None, display=None, items=
             modules = list(dict.fromkeys(m for card, cases in ENGINE_MODULES.items()
                                          if all_cases or card in selected for m in cases))
         yield [*PY, "-m", "unittest", "-v", *["backend.tests.test_" + m for m in modules]]
+        if "096" in items:
+            yield [*PY, SUITE / "orb_instances.py", out / "orb-instances"]
     elif name == "native":
         command = ["cargo", "test", "--offline", "--locked", "--manifest-path", "native/host/Cargo.toml",
                    "--target-dir", "dist/native-host"]
+        if suite:
+            filters = ["text_output::tests::", "recognition_v2_vectors"] if suite == "targets" else ["input::tests::"]
+            command.extend(["--lib", "--", *filters])
         if items and set(items).issubset(SAMPLING_CARDS):
             command.extend(["--lib", "recognition_v2_vectors"])
         if "086" in items and set(items).issubset(VARIABLE_CARDS):
             command.extend(["--lib", "routing_table_covers_full_command_catalog"])
         yield command
     elif name in MODES:
-        yield ["dotnet", CONTRACT, name, out / name]
+        mode = f"assembly-{suite}" if name == "assembly" and suite else name
+        yield ["dotnet", CONTRACT, mode, out / name]
         if name == "assembly" and set(items).intersection(VARIABLE_CARDS):
             yield [*PY, REPAIR / "verify_variables.py", out / name]
     elif name in ("quick-rates", "rates"):
@@ -273,7 +308,8 @@ def commands(name, out, work, archive=None, installed=None, display=None, items=
     elif name in UI:
         yield [*PY, REPAIR / "seed_ui_remediation.py", work / "seed", name]
         yield [*PS, REPAIR / "ui_remediation_verify.ps1", "-Exe", EXE, "-Output", out / "window",
-               "-Seed", work / "seed", "-Case", name]
+               "-Seed", work / "seed", "-Case", name,
+               *(["-Suite", suite] if name == "automation-ui" and suite else [])]
         if name == "sampling-ui":
             yield [*PY, REPAIR / "verify_sampling.py", out / "window"]
         if name == "variables-ui":
@@ -281,10 +317,13 @@ def commands(name, out, work, archive=None, installed=None, display=None, items=
         if name == "flow-ui":
             yield [*PY, REPAIR / "verify_flow_execution.py", work / "seed", out / "window", CONTRACT]
     elif name == "migration":
-        cards = [c for c in MIGRATION if c in items and "migration" not in items]
+        cards = [c for c in MIGRATION if (c in items or "migration-" + c in items) and "migration" not in items]
         yield [*PY, REPAIR / "probe_046_047_048.py", work / "migration", out / "migration.json", *cards]
     elif name == "input":
-        yield [*PY, "tools/probes/windows/verify_p1_runtime.py", DLL, out / "input"]
+        if suite != "targets":
+            yield [*PY, "tools/probes/windows/verify_p1_runtime.py", DLL, out / "input"]
+        if suite:
+            yield [*PY, SUITE / "policy_window.py", DLL, out / "policy", "--suite", suite]
     elif name in ("stage2-window", "stage2-diagnostic"):
         if name == "stage2-window":
             yield [*PY, REPAIR / "seed_ui_remediation.py", work / "seed", "stage2-sources"]
@@ -556,10 +595,16 @@ def main():
             parser.error(f"无法解析回执。{err}")
     try:
         items = args.items or gate.load(ROOT / "tools/current-tests.json")
+        if len(items) == 1 and items[0] in SUITES:
+            items = list(SUITES[items[0]])
         names = select(items)
+        suite = suite_for(items)
+        if "actions-retest" in items or ("automation-ui" in names and
+                                          (not suite or not set(items).issubset(SUITES[suite]))):
+            raise ValueError("请分别选择 targets（093–101）或 actions（102–110），其他回归单独启动")
     except (OSError, ValueError) as e:
         parser.error(str(e))
-    print("本次待测项目  " + "、".join(items), flush=True)
+    print("本次待测项目  " + SUITE_NAMES.get(suite_for(items) or "", "") + "  " + "、".join(items), flush=True)
     for name in names:
         job = JOBS[name]
         if name == "engine" and set(items) == {"variables-retest"}:
@@ -571,7 +616,7 @@ def main():
         if name == "native" and "086" in items and set(items).issubset(VARIABLE_CARDS):
             print("  native         Rust 正则预览命令路由  约 1 分钟")
             continue
-        print(f"  {name:<14} {job.title}  {job.estimate}" + ("  [占用桌面]" if job.desktop else ""))
+        print(f"  {name:<14} {suite_title(items, name, job.title)}  {job.estimate}" + ("  [占用桌面]" if job.desktop else ""))
     desktop = sum(JOBS[k].desktop for k in names)
     print(f"合计 {len(names)} 项，其中 {desktop} 项占用桌面。构建与介质准备时间另计。")
     if not args.run and "engine" in names:

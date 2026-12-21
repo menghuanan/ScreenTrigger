@@ -670,6 +670,34 @@ class ReceiptTests(unittest.TestCase):
         self.assertIn("缺焦点观察", data["jobs"][3]["actual"])
         self.assertEqual(self.review(path)[0], 1)
 
+    def test_independent_automation_plans(self):
+        for suite, lo, hi in (("targets", 93, 101), ("actions", 102, 110)):
+            items = [f"{i:03}" for i in range(lo, hi + 1)]
+            with self.subTest(suite=suite):
+                report = self.plan(items)
+                self.assertEqual(report["suite"], delivery.SUITE_NAMES[suite])
+                for row in report["jobs"]:
+                    self.assertEqual(set(row["cards"]), set(items))
+                commands = {name: list(delivery.commands(name, self.base, self.root, items=items))
+                            for name in delivery.select(items)}
+                self.assertNotIn("migration", commands)
+                self.assertEqual(commands["assembly"][0][-2], "assembly-" + suite)
+                self.assertEqual(commands["automation-ui"][-1][-2:], ["-Suite", suite])
+                self.assertEqual(commands["input"][-1][-2:], ["--suite", suite])
+                self.assertEqual(len(commands["input"]), 1 if suite == "targets" else 2)
+                self.assertEqual(len(commands["engine"]), 2 if suite == "targets" else 1)
+                self.assertEqual("test_drag_targets" in str(commands["engine"]), suite == "actions")
+                self.assertEqual("test_png_output" in str(commands["engine"]), suite == "targets")
+        with patch.object(sys, "argv", ["test_delivery.py", "093", "102"]), redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as refused:
+                delivery.main()
+            self.assertEqual(refused.exception.code, 2)
+        items = ["migration-046"]
+        self.assertEqual(delivery.select(items), ["migration"])
+        self.assertEqual(self.plan(items)["jobs"][0]["cards"], ["046"])
+        cmd = next(delivery.commands("migration", self.base, self.root, items=items))
+        self.assertEqual(cmd[-1], "046")
+
     def test_one_card_shortcuts_and_duplicate_selection(self):
         report = self.plan(["051", "053", "051"])
         rows = {r["name"]: r for r in report["jobs"]}

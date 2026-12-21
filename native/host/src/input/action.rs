@@ -48,6 +48,12 @@ pub fn parse_action(value: &Value) -> Result<InputAction, IpcError> {
             let duration_ms = opt_duration_ms(obj, "duration_ms", "action.duration_ms", 0)?;
             Ok(InputAction::Move { x, y, duration_ms })
         }
+        "mouse_down" | "mouse_up" => {
+            let button = obj.get("button").and_then(Value::as_str).and_then(MouseButton::parse)
+                .filter(|_| obj.len() == 2)
+                .ok_or_else(|| IpcError::invalid_params("独立鼠标动作仅接受 button"))?;
+            Ok(InputAction::MouseEdge { button, down: kind == "mouse_down" })
+        }
         "click" | "click_anchor" => {
             let button = match obj.get("button") {
                 None | Some(Value::Null) => MouseButton::Left,
@@ -79,7 +85,8 @@ pub fn parse_action(value: &Value) -> Result<InputAction, IpcError> {
             } else {
                 let x = req_i64(obj, "x", "action.x")?;
                 let y = req_i64(obj, "y", "action.y")?;
-                Ok(InputAction::Click { x, y, button, clicks })
+                let hold_ms = obj.get("hold_ms").map(super::recorded::duration).transpose()?.unwrap_or(0);
+                Ok(InputAction::Click { x, y, button, clicks, hold_ms })
             }
         }
         "drag" => {
@@ -170,6 +177,7 @@ pub fn validation_points(action: &InputAction) -> Vec<Point> {
         InputAction::Drag { from, to, .. } => drag_path(from, to),
         InputAction::ClickAnchor { .. } | InputAction::Scroll { .. } | InputAction::DragAnchor { .. }
         | InputAction::ScrollAnchor { .. } | InputAction::RecordedKeys { .. }
+        | InputAction::MouseEdge { .. }
         | InputAction::Key { .. }
         | InputAction::Text { .. }
         | InputAction::Hotkey { .. } => Vec::new(),
@@ -304,4 +312,12 @@ fn req_point(
         .and_then(Value::as_i64)
         .ok_or_else(|| IpcError::invalid_params(&format!("{field}.y 必须为整数")))?;
     Ok(Point { x, y })
+}
+
+#[test]
+fn automation_action_vectors() {
+    let cases: Vec<Value> = serde_json::from_str(include_str!("../../../../schema/automation-actions.cases.json")).unwrap();
+    for case in cases {
+        assert_eq!(parse_action(&case["action"]).is_ok(), case["valid"].as_bool().unwrap(), "{case}");
+    }
 }

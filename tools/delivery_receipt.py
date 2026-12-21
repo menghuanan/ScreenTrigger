@@ -9,7 +9,7 @@ import re
 from urllib.parse import quote
 
 import run_acceptance as gate
-from delivery_results import EXPECTED, diagnostic, links, log_tail, observations
+from delivery_results import EXPECTED, SUITE_NAMES, diagnostic, links, log_tail, observations, suite_for, suite_title
 
 LABELS = {
     "FAILED": "失败", "BLOCKED": "阻塞", "PARTIAL": "部分覆盖", "STOPPED": "已中止",
@@ -35,11 +35,17 @@ def plan(root, batch, items, names, jobs, groups, limits):
     for name in names:
         cards, tests = links(items, name, groups)
         job = jobs[name]
-        rows.append(dict(name=name, title=job.title, cards=cards, tests=tests, package=job.package,
-                         expected=EXPECTED.get(name, f"{name} 契约用例全部通过"),
+        title = suite_title(items, name, job.title)
+        expected = EXPECTED.get(name, f"{name} 契约用例全部通过")
+        if name == "migration" and "migration-046" in items:
+            expected = "迁移竞争被拒绝，解锁后新库可读，同时启动的第二引擎被会话锁阻止"
+        if suite_for(items) and name in ("automation-ui", "input"):
+            expected = title + "，所有本组断言通过"
+        rows.append(dict(name=name, title=title, cards=cards, tests=tests, package=job.package,
+                         expected=expected,
                          limit=limits.get(name, ""), status="NOT_RUN", actual="批次提前结束，未启动",
                          seconds=0, started=None, finished=None, exit_code=None, evidence={}))
-    return dict(format=1, batch=batch, items=items, started=now(), finished=None,
+    return dict(format=1, batch=batch, items=items, suite=SUITE_NAMES.get(suite_for(items), ""), started=now(), finished=None,
                 environment=f"{platform.platform()} · Python {platform.python_version()}",
                 baseline=fingerprint(root), end_baseline=None, artifacts={}, jobs=rows,
                 common={}, issues=[])
@@ -136,7 +142,7 @@ b{{color:#904600;background:#fff0d6;padding:2px 9px;border-radius:6px}}.FAILED b
 .note,footer{{font-size:14px;color:#576c7c;margin-top:8px}}a{{color:#00637a}}
 </style>
 <header>ScreenTrigger　·　{e(report['batch'])}
-<h1>测试结果　{len(rows)} 项 · {report['seconds']:.1f} 秒</h1>
+<h1>{e(report.get("suite", ""))}测试结果　{len(rows)} 项 · {report['seconds']:.1f} 秒</h1>
 <p>{e(counts(report))}</p><p>清单　{e("、".join(report['items']))}</p></header>
 <p>核对后把这份 HTML 发给 Agent。同一工作区也可只发上方批次号。脚本完成仍待复核。</p>
 {issues}

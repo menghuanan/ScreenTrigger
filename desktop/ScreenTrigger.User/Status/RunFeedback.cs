@@ -10,23 +10,81 @@ internal static class RunFeedback
     };
 
     // Inspect only values already present in the paused snapshot, never re-sample.
+    private static JsonElement Read(JsonElement rows, string key)
+    {
+        if (rows.ValueKind == JsonValueKind.Array)
+            foreach (var row in rows.EnumerateArray())
+                if (row.GetProperty("name").GetString() == key &&
+                    (row.GetProperty("value").ValueKind == JsonValueKind.Array ||
+                     !row.TryGetProperty("truncated", out var cut) || cut.ValueKind != JsonValueKind.True))
+                    return row.GetProperty("value");
+        return default;
+    }
+
+    internal static IEnumerable<(string Title, string Detail)> DebugTargets(JsonElement fields)
+    {
+        var rows = Read(fields, "results");
+        if (rows.ValueKind != JsonValueKind.Array) yield break;
+        foreach (var row in rows.EnumerateArray())
+        {
+            var child = row.GetProperty("value");
+            if (Read(child, "target_id") is not { ValueKind: JsonValueKind.String } id ||
+                Read(child, "found") is not { ValueKind: JsonValueKind.True or JsonValueKind.False } found) continue;
+            var frame = Read(child, "frame_id");
+            string detail = frame.ValueKind == JsonValueKind.String ? $"帧 {frame}\n" : "";
+            if (row.TryGetProperty("truncated", out var cut) && cut.ValueKind == JsonValueKind.True)
+                detail += "调试快照仅保留部分明细\n";
+            yield return ($"#{row.GetProperty("name")} · {id} · {(found.GetBoolean() ? "命中" : "未命中")}",
+                detail + DebugMetrics(child));
+        }
+    }
+
     internal static string DebugMetrics(JsonElement fields)
     {
-        static JsonElement Read(JsonElement rows, string key)
-        {
-            if (rows.ValueKind == JsonValueKind.Array)
-                foreach (var row in rows.EnumerateArray())
-                    if (row.GetProperty("name").GetString() == key &&
-                        (!row.TryGetProperty("truncated", out var cut) || cut.ValueKind != JsonValueKind.True))
-                        return row.GetProperty("value");
-            return default;
-        }
         List<string> parts = [];
         var data = Read(fields, "data");
         void Add(JsonElement value, string label, string unit)
         {
             if (value.ValueKind == JsonValueKind.Number) parts.Add($"{label} {value}{unit}");
         }
+        Add(Read(fields, "count"), "已返回", "");
+        if (Read(data, "complete").ValueKind == JsonValueKind.True)
+            Add(Read(data, "total"), "准确总数", "");
+        if (Read(fields, "next_page").ValueKind == JsonValueKind.String) parts.Add("还有下一页");
+        else if (Read(fields, "truncated").ValueKind == JsonValueKind.True) parts.Add("结果已截断");
+        if (Read(data,"reason") is { ValueKind: JsonValueKind.String } reason)
+            parts.Add("总数未知 · " + (reason.GetString() switch {
+                "single_instance" => "仅最佳单例", "template_peak_limit" => "模板峰值达到上限", _ => "候选截断" }));
+        if (Read(data,"algorithm") is { ValueKind: JsonValueKind.String } algorithm)
+            parts.Add(algorithm.GetString() + (Read(data,"multi_orb").ValueKind == JsonValueKind.True ? " · 实验多实例" : ""));
+        if (Read(data, "selected_id") is { ValueKind: JsonValueKind.String } selected)
+            parts.Add($"优先命中 #{Read(data,"selected_index")} · {selected}");
+        var matches = Read(fields, "matches");
+        if (matches.ValueKind == JsonValueKind.Array)
+            foreach (var r in matches.EnumerateArray())
+            {
+                string key = r.GetProperty("name").GetString()!;
+                var hit = r.GetProperty("value");
+                var box = Read(hit,"bbox");
+                var xywh = new[] { "x","y","width","height" }.Select(k => Read(box,k)).ToArray();
+                if (xywh.All(n => n.ValueKind == JsonValueKind.Number))
+                {
+                    var evidence = Read(hit,"evidence");
+                    string detail = Read(hit,"confidence") is { ValueKind: JsonValueKind.Number } score ? $" · 分数 {score}" : "";
+                    if (evidence.ValueKind == JsonValueKind.Array)
+                        foreach (var entry in evidence.EnumerateArray())
+                        {
+                            var leaf = entry.GetProperty("value");
+                            if (Read(leaf,"condition_id") is not { ValueKind: JsonValueKind.String } id) continue;
+                            string state = Read(leaf,"skipped").ValueKind == JsonValueKind.True ? "跳过" :
+                                Read(leaf,"matched").ValueKind switch {
+                                    JsonValueKind.True => "命中", JsonValueKind.False => "未命中", _ => "未保留" };
+                            detail += $" · {id} {state}";
+                        }
+                    int offset = Read(data,"offset") is { ValueKind: JsonValueKind.Number } off && off.TryGetInt32(out int n) ? n : 0;
+                    parts.Add($"#{(int.TryParse(key,out int i) ? (offset+i).ToString() : key)} 框 ({string.Join(", ", xywh)}){detail}");
+                }
+            }
         Add(Read(data, "progress_percent"), "进度", "%");
         Add(Read(data, "change_percent"), "变化率", "%");
         Add(Read(data, "stable_ms"), "连续稳定", " ms");

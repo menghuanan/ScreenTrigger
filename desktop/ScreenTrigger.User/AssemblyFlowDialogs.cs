@@ -79,6 +79,7 @@ public sealed partial class AssemblyView
         FlowKind.WaitText => ConfigureWaitText(index, flow),
         FlowKind.WaitColor or FlowKind.WaitChange or FlowKind.WaitStable or FlowKind.Progress =>
             ConfigureSampling(flow.Kind, index, flow),
+        FlowKind.Automation when flow.Automation != null => ConfigureAutomation(flow.Automation.Op, index, flow),
         FlowKind.VisualAssert => ConfigureVisualAssert(index, flow),
         _ => Task.CompletedTask
     };
@@ -1567,14 +1568,20 @@ public sealed partial class AssemblyView
                 if (tMode.Contains("分支", StringComparison.Ordinal) || tMode.Contains("stop_script", StringComparison.Ordinal))
                 {
                     string ind = new(' ', d * 2);
+                    string field = flow.Automation switch
+                    {
+                        { Op: "drag" } => "data.ready",
+                        { Op: "batch", Mode: not "一次查全" } or null => "condition_met",
+                        _ => "found"
+                    };
                     var ifTimeout = new FlowStep
                     {
                         Kind = FlowKind.If, Id = FlowStep.NewId(),
-                        Condition = new ConditionExpr("and", (ConditionClause[])[new ConditionClause("为假", $"{flow.ResultVar}.condition_met")])
+                        Condition = new ConditionExpr("and", (ConditionClause[])[new ConditionClause("为假", $"{flow.ResultVar}.{field}")])
                     };
                     toInsert.Add(ifTimeout.Row() with { Depth = d, Prefix = "\n" + ind });
                     if (tMode.Contains("stop_script", StringComparison.Ordinal))
-                        toInsert.Add(new FlowStep { Kind = FlowKind.StopScript, Id = FlowStep.NewId(), StopReason = "wait_timeout" }.Row() with { Depth = d + 1, Prefix = "\n" + ind + "  " });
+                        toInsert.Add(new FlowStep { Kind = FlowKind.StopScript, Id = FlowStep.NewId(), StopReason = flow.Automation == null ? "wait_timeout" : "target_missing" }.Row() with { Depth = d + 1, Prefix = "\n" + ind + "  " });
                     toInsert.Add(new ScriptStep(null, [], "end") { Label = "结束", Boundary = true, Depth = d, Prefix = "\n" + ind });
                 }
                 focusIdx = InsertIntoList(copy, ref candTrailing, plan, toInsert);

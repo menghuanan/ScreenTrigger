@@ -103,6 +103,7 @@
                                         <Button Grid.Column="1" x:Name="PrevVars" Content="上一页" Tag="-1" Click="PageVariables" IsEnabled="False"/>
                                         <Button Grid.Column="2" x:Name="NextVars" Content="下一页" Tag="1" Click="PageVariables" IsEnabled="False"/>
                                     </Grid>
+                                    <StackPanel x:Name="DebugTargets" Spacing="4"/>
                                     <TextBlock x:Name="DebugVariables" FontFamily="Consolas" FontSize="12" TextWrapping="Wrap" IsTextSelectionEnabled="True"/>
                                     <TextBlock Text="调试输出日志" FontWeight="SemiBold"/>
                                     <ScrollViewer MaxHeight="130">

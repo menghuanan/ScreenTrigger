@@ -867,6 +867,15 @@ internal static class FlowValidator
                 }
                 else if (row.Flow is { } f)
                 {
+                    if (f.Automation is { ImageParameter: false } a && AutomationOptions.NeedsVariable(a.Op))
+                    {
+                        if (a.Mode == "截图引用变量" && AutomationOptions.UsesImage(a.Op))
+                        {
+                            if (ResolveStrict(lineNo, a.Input) is not ("image" or "任意"))
+                                Reject("请选择保存了 data.image 的截图引用变量。");
+                        }
+                        else ResolveStrict(lineNo, a.Input + (a.Op == "page" ? ".next_page" : ".data.image"));
+                    }
                     ValidateFlowStep(lineNo, i, f, scope, ResolveStrict, ValidateCondition, switchCasesByPair, labelsById, loopAnchors, scripts);
                     if (op == "for" && f.Kind == FlowKind.For)
                     {

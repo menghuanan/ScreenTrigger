@@ -19,6 +19,8 @@
 //! 输入不变量、docs/07 §5。
 
 pub mod action;
+#[cfg(test)]
+mod action_properties;
 pub mod anchor;
 pub mod background;
 pub mod policy;
@@ -247,7 +249,8 @@ impl InputManager {
     /// 关闭全局闸门（应用退出/引擎清理）。
     pub fn close_all(&mut self, reason: &str) {
         self.gate.close_all(reason);
-        eprintln!("[input] close_all reason={reason}");
+        let released = self.release_all_owned();
+        eprintln!("[input] close_all reason={reason} released={released}");
     }
 
     /// 仅关闭该执行的闸门（不触账本；供跨线程快速关闭，避免与派发互斥区争用）。
@@ -380,7 +383,15 @@ static MANAGER: Mutex<Option<Installed>> = Mutex::new(None);
 pub fn install_manager(manager: Arc<Mutex<InputManager>>) -> bool {
     let (gate,ledger,input)={let m=manager.lock().unwrap_or_else(|p|p.into_inner());(m.gate(),m.ledger.clone(),m.pipeline.shared_input())};
     let mut slot=MANAGER.lock().unwrap_or_else(|p|p.into_inner());
-    if let Some(old)=slot.as_ref() {old.gate.close_all("engine_session_changed");}
+    if let Some(old) = slot.as_ref() {
+        if Arc::ptr_eq(&old.manager, &manager) {
+            return true;
+        }
+        // Close before draining. A down already submitted may still be recording
+        // ownership under the ledger lock. Never send cleanup via the new session.
+        old.gate.close_all("engine_session_changed");
+        old.ledger.lock().unwrap_or_else(|p| p.into_inner()).release_all(old.input.as_ref());
+    }
     *slot=Some(Installed{manager,gate,ledger,input}); true
 }
 pub fn shared_manager() -> Option<Arc<Mutex<InputManager>>> {

@@ -28,7 +28,7 @@ internal sealed class LuaSyntax
             or "stop_script" or "set_recognition_frequency" or "type_text" or "click" or "click_at"
             or "click_anchor" or "drag" or "drag_anchor" or "scroll" or "scroll_anchor" or "move_to"
             or "press_key" or "key_down" or "key_up" or "hotkey" or "recorded_keys" or "call_script"
-            or "action_with_policy");
+            or "action_with_policy" or "mouse_down" or "mouse_up" or "save_png" or "pointer_mode");
 
     internal string Source { get; }
     internal List<LuaToken> Tokens { get; }

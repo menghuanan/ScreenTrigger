@@ -40,12 +40,12 @@ def _serve(connection, factory, models_dir, options):
             key: fingerprint(key) for key in provider.capabilities().model_ids})))
         while True:
             try:
-                frame, params, roi, images = connection.recv()
+                frame, params, roi, images, flags = connection.recv()
             except EOFError:
                 return
             try:
                 pixels.images = images
-                reply = provider.recognize(frame, params, NullCancelToken(), roi=roi)
+                reply = provider.recognize(frame, params, NullCancelToken(), roi=roi, **flags)
                 connection.send(("result", reply))
             except RecognitionError as exc:
                 connection.send(("error", exc.to_dict()))
@@ -167,7 +167,12 @@ class ProcessProvider:
                 self._stop()
                 raise
 
-    def recognize(self, frame, params, cancel, roi=None):
+    supports_candidate_limit = True
+
+    def recognize(self, frame, params, cancel, roi=None, *, multiple=False, candidate_limit=None):
+        flags = {"multiple": True} if multiple else {}
+        if candidate_limit is not None:
+            flags["candidate_limit"] = candidate_limit
         while not self._lock.acquire(timeout=.02):
             self._check(cancel)
         try:
@@ -194,7 +199,7 @@ class ProcessProvider:
 
             def exchange():
                 try:
-                    pipe.send((frame, params, roi, images))
+                    pipe.send((frame, params, roi, images, flags))
                     reply.set_result(_receive(pipe))
                 except Exception as exc:
                     reply.set_exception(exc)

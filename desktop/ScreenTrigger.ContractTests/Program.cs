@@ -20,7 +20,7 @@ internal static class Program
         if (args.Length >= 2 && args[0].StartsWith("flow-", StringComparison.Ordinal))
             return FlowArtifacts.Run(args);
         if (args.Length > 1 && Path.GetFileName(args[0]) == "main.py") return FaultPeer.Run(args);
-        if (args.Length != 2 || args[0] is not ("types" or "config" or "protocol" or "faults" or "points" or "updates" or "assembly" or "execution")) return 2;
+        if (args.Length != 2 || args[0] is not ("types" or "config" or "protocol" or "faults" or "points" or "updates" or "assembly" or "assembly-targets" or "assembly-actions" or "execution")) return 2;
         output = Path.GetFullPath(args[1]);
         if (Directory.Exists(output)) throw new IOException("证据目录已存在。");
         Directory.CreateDirectory(output);
@@ -41,6 +41,8 @@ internal static class Program
             foreach (var kind in new[] { "script", "monitor" })
                 await Check($"053/{kind}/late-response", () => ExecutionCases.Late(kind));
         }
+        if (args[0] is "assembly" or "assembly-targets") await AutomationCases(true);
+        if (args[0] is "assembly" or "assembly-actions") await AutomationCases(false);
         if (args[0] == "assembly") await AssemblyCases();
         if (args[0] == "points")
         {
@@ -64,6 +66,66 @@ internal static class Program
         File.WriteAllText(Path.Combine(output,"results.json"),JsonSerializer.Serialize(results,reportJson));
         Console.WriteLine($"{results.Count - failures}/{results.Count} passed");
         return failures == 0 ? 0 : 1;
+    }
+
+    private static async Task AutomationCases(bool targets)
+    {
+        await Check(targets ? "093-101/targets" : "102-110/actions", () =>
+        {
+            List<ScriptStep> rows = [];
+            foreach (var op in AutomationOptions.Titles.Keys)
+            {
+                bool visual = op is "batch" or "priority" or "positions" or "page" or "relative" or "targetClick"
+                    or "capture" or "ocr" or "release" or "png";
+                if (visual != targets) continue;
+                string input = op switch { "key" => "a", "sequence" => "0 a\n50 tab\n100 enter",
+                    "page" => "vpositions", "ocr" or "png" or "release" => "vcapture", _ => "" };
+                string mode = op switch { "key" => "按住", "positions" => "全部（分页）", _ => AutomationOptions.Modes(op).FirstOrDefault() ?? "" };
+                rows.Add(new FlowStep { Kind = FlowKind.Automation, Id = FlowStep.NewId(),
+                    ResultVar = AutomationOptions.HasResult(op) ? "v" + op : null,
+                    Automation = new(op, ["a","b"], input, -5, 8, 12, 24, Ms: 120, Mode: mode) }.Row()
+                    with { Prefix = "\n", Before = op == "sequence" ? new(PolicyMode.Custom, 20, 20) : null });
+            }
+            var source = ScriptAssembly.Write(rows, "");
+            var parsed = ScriptAssembly.Read(source, out var tail);
+            Require(parsed.Count == rows.Count && parsed.All(s => s.Flow?.Automation != null) &&
+                    ScriptAssembly.Write(parsed, tail) == source, "多目标与动作步骤回读丢失");
+            FlowValidator.ValidateAll(parsed);
+            if (targets)
+            {
+                var fields = JsonDocument.Parse("""
+                    [{"name":"count","value":100},{"name":"truncated","value":true},{"name":"next_page","value":"token"},
+                     {"name":"data","value":[{"name":"complete","value":true},{"name":"total","value":101},{"name":"offset","value":100}]},
+                     {"name":"matches","truncated":true,"value":[{"name":"1","value":[
+                      {"name":"bbox","value":[{"name":"x","value":-7},{"name":"y","value":2},{"name":"width","value":4},{"name":"height","value":5}]},
+                      {"name":"evidence","value":[{"name":"1","value":[{"name":"condition_id","value":"color1"},{"name":"matched","value":true}]}]}]}]}]
+                    """).RootElement;
+                string preview = ScreenTrigger.User.Status.RunFeedback.DebugMetrics(fields);
+                Require(preview.Contains("准确总数 101") && preview.Contains("还有下一页") &&
+                    preview.Contains("#101 框 (-7, 2, 4, 5)") && preview.Contains("color1 命中"), "快照丢失已保留的分页明细");
+                var imageStep = new FlowStep { Kind = FlowKind.Automation, Id = FlowStep.NewId(),
+                    ResultVar = "readback", Automation = new("ocr", [], "image", Mode: "子脚本参数") };
+                FlowValidator.ValidateAll([imageStep.Row()]);
+                Require(imageStep.Row().Source.Contains("args[\"image\"]") &&
+                    imageStep.Row().Source.Contains("assert("), "子脚本未校验截图引用");
+                var missing = imageStep with { Automation = new("ocr", [], "missing", Mode: "截图引用变量") };
+                try { FlowValidator.ValidateAll([missing.Row()]); throw new Exception("接受了未声明的截图引用"); }
+                catch (FormatException) { }
+                Require(source.Contains("click_target_v2(\"a\", -5, 8, \"left\", 120, 1)") &&
+                    VariableStep.FieldType("result", ".data.total") == "数值", "相对点击或统计字段生成错误");
+                return Task.FromResult<object?>(source);
+            }
+            Require(source.Split("wait_random(").Length == 2 && source.Contains("key_up") &&
+                    source.Contains("drag_targets_v2"), "动作属性生成错误");
+            try { AutomationOptions.ValidatePairs(parsed); throw new Exception("未阻止未配对鼠标边沿"); }
+            catch (FormatException) { }
+            foreach (string invalid in new[] { "10 a\n0 b", "10 a 按下", "0 a 释放", "0 a);error()" })
+            {
+                try { new AutomationOptions("sequence", [], invalid).Render(new()); throw new Exception("未拒绝无效序列"); }
+                catch (FormatException) { }
+            }
+            return Task.FromResult<object?>(source);
+        });
     }
 
     private static async Task AssemblyCases()

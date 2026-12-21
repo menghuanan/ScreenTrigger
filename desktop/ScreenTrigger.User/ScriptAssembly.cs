@@ -180,6 +180,31 @@ internal sealed class AssemblyAction
 
 internal sealed record ScriptStep(AssemblyAction? Action, string[] Values, string Source)
 {
+    internal ActionPolicySpec? Before { get; init; }
+    internal const string DelayMarker = " --[[ScreenTrigger.delay]] ";
+    internal string BeforeSource => Before switch
+    {
+        { DelayMode: PolicyMode.Inherit } => "wait_random(step_delay_v2())" + DelayMarker,
+        { DelayMode: PolicyMode.Custom } p => string.Create(CultureInfo.InvariantCulture,
+            $"wait_random({p.DelayMin / 1000m}, {p.DelayMax / 1000m})") + DelayMarker,
+        _ => ""
+    };
+
+    internal static ActionPolicySpec? ParseDelay(string source)
+    {
+        if (source == "wait_random(step_delay_v2())") return new();
+        var m = Regex.Match(source, @"^wait_random\(([0-5](?:\.[0-9]{1,3})?), ([0-5](?:\.[0-9]{1,3})?)\)$");
+        if (!m.Success) return null;
+        int Ms(int n) => (int)(decimal.Parse(m.Groups[n].Value, CultureInfo.InvariantCulture) * 1000);
+        return Ms(1) <= Ms(2) && Ms(2) <= 5000 ? new(PolicyMode.Custom, Ms(1), Ms(2)) : null;
+    }
+
+    internal bool CanDelay => !Boundary && !IsScaffold && Flow?.Kind is not (FlowKind.Label or FlowKind.Hotkey or FlowKind.ClickText)
+        && (Action != null || Variable != null || Flow != null)
+        && !(Action != null && ActionPolicyCodec.Supports(Action.First, out _, out _))
+        && Variable?.Operation is not ("点击目标" or "移动到目标")
+        && !(Flow?.Automation is { Op: not "sequence" } a && AutomationOptions.IsInput(a.Op));
+
     internal VariableStep? Variable { get; init; }
     internal FlowStep? Flow { get; init; }
     internal string Prefix { get; init; } = "";
@@ -197,6 +222,14 @@ internal sealed record ScriptStep(AssemblyAction? Action, string[] Values, strin
         {
             string baseSum = f.Kind switch
             {
+                FlowKind.Automation when f.Automation is { } a => a.Op switch
+                {
+                    "move" => $"终点 (当前 X + {a.X}, 当前 Y + {a.Y}) · {a.Ms} ms",
+                    "key" => $"{a.Input} · {a.Mode} · {a.Ms} ms",
+                    "mouse" => $"{a.Button} · {a.Mode}",
+                    "click" => $"({a.X}, {a.Y}) · {a.Button} × {a.Clicks} · {a.Ms} ms",
+                    _ => string.Join(" → ", a.Targets.Select(id => targetName(id) ?? id)) + " " + a.Mode
+                },
                 FlowKind.WaitTarget => $"{(f.WaitMode == "disappear" ? "等待消失" : "等待出现")} · {(targetName(f.TargetIdInput ?? "") ?? f.TargetIdInput)}",
                 FlowKind.Hotkey => f.Keys is { Length: > 0 } ? $"按下 {string.Join(" → ", f.Keys)}，逆序释放 {string.Join(" → ", f.Keys.Reverse())}" : "",
                 FlowKind.VisualAssert when f.AssertMode == "target" => $"{(targetName(f.TargetIdInput ?? "") ?? f.TargetIdInput)} · 失败提示：{f.Message}",
@@ -329,6 +362,14 @@ internal static class ScriptAssembly
                 prefix = source[end..start];
             }
             step ??= new(null, [], stmtText) { Label = label, Boundary = node.Boundary };
+            if (step.CanDelay && prefix == ScriptStep.DelayMarker && rows.Count > 0 &&
+                rows[^1].Depth == depth && ScriptStep.ParseDelay(rows[^1].Source) is { } delay &&
+                (step with { Before = delay }).BeforeSource == rows[^1].Source + prefix)
+            {
+                prefix = rows[^1].Prefix;
+                rows.RemoveAt(rows.Count-1);
+                step = step with { Before = delay };
+            }
             rows.Add(step with { Prefix = prefix, Depth = depth });
             end = last;
         }
@@ -339,7 +380,7 @@ internal static class ScriptAssembly
     }
 
     internal static string Write(IReadOnlyList<ScriptStep> steps, string trailing)
-        => string.Concat(steps.Select(s => s.Prefix + s.Source)) + trailing;
+        => string.Concat(steps.Select(s => s.Prefix + s.BeforeSource + s.Source)) + trailing;
 
     private static ScriptStep? TryReadWithPolicy(LuaSyntax doc, LuaStatement node)
     {
@@ -422,13 +463,14 @@ internal static class ScriptAssembly
     {
         var tokens = LuaSyntax.Lex(source);
         return tokens.Any(t =>
-            t.Text is "find_target_v2" or "ocr_v2" or "find_text_v2" or "find_color_v2" or "get_pixel_color_v2"
+            t.Text is "find_targets_v2" or "priority_target_v2" or "find_positions_v2" or "next_positions_v2"
+            or "find_first_target_v2" or "find_relative_v2" or "drag_targets_v2" or "find_target_v2" or "ocr_v2" or "find_text_v2" or "find_color_v2" or "get_pixel_color_v2"
             or "capture_screen_v2" or "click_target_v2" or "move_to_target_v2" or "click_text_v2"
             or "wait_for_target_v2" or "wait_for_any_target_v2" or "wait_for_all_targets_v2"
             or "wait_until_target_disappear_v2" or "wait_for_text_v2" or "wait_until_text_disappear_v2"
             or "wait_color_change_v2" or "wait_screen_change_v2" or "wait_screen_stable_v2" or "read_progress_v2")
             || Enumerable.Range(0, tokens.Count).Any(i => PolicyAction(tokens, i) is
-                "click_text_v2" or "click_target_v2" or "move_to_target_v2");
+                "drag_targets_v2" or "click_text_v2" or "click_target_v2" or "move_to_target_v2");
     }
 
     internal static (bool NeedsModel, bool Export) OcrUsage(string source)

@@ -1,4 +1,4 @@
-"""Locate a single textured sample in the current frame using CPU OpenCV ORB."""
+"""Locate one or more instances of a textured sample in the current frame using CPU OpenCV ORB."""
 from collections import OrderedDict
 from hashlib import sha256
 
@@ -44,7 +44,7 @@ class OrbProvider(BaseAlgorithmProvider):
         self._samples.move_to_end(key)
         return self._samples[key]
 
-    def recognize(self, frame, params, cancel, roi=None):
+    def recognize(self, frame, params, cancel, roi=None, *, multiple=False):
         cancel.throw_if_cancelled()
         self.last_measurement = None
         options = {k: v for k, v in params.items() if k != "template_image_id"}
@@ -90,18 +90,29 @@ class OrbProvider(BaseAlgorithmProvider):
             # Evaluate agreement among correspondences near this instance, excluding other copies.
             nearby = ((observed >= low) & (observed <= high)).all(axis=1)
             ratio = float(inliers.sum()) / max(int(nearby.sum()), int(inliers.sum()))
-            if (in_bounds and distinct >= minimum and ratio >= options.get("min_inlier_ratio", .45)
-                    and hull_area >= .05 * sample.width * sample.height and error <= threshold):
+            accepted = (in_bounds and distinct >= minimum and ratio >= options.get("min_inlier_ratio", .45)
+                    and hull_area >= .05 * sample.width * sample.height and error <= threshold)
+            if accepted:
                 score = ratio * (1 - 1 / (1 + distinct)) / (1 + error / threshold)
                 box = (int(x + scene.offset_x), int(y + scene.offset_y), int(right - x), int(bottom - y))
                 candidates.append(((-score, -distinct, error, box[1], box[0], box[2], box[3]), box))
-            source, observed = source[~inliers], observed[~inliers]
+            remaining = ~inliers
+            if multiple and accepted:
+                # Remove residual correspondences inside the accepted quadrilateral,
+                # preserving unrelated features in the rotated box corners.
+                inverse = cv.invertAffineTransform(matrix)
+                local = cv.transform(observed[None], inverse)[0]
+                remaining &= ~((local >= 0) & (local < [sample.width, sample.height])).all(axis=1)
+            source, observed = source[remaining], observed[remaining]
         cancel.throw_if_cancelled()
         if not candidates:
             return self._provider_result()
         rank, box = min(candidates)
         self.last_measurement = {"inliers": -rank[1], "mean_reprojection_error": rank[2]}
-        return self._provider_result([make_candidate(*box, -rank[0], space=frame.space)])
+        # Keep the original best-instance selection for all legacy calls. The
+        # evaluator applies the same global NMS to every multi-instance anchor.
+        selected = sorted(candidates) if multiple else [(rank, box)]
+        return self._provider_result([make_candidate(*b, -r[0], space=frame.space) for r, b in selected])
 
     def close(self):
         self._samples.clear()

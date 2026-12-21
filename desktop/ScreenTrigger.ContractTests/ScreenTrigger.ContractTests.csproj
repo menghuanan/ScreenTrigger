@@ -12,6 +12,7 @@
     <Compile Include="../ScreenTrigger.User/RecordingFields.cs" Link="RecordingFields.cs" />
     <Compile Include="../ScreenTrigger.User/VariableStep.cs" Link="VariableStep.cs" />
     <Compile Include="../ScreenTrigger.User/DataOptions.cs" Link="DataOptions.cs" />
+    <Compile Include="../ScreenTrigger.User/AutomationOptions.cs" Link="AutomationOptions.cs" />
     <Compile Include="../ScreenTrigger.User/SamplingOptions.cs" Link="SamplingOptions.cs" />
     <Compile Include="../ScreenTrigger.User/FlowStep.cs" Link="FlowStep.cs" />
     <Compile Include="../ScreenTrigger.User/FlowValidator.cs" Link="FlowValidator.cs" />

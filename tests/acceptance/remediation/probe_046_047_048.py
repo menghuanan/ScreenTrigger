@@ -137,7 +137,7 @@ def seed_full_library(root: Path, label: str, watermark: int, extra_files: int =
         repo.close()
 
 
-def spawn_host_probe(dll: Path, data_dir: Path, start_engine: bool = False) -> dict:
+def spawn_host_probe(dll: Path, data_dir: Path, start_engine: bool = False, *, check_conflict=False) -> dict:
     code = """
 import ctypes as ct, json, os, sys
 dll_path, data_dir, start_eng = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
@@ -165,16 +165,21 @@ if not ptr:
     out["error"] = errs[0] if errs else "unknown"
 else:
     try:
-        def call(op, **kw):
+        def call(op, *, raw=False, **kw):
             payload = json.dumps({"op": op, **kw}, ensure_ascii=False).encode("utf-8")
             rec = []
             cb = Receive(lambda p, n: rec.append(json.loads(ct.string_at(p, n))))
             rc = dll.st_host_call(ptr, payload, len(payload), cb)
             assert rc == 0 and rec, f"rc={rc} op={op}"
+            if raw:
+                return rec[0]
             if not rec[0]["success"]:
                 raise RuntimeError(json.dumps(rec[0]["error"], ensure_ascii=False))
             return rec[0]["data"]
-        if start_eng:
+        if sys.argv[3] == "conflict":
+            out["start"] = call("start", raw=True)
+            out["diagnostics"] = call("diagnostics")
+        elif start_eng:
             st = call("start")
             sid = st["session_id"]
             out["hello"] = call("request", session_id=sid, id="1", command="hello", params={})
@@ -189,7 +194,7 @@ print(json.dumps(out, ensure_ascii=False))
     env = dict(os.environ, PYTHONIOENCODING="utf-8")
     env.setdefault("ST_OCR_MODELS_DIR", str(REPO / ".venv" / "probe-toolchain" / "models"))
     env["PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK"] = "True"
-    res = subprocess.run([sys.executable, "-c", code, str(dll), str(data_dir), "1" if start_engine else "0"],
+    res = subprocess.run([sys.executable, "-c", code, str(dll), str(data_dir), "conflict" if check_conflict else "1" if start_engine else "0"],
                          capture_output=True, text=True, encoding="utf-8", env=env, timeout=60)
     assert res.returncode == 0, f"probe failed rc={res.returncode}: stdout={res.stdout} stderr={res.stderr}"
     return json.loads(res.stdout.strip().splitlines()[-1])
@@ -216,6 +221,16 @@ def load_dll():
     dll.st_host_begin_close.argtypes = [ct.c_void_p]
     dll.st_host_close.argtypes = [ct.c_void_p]
     return dll
+
+
+def require_migrated_library(probe: dict, folder: Path, label: str) -> None:
+    assert probe["opened"], probe["error"]
+    scripts = [item["name"] for item in probe["scripts"]["items"]]
+    targets = [item["name"] for item in probe["targets"]["items"]]
+    if scripts != [f"Script-{label}"] or targets != [f"Target-{label}"]:
+        notice = folder / ".data.migration-notice.json"
+        detail = json.loads(notice.read_bytes()) if notice.is_file() else {}
+        raise AssertionError(f"Expected {label}, got {scripts}, {targets}. {detail.get('error', detail)}")
 
 
 def run_task_046(dll):
@@ -296,9 +311,7 @@ def run_task_046(dll):
     assert not contender["opened"]
     kernel32.CloseHandle(lh)
     reopened = spawn_host_probe(DLL_PATH, target, start_engine=True)
-    assert reopened["opened"]
-    assert reopened["scripts"]["items"][0]["name"] == "Script-unlock_new"
-    assert reopened["targets"]["items"][0]["name"] == "Target-unlock_new"
+    require_migrated_library(reopened, unlock_dir, "unlock_new")
     results["unlock_reopen"] = {
         "contender_error": contender["error"],
         "scripts": len(reopened["scripts"]["items"]),
@@ -318,19 +331,24 @@ def run_task_046(dll):
     assert st1["success"], st1
     try:
         # While instance 1 runs engine, a second process attempting start fails cleanly with engine-session lock error
-        err_msg = None
-        try:
-            spawn_host_probe(DLL_PATH, t3, start_engine=True)
-
-        except AssertionError as exc:
-            err_msg = str(exc)
-        assert err_msg and any(x in err_msg for x in ("engine-session", "LOCK", "实例", "BUSY")), err_msg
+        second = spawn_host_probe(DLL_PATH, t3, check_conflict=True)
+        assert second["opened"] and not second["start"]["success"], second
+        error = second["start"]["error"]
+        diagnostics = second["diagnostics"]
+        assert error["code"] == "ENGINE_UNAVAILABLE" and error["retryable"], second
+        assert diagnostics["exit_code"] == 2, second
+        assert any("数据目录正在使用" in line for line in diagnostics["stderr_tail"]), second
+        # The original owner must still serve the same catalog.
+        first = call_host_op(dll, ptr1, "request", session_id=st1["data"]["session_id"],
+                             id="owner", command="list_scripts", params={})
+        assert first["success"] and first["data"]["items"][0]["name"] == "Script-single", first
     finally:
         dll.st_host_begin_close(ptr1)
         dll.st_host_close(ptr1)
     p2_after = spawn_host_probe(DLL_PATH, t3, start_engine=True)
     assert p2_after["opened"] and p2_after["scripts"]["items"][0]["name"] == "Script-single"
-    results["single_instance"] = {"while_engine_running_error": err_msg[:240], "after_close_opened": p2_after["opened"]}
+    results["single_instance"] = {"while_engine_running_error": error, "diagnostics": diagnostics,
+                                  "first_owner_readable": True, "after_close_opened": p2_after["opened"]}
     return results
 
 
@@ -353,15 +371,14 @@ def run_task_047(dll):
     assert call_host_op(dll, ptr, "schedule_data_migration", source_path=str(s1))["success"]
     dll.st_host_begin_close(ptr); dll.st_host_close(ptr)
     opened = spawn_host_probe(DLL_PATH, t1, start_engine=True)
-    assert opened["opened"]
-    assert opened["scripts"]["items"][0]["name"] == "Script-migrated1"
-    assert opened["targets"]["items"][0]["name"] == "Target-migrated1"
+    require_migrated_library(opened, c1, "migrated1")
     baks = list(c1.glob("data.migrated-backup-*"))
     assert len(baks) == 1
     assert tree_digest(baks[0]) == base_meta["digest"], "Backup does not match baseline!"
     assert not (c1 / ".data.pending-migration.json").exists()
     assert not (c1 / ".data.migration-recovery.json").exists()
-    res["swap_success"] = {"backup_matches_baseline": True, "active_script": opened["scripts"]["items"][0]["name"]}
+    res["swap_success"] = {"backup_matches_baseline": True, "backup": str(baks[0]),
+                           "backup_digest": base_meta["digest"], "active_script": opened["scripts"]["items"][0]["name"]}
 
     # 2. Swap fail + verified rollback via holding non-share-delete handle on stage file during rename_dir(stage -> target)
     c2 = base / "swap_fail_rollback"
@@ -622,6 +639,14 @@ dll.st_host_open(1, receive)
     return res
 
 
+def change_acl(path: Path, *options: str) -> None:
+    # The system utility emits localized bytes, independent of PYTHONUTF8.
+    result = subprocess.run(["icacls", str(path), *options], capture_output=True)
+    if result.returncode:
+        detail = (result.stderr or result.stdout).decode("oem", errors="replace").strip()
+        raise RuntimeError(f"icacls {options[0]} {path} (exit {result.returncode}): {detail}")
+
+
 def migrate_readonly(base: Path, full: bool) -> dict:
     src, dst = base / "legacy", base / "data"
     seed_full_library(dst, "previous", 17)
@@ -637,7 +662,7 @@ def migrate_readonly(base: Path, full: bool) -> dict:
     principal = "*" + sid
     try:
         # Only the disposable source is denied writes. No change to the user's data directory.
-        subprocess.run(["icacls", str(src), "/deny", principal + ":(WD,AD,WEA,WA)", "/T", "/Q"], check=True)
+        change_acl(src, "/deny", principal + ":(WD,AD,WEA,WA)", "/T", "/Q")
         try:
             with (src / "must-not-exist").open("xb"):
                 raise AssertionError("Source is writable")
@@ -666,7 +691,7 @@ def migrate_readonly(base: Path, full: bool) -> dict:
         return {"source_unchanged": True, "before": before, "after": tree_digest(src),
                 "scripts": result["scripts"], "targets": result["targets"]}
     finally:
-        subprocess.run(["icacls", str(src), "/remove:d", principal, "/T", "/Q"], check=True)
+        change_acl(src, "/remove:d", principal, "/T", "/Q")
 
 
 def run_task_048():
@@ -681,8 +706,7 @@ def run_task_048():
     seed_meta = seed_full_library(src, "acl_src", 77)
     locked_file = src / "config.json"
     user_id = f"{os.environ.get('USERDOMAIN', '')}\\{os.environ.get('USERNAME', '')}".lstrip("\\")
-    icacls_deny = subprocess.run(["icacls", str(locked_file), "/deny", f"{user_id}:(R)"], capture_output=True, text=True)
-    assert icacls_deny.returncode == 0, icacls_deny.stderr
+    change_acl(locked_file, "/deny", f"{user_id}:(R)")
     try:
         try:
             stage_copy(src, stage)
@@ -698,12 +722,11 @@ def run_task_048():
         cli_json = json.loads(cli.stdout.strip().splitlines()[-1])
         assert cli_json["ok"] is False and cli_json["code"] == "STORAGE_ERROR"
         assert not stage.exists()
-        subprocess.run(["icacls", str(locked_file), "/remove:d", user_id], check=True, capture_output=True)
-        stage_copy(src, stage)
-        assert tree_digest(stage) == seed_meta["digest"]
-        res["acl_fail_then_same_path_retry"] = {"acl_error": acl_err, "cli_error": cli_json, "retried_same_path_ok": True}
     finally:
-        subprocess.run(["icacls", str(locked_file), "/remove:d", user_id], capture_output=True)
+        change_acl(locked_file, "/remove:d", user_id)
+    stage_copy(src, stage)
+    assert tree_digest(stage) == seed_meta["digest"]
+    res["acl_fail_then_same_path_retry"] = {"acl_error": acl_err, "cli_error": cli_json, "retried_same_path_ok": True}
 
     c2 = base / "race"
     c2.mkdir()

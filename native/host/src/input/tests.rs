@@ -687,3 +687,27 @@ fn policy_fixed_clock_waits_exactly_the_sampled_interval_and_cancels_between_sli
                              |ms| elapsed.set(elapsed.get()+ms));
     assert_eq!((result,elapsed.get()),(Err("cancelled"),40));
 }
+
+#[test]
+fn standalone_mouse_edges_are_owned_and_deduplicated() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut pipeline = DispatchPipeline::new(
+        Box::new(FakeInputPort::new(Arc::clone(&events))),
+        Box::new(FakePointer { virtual_screen: VirtualScreen { x: 0, y: 0, cx: 1920, cy: 1080 }, cursor: super::model::Point { x: 10, y: 10 } }),
+        Box::new(FakeRegion { monitors: single_monitor() }),
+        Box::new(FakeClock),
+    );
+    let gate = GateTable::new();
+    let mut leases = LeaseTable::new();
+    leases.acquire("exec-1", ctx(None, false)).unwrap();
+    let lid = lease_id(&leases);
+    let mut ledger = Mutex::new(Ledger::new());
+    let down = action::parse_action(&json!({"kind":"mouse_down","button":"left"})).unwrap();
+    let up = action::parse_action(&json!({"kind":"mouse_up","button":"left"})).unwrap();
+    for a in [&down, &down] {
+        pipeline.run(&gate, &leases, &mut ledger, "exec-1", &lid, "b1", 0, a).unwrap();
+    }
+    pipeline.run(&gate, &leases, &mut ledger, "exec-1", &lid, "b2", 0, &up).unwrap();
+    assert!(pipeline.run(&gate, &leases, &mut ledger, "exec-1", &lid, "b3", 0, &up).is_err());
+    assert_eq!(*events.lock().unwrap(), vec!["button:left:true", "button:left:false"]);
+}

@@ -117,6 +117,31 @@ class ScreenApi:
             self.root.released_images.popitem(last=False)
         return ()
 
+    def save_png(self, image):
+        from ...image.png import encode_png_bgr
+        if not self.root.png_enabled:
+            raise StorageError("CAPABILITY_DENIED", "请在运行前选择新建 PNG 文件")
+        raw = self.capture.image_store.get(self.owned(image))
+        data = encode_png_bgr(raw.data, raw.width, raw.height, self.capture.image_store.png_compression_level)
+        if len(data) > 64 * 1024 * 1024:
+            fail("image", "PNG 超过 64 MiB")
+        action = str(uuid4())
+        size = 512 * 1024
+        for attempt in range(2):
+            try:
+                for offset in range(0, len(data), size):
+                    self.root.gate.checkpoint()
+                    end = min(offset + size, len(data))
+                    reply = self.root.controller.text_output("png", self.root.id, action_id=action,
+                        offset=offset, hex=data[offset:end].hex(), final_chunk=end == len(data))
+                    if reply.get("bytes_written" if end == len(data) else "received") != end:
+                        raise StorageError("STORAGE_ERROR", "PNG 提交未确认")
+                return len(data)
+            except StorageError as exc:
+                # Replay exactly the same bytes and action ID to consult the host receipt.
+                if attempt or exc.code != "INTERNAL_ERROR" or "timeout_ms" not in (exc.details or {}):
+                    raise
+
     def timing_for_ocr(self, model_id):
         self.root.timing_ocr = str(uuid4())
         return dict(operation_id=self.root.timing_ocr, job_id=None, model_id=model_id,
@@ -158,9 +183,8 @@ class ScreenApi:
         timeout = number(timeout, "timeout", minimum=0, default=30)
         if interval is not None:
             interval = number(interval, "interval", minimum=0)
-        if (not isinstance(ids, list) or not 1 <= len(ids) <= 100
-                or any(not isinstance(i, str) or not i for i in ids) or len(set(ids)) != len(ids)):
-            fail("target_ids", "需要 1 到 100 个不同的目标 ID")
+        from .targets import check_ids
+        check_ids(ids)
         start = self.root.active_time()
         if structured:
             return self._observe_wait(mode, ids, start, timeout, interval)
@@ -206,6 +230,8 @@ class ScreenApi:
                             raise Resample()
                         raw = self.target(item, frame.image_ref.image_id, structured=True)
                         rows.append(dict(raw, kind="find_target"))
+                        if mode == "any" and raw["found"]:
+                            break
                 self.root.gate.checkpoint()
                 if generation != self.root.pause_generation:
                     continue
@@ -225,9 +251,9 @@ class ScreenApi:
                               condition_met=met, status="completed" if met else "timeout")
                 if mode in ("one", "gone"):
                     return validate(dict(rows[0], sample_elapsed_ms=rows[0]["elapsed_ms"], **fields))
-                return observation(matches=[m for row in rows for m in row["matches"]],
-                                   results=rows, frame_id=frame.frame_id,
-                                   truncated=any(row["truncated"] for row in rows), **fields)
+                from .targets import batch
+                return batch(rows, ids, frame_id=frame.frame_id,
+                             geometry_revision=frame.geometry_revision, **fields)
             delay = interval if interval is not None else 1 / self.root.frequency
             self.root.wait(min(delay, timeout - elapsed) if timeout else delay)
 

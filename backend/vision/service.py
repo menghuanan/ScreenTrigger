@@ -30,6 +30,7 @@ from .cancel import CancelFlag, CancelledError, JobBoundCancelToken
 from .emitter import NullRecognitionEmitter, RecognitionEmitter
 from .nms import IOU_THRESHOLD, MAX_CANDIDATES, cap_candidates, nms
 from .ports import IdentityFrameResolver
+from .condition_evaluator import PositionScan
 from .observation import locate, provider_view, target_view
 from .registry import CAPABILITY_CONDITION_TYPES, ProviderRegistry
 from .types import (
@@ -421,6 +422,8 @@ class VisionService:
         raw = self._pixels.read(params.get("image_id"))
         frame = self._frames.resolve(self._image_ref(raw))
         value = self._evaluate_frame(command, params, token, raw, frame, started)
+        if isinstance(params.get("_scan"), PositionScan):
+            return dict(value, geometry_revision=frame.geometry_revision, space=frame.space)
         if params.get("result_version") == 2:
             return target_view(value, command, geometry_revision=frame.geometry_revision, space=frame.space)
         return value
@@ -459,7 +462,8 @@ class VisionService:
             params=cache_params,
             condition_revision=condition_revision,
         )
-        cached = self._cache.get(key)
+        scan = params.get("_scan")
+        cached = None if isinstance(scan, PositionScan) else self._cache.get(key)
         if cached is not None:
             return dict(cached, frame_id=frame.frame_id, elapsed_ms=round((time.monotonic() - started) * 1000))
         token.throw_if_cancelled()
@@ -477,7 +481,8 @@ class VisionService:
                     nodes.extend(node["children"])
         evaluation = token if needs_ocr or models is None else DeadlineCancelToken(token, deadline_ms=self._deadline_ms)
         try:
-            result = self._evaluator.evaluate(frame, snapshot, evaluation)
+            options = {"scan": scan} if isinstance(scan, PositionScan) else {}
+            result = self._evaluator.evaluate(frame, snapshot, evaluation, **options)
             evaluation.throw_if_cancelled()
         except CancelledError:
             if evaluation is not token and evaluation.timed_out():
@@ -490,7 +495,8 @@ class VisionService:
                 if match.anchor_block:
                     wire.update(locate(match.anchor_block.to_dict(), frame.space, frame.origin.x,
                                        frame.origin.y, frame.geometry_revision))
-        self._cache.put(key, normalized)
+        if not isinstance(scan, PositionScan):
+            self._cache.put(key, normalized)
         return normalized
 
     @staticmethod

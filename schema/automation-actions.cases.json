@@ -1,0 +1,41 @@
+[
+  {
+    "valid": true,
+    "action": {
+      "kind": "click",
+      "x": 1,
+      "y": 2,
+      "hold_ms": 300
+    }
+  },
+  {
+    "valid": false,
+    "action": {
+      "kind": "click",
+      "x": 1,
+      "y": 2,
+      "hold_ms": -1
+    }
+  },
+  {
+    "valid": true,
+    "action": {
+      "kind": "mouse_down",
+      "button": "left"
+    }
+  },
+  {
+    "valid": true,
+    "action": {
+      "kind": "mouse_up",
+      "button": "middle"
+    }
+  },
+  {
+    "valid": false,
+    "action": {
+      "kind": "mouse_up",
+      "button": "bad"
+    }
+  }
+]

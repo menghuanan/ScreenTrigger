@@ -31,7 +31,19 @@ public sealed partial class TextOutputPickerBox : UserControl
         set => AutomationProperties.SetAutomationId(OutputPath, value);
     }
 
-    internal string WriteMode => OutputMode.SelectedIndex == 2 ? "overwrite" : "append";
+    internal string WriteMode => OutputMode.SelectedIndex == 3 ? "png" : OutputMode.SelectedIndex == 2 ? "overwrite" : "append";
+    internal void EnablePng() => ((ComboBoxItem)OutputMode.Items[3]).Visibility = Visibility.Visible;
+    internal async Task<(bool Proceed, string? Token)> AcquireScriptTokenAsync(string key, string source)
+    {
+        bool png = LuaSyntax.Lex(source).Any(t => t.Text == "save_png");
+        bool text = ScriptAssembly.OcrUsage(source).Export;
+        if (text && (png || WriteMode == "png"))
+            throw new InvalidOperationException("一次运行只能授权一种输出，请分开保存 TXT 和 PNG。");
+        if (!png && !text && !ExplicitModeSelected && Destination(key) == null) return (true, null);
+        // Automatic detection applies only to this launch, including debug and hotkey runs.
+        var token = await AcquireTokenAsync(key, true, png ? "png" : WriteMode);
+        return token == null ? (false, null) : (true, token);
+    }
     internal bool ExplicitModeSelected => OutputMode.SelectedIndex > 0;
 
     public TextOutputPickerBox()
@@ -61,6 +73,7 @@ public sealed partial class TextOutputPickerBox : UserControl
     {
         if (OutputPath == null) return;
         var file = Destination(currentKey);
+        AutomationProperties.SetName(ClearOutputButton, file?.Mode == "png" ? "清除 PNG 保存位置" : "清除 TXT 保存位置");
         ClearOutputButton.Visibility = file == null ? Visibility.Collapsed : Visibility.Visible;
         OutputPath.Text = file?.Mode == WriteMode ? file.Path : file != null ? "请为当前写入方式重新选择文件"
             : lastOutput is { } last && last.Key == currentKey ? "上次运行选择的文件　" + last.Path : "尚未选择文件";
@@ -102,13 +115,14 @@ public sealed partial class TextOutputPickerBox : UserControl
         return file.Path;
     }
 
-    internal async Task<string?> AcquireTokenAsync(string key, bool required)
+    internal async Task<string?> AcquireTokenAsync(string key, bool required, string? mode = null)
     {
+        mode ??= WriteMode;
         var file = Destination(key);
         if (!required && file == null) return null;
-        if (file == null || file.Mode != WriteMode || Environment.TickCount64 - file.SelectedAt > 295000)
+        if (file == null || file.Mode != mode || Environment.TickCount64 - file.SelectedAt > 295000)
         {
-            if (await ChooseAsync(key) == null) return null;
+            if (await ChooseAsync(key, mode) == null) return null;
             file = Destination(key)!;
         }
         destinations.Remove(key);

@@ -64,6 +64,8 @@ Window = ct.CFUNCTYPE(ct.c_int, ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_size
 
 
 class Host:
+    session: str
+
     def __init__(self, library, folder):
         self.events = []
         self.dll = ct.CDLL(str(library.resolve()))

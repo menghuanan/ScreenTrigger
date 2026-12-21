@@ -1,4 +1,4 @@
-//! Session-scoped TXT output grants. Only a trusted picker supplies a destination path.
+//! Session-scoped TXT and PNG grants. Only a trusted picker supplies a destination path.
 use crate::ipc::{HostHandler, IpcError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -26,7 +26,7 @@ use windows::Win32::Storage::FileSystem::{
 
 type Result<T> = std::result::Result<T, IpcError>;
 fn storage(e: io::Error) -> IpcError {
-    IpcError::new("STORAGE_ERROR", &format!("文字导出失败：{e}"), false)
+    IpcError::new("STORAGE_ERROR", &format!("文件导出失败：{e}"), false)
 }
 fn conflict() -> IpcError {
     IpcError::new(
@@ -38,7 +38,7 @@ fn conflict() -> IpcError {
 fn denied() -> IpcError {
     IpcError::new(
         "CAPABILITY_DENIED",
-        "文字输出授权已失效或目标身份不符",
+        "文件输出授权已失效或目标身份不符",
         false,
     )
 }
@@ -60,11 +60,11 @@ fn identity(file: &File) -> Result<BY_HANDLE_FILE_INFORMATION> {
     Ok(info)
 }
 
-fn check_path(path: &Path) -> Result<File> {
+fn check_path(path: &Path, mode: Mode) -> Result<File> {
     if !path.is_absolute()
         || !path
             .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(if matches!(mode, Mode::Png) { "png" } else { "txt" }))
         || path
             .components()
             .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
@@ -148,6 +148,7 @@ fn file_version(f: &mut File) -> Result<Version> {
 pub enum Mode {
     Append,
     Overwrite,
+    Png,
 }
 
 struct Target {
@@ -165,6 +166,7 @@ struct Grant {
     target: Arc<Target>,
     mode: Mode,
     live: AtomicBool,
+    upload: Mutex<(String, Vec<u8>)>,
 }
 #[derive(Default)]
 struct Book {
@@ -352,7 +354,7 @@ fn append_previous(source: File, output: &mut File) -> Result<()> {
 impl Service {
     fn prepare(&self, path: &Path, mode: Mode) -> Result<Value> {
         let _io = self.io.lock().unwrap();
-        let parent = check_path(path)?;
+        let parent = check_path(path, mode)?;
         let name = path.file_name().ok_or_else(denied)?;
         let info = identity(&parent)?;
         let key = digest(
@@ -371,6 +373,7 @@ impl Service {
             settle(path, &journal)?;
         }
         let current = version(path)?;
+        if matches!(mode, Mode::Png) && current.is_some() { return Err(conflict()); }
         let mut book = self.book.lock().unwrap();
         book.prepared
             .retain(|_, item| item.expires > Instant::now());
@@ -415,9 +418,10 @@ impl Service {
                 target: item.target,
                 mode: item.mode,
                 live: AtomicBool::new(true),
+                upload: Mutex::default(),
             }),
         );
-        Ok(json!({"ok":true}))
+        Ok(json!({"ok":true,"png":matches!(item.mode, Mode::Png)}))
     }
     fn close(&self, execution: &str) {
         if let Some(grant) = self.book.lock().unwrap().grants.remove(execution) {
@@ -431,7 +435,38 @@ impl Service {
             grant.live.store(false, Ordering::Release);
         }
     }
+    fn png(&self, execution: &str, action: &str, offset: usize, hex: &str, last: bool) -> Result<Value> {
+        let grant = self.book.lock().unwrap().grants.get(execution).cloned().ok_or_else(denied)?;
+        if !matches!(grant.mode, Mode::Png) || !grant.live.load(Ordering::Acquire) {
+            return Err(denied());
+        }
+        if action.is_empty() || hex.is_empty() || hex.len() > 1048576 || hex.len() % 2 != 0
+            || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(IpcError::invalid_params("PNG 数据分块无效"));
+        }
+        let mut upload = grant.upload.lock().unwrap();
+        if offset == 0 {
+            *upload = (action.into(), Vec::new());
+        }
+        if upload.0 != action || upload.1.len() != offset || offset + hex.len()/2 > 64*1024*1024 {
+            return Err(conflict());
+        }
+        for i in (0..hex.len()).step_by(2) {
+            upload.1.push(u8::from_str_radix(&hex[i..i+2], 16).map_err(|_| conflict())?);
+        }
+        if !last { return Ok(json!({"received":upload.1.len()})); }
+        let bytes = std::mem::take(&mut upload.1);
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || !bytes.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82") {
+            return Err(IpcError::invalid_params("PNG 文件不完整"));
+        }
+        self.commit_bytes(execution, action, &bytes, true)
+    }
+
     fn commit(&self, execution: &str, action: &str, text: &str) -> Result<Value> {
+        self.commit_bytes(execution, action, text.as_bytes(), false)
+    }
+
+    fn commit_bytes(&self, execution: &str, action: &str, bytes: &[u8], png: bool) -> Result<Value> {
         let grant = self
             .book
             .lock()
@@ -446,17 +481,18 @@ impl Service {
         }
         let target = &grant.target;
         let path = &target.path;
-        if text.is_empty() {
+        if matches!(grant.mode, Mode::Png) != png { return Err(denied()); }
+        if bytes.is_empty() {
             return Ok(json!({"bytes_written":0}));
         }
-        let _parent = check_path(path)?;
+        let _parent = check_path(path, grant.mode)?;
         // A second installed or portable process uses the same lock in the chosen directory.
         let _lock = exclusive(path, &target.key)?;
         let journal = self.receipts.join(&target.key);
         fs::create_dir_all(&journal).map_err(storage)?;
         settle(path, &journal)?;
         let id = digest(format!("{}\0{}\0{}", self.session, execution, action).as_bytes());
-        let content = digest(text.as_bytes());
+        let content = digest(bytes);
         let saved = journal.join(format!("{id}.json"));
         if journal.join(format!("{id}.unknown")).exists() {
             return Err(conflict());
@@ -471,6 +507,7 @@ impl Service {
             }
             return Ok(json!({"bytes_written":previous.bytes}));
         }
+        if png && expected.is_some() { return Err(conflict()); }
         let previous = source(path)?;
         if *expected != version(path)? {
             return Err(conflict());
@@ -486,7 +523,7 @@ impl Service {
                 append_previous(previous.try_clone().map_err(storage)?, &mut stage)?;
             }
         }
-        stage.write_all(text.as_bytes()).map_err(storage)?;
+        stage.write_all(bytes).map_err(storage)?;
         stage.sync_all().map_err(storage)?;
         let after = file_version(&mut stage)?;
         let record = Receipt {
@@ -495,7 +532,7 @@ impl Service {
             stage: stage_name,
             before: expected.clone(),
             after,
-            bytes: text.len() as u64,
+            bytes: bytes.len() as u64,
         };
         let pending = journal.join("pending.json");
         persisted(&pending, &record)?;
@@ -570,6 +607,52 @@ mod tests {
             self.service.revoke_all();
             fs::remove_dir_all(&self.root).unwrap();
         }
+    }
+
+    #[test]
+    fn png_new_only_replay_and_closure() {
+        let mut f = Fixture::new();
+        f.path.set_extension("png");
+        f.grant("exec", Mode::Png);
+        let s = &f.service;
+        assert!(s.commit("exec", "a", "txt").is_err());
+        for _ in 0..2 {
+            s.png("exec","a",0,"89504e470d0a1a0a",false).unwrap();
+            s.png("exec","a",8,"0000000049454e44ae426082",true).unwrap();
+        }
+        let prior = fs::read(&f.path).unwrap();
+        assert!(s.prepare(&f.path, Mode::Png).is_err());
+        assert!(s.png("exec","b",0,"89504e470d0a1a0a0000000049454e44ae426082",true).is_err());
+        s.close("exec");
+        assert!(s.png("exec","a",0,"89504e47",false).is_err());
+        assert_eq!(fs::read(&f.path).unwrap(), prior);
+    }
+
+    #[test]
+    fn png_expiry_interrupted_upload_conflict_and_storage_failure() {
+        let mut f = Fixture::new();
+        f.path.set_extension("png");
+        let s = &f.service;
+        let pending = s.prepare(&f.path, Mode::Png).unwrap();
+        let token = pending["output_token"].as_str().unwrap();
+        s.book.lock().unwrap().prepared.get_mut(token).unwrap().expires = Instant::now();
+        assert_eq!(s.bind("expired", token).unwrap_err().code, "CAPABILITY_DENIED");
+        f.grant("a", Mode::Png);
+        s.png("a", "save", 0, "89504e470d0a1a0a", false).unwrap();
+        s.close("a");
+        assert!(s.png("a", "save", 8, "0000000049454e44ae426082", true).is_err());
+        assert!(!f.path.exists());
+
+        f.grant("b", Mode::Png);
+        // A regular file in place of the journal directory forces a real I/O error.
+        fs::write(&s.receipts, b"blocked").unwrap();
+        let bytes = "89504e470d0a1a0a0000000049454e44ae426082";
+        assert_eq!(s.png("b", "save", 0, bytes, true).unwrap_err().code, "STORAGE_ERROR");
+        assert!(!f.path.exists());
+        fs::remove_file(&s.receipts).unwrap();
+        fs::write(&f.path, b"external").unwrap();
+        assert_eq!(s.png("b", "save", 0, bytes, true).unwrap_err().code, "CONFLICT");
+        assert_eq!(fs::read(&f.path).unwrap(), b"external");
     }
 
     #[test]
@@ -706,6 +789,7 @@ pub struct Handler(pub Arc<Service>);
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 enum Operation {
+    Png { execution_id: String, action_id: String, offset: usize, hex: String, final_chunk: bool },
     Bind {
         execution_id: String,
         output_token: String,
@@ -728,6 +812,8 @@ impl HostHandler for Handler {
                 execution_id,
                 output_token,
             } => self.0.bind(&execution_id, &output_token),
+            Operation::Png { execution_id, action_id, offset, hex, final_chunk } =>
+                self.0.png(&execution_id, &action_id, offset, &hex, final_chunk),
             Operation::Commit {
                 execution_id,
                 action_id,

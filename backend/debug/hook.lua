@@ -34,11 +34,42 @@ function(source, check, wanted, paused, sentinel, count)
                 seen[value] = "table-" .. refs
                 item.reference_id = seen[value]
                 item.value = {}
-                for key, child in next, value do
-                    if budget <= 0 or depth >= 5 or bytes <= 0 then item.truncated=true; break end
+                local function append(key, child)
+                    if budget <= 0 or depth >= 5 or bytes <= 0 then item.truncated=true; return false end
                     local kt = type(key)
                     local label = (kt == "string" and key) or ((kt == "number" or kt == "boolean") and tostring(key)) or ("<"..kt..">")
                     table.insert(item.value, entry(label, child, depth+1))
+                    return true
+                end
+                -- Lua's hash order must not decide whether a large page hides its total.
+                -- Visit only raw keys, with the same depth, entry and byte limits.
+                local copied = {}
+                local function prefer(keys)
+                    for _, key in ipairs(keys) do
+                        local child = rawget(value, key)
+                        if child ~= nil then
+                            if not append(key, child) then return end
+                            copied[key] = true
+                        end
+                    end
+                end
+                if rawget(value, "version") == 2 and type(rawget(value, "kind")) == "string" then
+                    prefer({"version","kind","status","target_id","found","count","truncated","frame_id",
+                            "geometry_revision","elapsed_ms","condition_met","attempts","next_page",
+                            "results","data","matches"})
+                elseif name == "matches" or name == "results" or name == "evidence" then
+                    for i=1,rawlen(value) do
+                        local child = rawget(value,i)
+                        if child == nil or not append(i,child) then break end
+                        copied[i] = true
+                    end
+                elseif name == "data" then
+                    prefer({"complete","total","reason","offset","algorithm","multi_orb","selected_index","selected_id"})
+                elseif type(rawget(value,"bbox")) == "table" then
+                    prefer({"target_id","bbox","confidence","evidence"})
+                end
+                for key, child in next, value do
+                    if item.truncated or (not copied[key] and not append(key, child)) then break end
                 end
             elseif kind == "string" then
                 local content, shortened = text(value, bytes)

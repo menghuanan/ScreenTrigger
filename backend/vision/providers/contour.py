@@ -60,8 +60,10 @@ class ContourProvider(BaseAlgorithmProvider):
     def __init__(self, pixels: Any) -> None:
         super().__init__(_MANIFEST, pixels)
 
+    supports_candidate_limit = True
+
     def recognize(self, frame: Any, params: Dict[str, Any], cancel: Any,
-                  roi: Any = None) -> Any:
+                  roi: Any = None, *, candidate_limit=None) -> Any:
         cancel.throw_if_cancelled()
         cv2 = require_cv2()
         np = require_numpy()
@@ -111,6 +113,8 @@ class ContourProvider(BaseAlgorithmProvider):
             if score < threshold:
                 continue
             x, y, w, h = cv2.boundingRect(contour)
+            if candidate_limit is not None and len(candidates) >= candidate_limit:
+                raise RecognitionError("RECOGNITION_FAILED", "超过全量候选预算")
             candidates.append(
                 make_candidate(int(x) + off_x, int(y) + off_y, int(w), int(h), score,
                                space=frame.space)

@@ -92,6 +92,13 @@ class _LeafContext:
         self.executed: set = set()
 
 
+@dataclass
+class PositionScan:
+    multiple: bool
+    algorithm: str = ""
+    reason: str = ""
+
+
 class ConditionTreeEvaluator:
     """``ConditionEvaluator`` 端口实现（逐帧条件树求值）。"""
 
@@ -112,7 +119,7 @@ class ConditionTreeEvaluator:
 
     # -- 端口入口 ------------------------------------------------------------
 
-    def evaluate(self, frame: Any, snapshot: Any, cancel: Any) -> RecognitionResult:
+    def evaluate(self, frame: Any, snapshot: Any, cancel: Any, *, scan: Optional[PositionScan] = None) -> RecognitionResult:
         """对 ``frame`` 求值 ``snapshot``（``TargetSnapshot`` 或 draft dict）的条件树。"""
         start = self._monotonic()
         spec, ids = self._build_spec(snapshot)
@@ -122,10 +129,20 @@ class ConditionTreeEvaluator:
 
             anchor_leaf = spec.anchor
             anchor_candidates = self._run_leaf_candidates(
-                anchor_leaf, frame, template_image_id, cancel, roi=None
+                anchor_leaf, frame, template_image_id, cancel, roi=None,
+                scan=scan
             )
+            if scan is not None:
+                from .providers.template import MAX_INTERNAL_PEAKS
+                scan.algorithm = anchor_leaf.type
+                if len(anchor_candidates) > 1024:
+                    raise RecognitionError("RECOGNITION_FAILED", "全量查询超过 1024 个候选预算")
+                if anchor_leaf.type == "feature_match" and not scan.multiple:
+                    scan.reason = "single_instance"
+                if anchor_leaf.type == "template" and len(anchor_candidates) >= MAX_INTERNAL_PEAKS:
+                    scan.reason = "template_peak_limit"
             deduped = nms(list(anchor_candidates), IOU_THRESHOLD)
-            kept, truncated = cap_candidates(deduped, MAX_CANDIDATES)
+            kept, truncated = cap_candidates(deduped, 1024 if scan else MAX_CANDIDATES)
 
             matches: List[Match] = []
             for candidate in kept:
@@ -279,8 +296,8 @@ class ConditionTreeEvaluator:
 
     def _run_leaf_candidates(self, leaf: LeafSpec, frame: Any,
                              template_image_id: Optional[str], cancel: Any,
-                             roi: Any) -> Tuple[Any, ...]:
-        provider_result = self._invoke_provider(leaf, frame, template_image_id, cancel, roi)
+                             roi: Any, *, scan=None) -> Tuple[Any, ...]:
+        provider_result = self._invoke_provider(leaf, frame, template_image_id, cancel, roi, scan=scan)
         if leaf.type == "ocr":
             candidates = []
             for block in provider_result.text_blocks:
@@ -315,7 +332,7 @@ class ConditionTreeEvaluator:
         return (matched, None, None)
 
     def _invoke_provider(self, leaf: LeafSpec, frame: Any, template_image_id: Optional[str],
-                         cancel: Any, roi: Any) -> Any:
+                         cancel: Any, roi: Any, *, scan=None) -> Any:
         provider = self._registry.require_provider(leaf.type)
         params = dict(leaf.params or {})
         if leaf.type in ("template", "contour", "feature_match"):
@@ -324,13 +341,18 @@ class ConditionTreeEvaluator:
                     "DATA_CORRUPT", "目标模板图像缺失或不可用", field="image.path"
                 )
             params["template_image_id"] = template_image_id
+        options = {}
+        if scan and leaf.type == "feature_match" and scan.multiple:
+            options["multiple"] = True
+        if scan and leaf.type in ("color", "contour") and getattr(provider, "supports_candidate_limit", False):
+            options["candidate_limit"] = 1024
         manifest = self._registry.manifest_for(provider)
         deadline = cancel if leaf.type == "ocr" else DeadlineCancelToken(cancel)
         try:
             if manifest is not None and not manifest.thread_safe:
                 with self._registry.serial_lock(provider):
-                    return provider.recognize(frame, params, deadline, roi=roi)
-            return provider.recognize(frame, params, deadline, roi=roi)
+                    return provider.recognize(frame, params, deadline, roi=roi, **options)
+            return provider.recognize(frame, params, deadline, roi=roi, **options)
         except CancelledError:
             if deadline is not cancel and deadline.timed_out():
                 raise RecognitionError("RECOGNITION_TIMEOUT", "条件推理超过 5 秒", retryable=True)

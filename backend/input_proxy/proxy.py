@@ -87,7 +87,7 @@ class InputProxy:
         duration = action.get("duration_ms", 0)
         if action.get("kind") == "text":
             duration = action.get("interval_ms", 0) * len(action.get("text", ""))
-        elif action.get("kind") == "click_anchor" and isinstance(action.get("hold_ms"), int):
+        elif action.get("kind") in ("click", "click_anchor") and isinstance(action.get("hold_ms"), int):
             clicks = action.get("clicks", 1)
             duration = action["hold_ms"] * clicks if type(clicks) is int else 0
         elif action.get("kind") == "recorded_keys":

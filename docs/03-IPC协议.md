@@ -279,3 +279,9 @@ Windows 鼠标来源是可见录制时段内的鼠标事件。键盘来源 `focu
 hello 请求可传 result_version=2，支持的引擎在 data 回显同值。缺失时客户端提示升级，旧请求、七类能力及 IPC 主版本保持原样。六条识别作业命令可加 result_version=2，完成事件和查询按同一 job_id 返回相同结构化 result。错误、取消沿用原通道，客户端投影 status=error 或 cancelled。宿主按会话、请求、作业关联，透传业务错误和字段，不根据命中触发输入。监控 recognition_stats 可带 result_v2，旧 target_detected.result 和注入参数不变。调试局部变量按原快照预算展示。
 
 TASK-089 至 092 只增加 [Lua 入口](04-Lua脚本API.md)及 v2 data 统计字段。沿用执行返回值和调试变量通道，无新增 IPC 命令、帧像素或图像句柄。旧引擎不提供新函数，旧脚本签名不变。
+
+## 第三阶段多目标与动作属性
+
+输入 click 新增可选 hold_ms，默认 0，范围与 click_anchor 相同。mouse_down 和 mouse_up 只传 button，仅前台。pick_text_output 的 mode 增加 png，仅新建。text_output.bind 回传 png 布尔值。png 分块请求携带 execution_id、action_id、offset（字节）、hex（至多 512 KiB 原字节）、final_chunk。宿主按序组装至多 64 MiB，最后一块提交并返回 bytes_written。令牌按执行隔离，TXT 与 PNG 不混用。
+
+调试仍通过 get_variables 读取已暂停快照，先保留识别结果摘要、完整性与数量，再按序保留可容纳的明细。快照截断不改变业务结果的 truncated 字段。分页令牌仅在产生结果的脚本 VM 内消费。

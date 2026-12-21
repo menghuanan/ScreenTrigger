@@ -252,6 +252,7 @@ impl CheckedAction<'_> {
             if !self.gate.is_open(self.execution) {
                 return Err(IpcError::invalid_state("输入闸门已关闭"));
             }
+            self.geometry()?;
             std::thread::sleep(left.min(Duration::from_millis(MOVE_SLICE_MS.into())));
         }
         Ok(())
@@ -346,6 +347,7 @@ impl CheckedAction<'_> {
 
     fn click(&self, dest: Point, button: MouseButton, clicks: u32, hold_ms: u32, ledger: &std::sync::Mutex<Ledger>) -> Result<(), IpcError> {
         self.button_free(button, &ledger.lock().unwrap_or_else(|e| e.into_inner()))?;
+        self.path(dest, dest)?;
         let [dx, dy] = self.policy.offset;
         let overflow = || IpcError::region_limit_violation("偏移坐标溢出");
         let dest = Point { x: dest.x.checked_add(dx).ok_or_else(overflow)?, y: dest.y.checked_add(dy).ok_or_else(overflow)? };
@@ -486,7 +488,18 @@ impl CheckedAction<'_> {
                 y,
                 button,
                 clicks,
-            } => self.click(Point { x: *x, y: *y }, *button, *clicks, 0, ledger),
+                hold_ms,
+            } => self.click(Point { x: *x, y: *y }, *button, *clicks, *hold_ms, ledger),
+            InputAction::MouseEdge { button, down } => {
+                if *down {
+                    self.button_down(*button, ledger)
+                } else {
+                    if !ledger.lock().unwrap_or_else(|e| e.into_inner()).held_buttons(self.execution).contains(button) {
+                        return Err(IpcError::input_failed("当前执行未持有该鼠标按钮"));
+                    }
+                    self.button_up(*button, ledger)
+                }
+            }
             InputAction::Drag {
                 from,
                 to,

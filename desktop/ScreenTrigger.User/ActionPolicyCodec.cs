@@ -103,12 +103,13 @@ internal static class ActionPolicyCodec
     {
         supportsCurve = apiName is "click" or "click_at" or "click_anchor" or "click_target"
             or "click_target_v2" or "click_text_v2" or "move_to" or "move_to_target" or "move_to_target_v2"
-            or "drag" or "drag_anchor";
+            or "drag" or "drag_anchor" or "drag_targets_v2";
         supportsOffset = apiName is "click" or "click_at" or "click_anchor" or "click_target"
             or "click_target_v2" or "click_text_v2";
         return apiName is "click" or "click_at" or "click_anchor" or "click_target"
             or "click_target_v2" or "click_text_v2"
             or "move_to" or "move_to_target" or "move_to_target_v2" or "drag" or "drag_anchor"
+            or "drag_targets_v2" or "mouse_down" or "mouse_up"
             or "scroll" or "scroll_anchor" or "press_key" or "key_down" or "key_up"
             or "hotkey" or "type_text" or "recorded_keys";
     }

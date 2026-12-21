@@ -91,6 +91,26 @@ class AnchorAndMatchTest(unittest.TestCase):
                 self.assertEqual(result.matches[0].evidence[0].confidence, .96)
                 self.assertEqual(result.matches[0].anchor_block, blocks[1])
 
+    def test_position_scan_nms_then_all_conditions(self):
+        from backend.vision.condition_evaluator import PositionScan
+        from backend.vision.providers.base import make_candidate
+        from unittest.mock import patch
+        tree = _draft(_leaf("a1", "color", _COLOR), "a1")
+        for count in (0, 1, 100, 101):
+            boxes = [make_candidate(x*5, 1, 4, 4, .95) for x in range(count)]
+            provider = provider_returning("color", candidates=boxes+boxes[:1])
+            ev = _evaluator({"builtin.color": provider})
+            args = make_frame(width=600), tree, _NullCancel()
+            self.assertEqual(len(ev.evaluate(*args).matches), min(count, 100))
+            self.assertEqual(len(ev.evaluate(*args, scan=PositionScan(False)).matches), count)
+            if count == 101:
+                def condition(spec, candidate, *_):
+                    return candidate.bbox.x >= 15, ()
+                with patch.object(ev, "_evaluate_candidate", side_effect=condition):
+                    actual = ev.evaluate(*args, scan=PositionScan(False))
+                self.assertEqual(len(actual.matches), 98)
+                self.assertFalse(actual.truncated)
+
     def test_single_anchor_leaf_multi_object_not_merged(self):
         from backend.vision.providers.base import make_candidate
         color = provider_returning("color", candidates=(

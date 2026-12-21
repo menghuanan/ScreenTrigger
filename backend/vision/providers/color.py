@@ -27,6 +27,7 @@ from ._algo import (
     require_numpy,
     run_leaf_validator,
 )
+from ..types import RecognitionError
 from .base import make_candidate
 
 #: 缺省容差（02）。
@@ -51,8 +52,10 @@ class ColorProvider(BaseAlgorithmProvider):
     def __init__(self, pixels: Any) -> None:
         super().__init__(_MANIFEST, pixels)
 
+    supports_candidate_limit = True
+
     def recognize(self, frame: Any, params: Dict[str, Any], cancel: Any,
-                  roi: Any = None) -> Any:
+                  roi: Any = None, *, candidate_limit=None) -> Any:
         cancel.throw_if_cancelled()
         cv2 = require_cv2()
         np = require_numpy()
@@ -92,6 +95,8 @@ class ColorProvider(BaseAlgorithmProvider):
                 continue
             denominator = width * height
             confidence = (area / float(denominator)) if denominator > 0 else 0.0
+            if candidate_limit is not None and len(candidates) >= candidate_limit:
+                raise RecognitionError("RECOGNITION_FAILED", "超过全量候选预算")
             candidates.append(
                 make_candidate(left + off_x, top + off_y, width, height,
                                clamp01(confidence), space=frame.space)

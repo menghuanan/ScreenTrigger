@@ -110,6 +110,14 @@ public sealed partial class AssemblyView : UserControl
         foreach (var kind in new[] { FlowKind.WaitColor, FlowKind.WaitChange, FlowKind.WaitStable, FlowKind.Progress })
             AddFlowButton(SamplingOptions.Title(kind), () => ConfigureSampling(kind));
 
+        AddHeader("多目标与相对定位");
+        foreach (var (op, name) in AutomationOptions.Titles)
+        {
+            if (op == "pointer") AddHeader("键鼠与动作属性");
+            AddFlowButton(name, () => ConfigureAutomation(op), "Automation_" + op);
+        }
+
+        AddFlowButton("选中步骤的前置间隔", ConfigureDelay);
         foreach (var group in ScriptAssembly.Actions.GroupBy(a => a.Category))
         {
             AddHeader(group.Key);
@@ -198,6 +206,7 @@ public sealed partial class AssemblyView : UserControl
             string indent = new('　', Math.Min(myDepth, 5));
             string title = indent + prefixGlyph + s.Title + (collapsed ? $"（已折叠 {hiddenCount} 步）" : "");
             string sum = s.Summary(id => targets.FirstOrDefault(t => t.Id == id)?.Label);
+            if (s.Before is { } delay) sum = (delay.IsAllInherit ? "继承前置间隔" : delay.SummaryTag) + " · " + sum;
             string lineTag = i < LineMap.Count
                 ? (LineMap[i].StartLine == LineMap[i].EndLine ? $"行 {LineMap[i].StartLine}" : $"行 {LineMap[i].StartLine}-{LineMap[i].EndLine}")
                 : "";

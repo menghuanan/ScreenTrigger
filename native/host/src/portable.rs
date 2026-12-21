@@ -866,10 +866,8 @@ pub fn schedule_data_migration(active_data_dir: &Path, source_path: Option<&str>
             return Ok(json!({ "scheduled": false, "pending_source": Value::Null }));
         }
         let _mig_lock = acquire_migration_lock(&parent, &tag)?;
-        if pending_path.try_exists().map_err(|e| PortableError::storage(e.to_string()))? {
-            regular(&pending_path).map_err(PortableError::storage)?;
-            fs::remove_file(&pending_path).map_err(|e| PortableError::storage(format!("无法取消待迁移计划：{e}")))?;
-        }
+        remove_control_file_checked(&mut |p| fs::remove_file(p).map_err(|e| e.to_string()), &pending_path, "待迁移计划")
+            .map_err(|e| PortableError::storage(format!("无法取消待迁移计划：{e}")))?;
         return Ok(json!({ "scheduled": false, "pending_source": Value::Null }));
     };
 
@@ -1012,16 +1010,24 @@ impl StageSwapOps for RealStageSwapOps {
     }
 }
 
+// Deletion can succeed even with the read-only bit set. Treat it as an explicit protection.
+fn can_remove_control_file(path: &Path, label: &str) -> Result<bool, String> {
+    if !path.try_exists().map_err(|e| format!("无法检查{label}状态（{}）：{e}", path.display()))? {
+        return Ok(false);
+    }
+    let meta = regular(path).map_err(|e| format!("{label}路径异常（{}）：{e}", path.display()))?;
+    if !meta.is_file() || meta.permissions().readonly() {
+        return Err(format!("无法移除{label}（{}）：只读或非常规文件", path.display()));
+    }
+    Ok(true)
+}
+
 fn remove_control_file_checked(
     remove: &mut dyn FnMut(&Path) -> Result<(), String>,
     path: &Path,
     label: &str,
 ) -> Result<(), String> {
-    if path
-        .try_exists()
-        .map_err(|e| format!("无法检查{label}状态（{}）：{e}", path.display()))?
-    {
-        regular(path).map_err(|e| format!("{label}路径异常（{}）：{e}", path.display()))?;
+    if can_remove_control_file(path, label)? {
         remove(path).map_err(|e| format!("无法移除{label}（{}）：{e}", path.display()))?;
         if path
             .try_exists()
@@ -1174,8 +1180,10 @@ fn apply_pending_migration_with(
         writable(&parent)?;
         ensure_target_unlocked(target_data_dir)?;
 
-        let stage_wrapper = parent.join(format!(".{tag}.migration-stage-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&stage_wrapper).map_err(|e| format!("无法创建暂存目录：{e}"))?;
+        // Keep headroom for scripts/<uuid>/<sha256>.lua in the Python copy worker.
+        // The wrapper stays on the target volume and must be exclusively ours to clean up.
+        let stage_wrapper = parent.join(format!(".{tag}.stage-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir(&stage_wrapper).map_err(|e| format!("无法创建暂存目录：{e}"))?;
         let stage_data = stage_wrapper.join("data");
         match ops.stage_copy(&candidate, &stage_data, target_data_dir, portable, weights_dir) {
             Ok(verified) => {
@@ -1683,6 +1691,9 @@ pub fn confirm_migration_recovery(target_data_dir: &Path, restore_backup: bool) 
     let validated_backup = validate_recovery_binding(&rec, target_data_dir, &parent, &tag, &pending_path)?;
     validate_recovery_consistency(&rec, validated_backup.as_deref(), &recovery_path, target_data_dir)?;
 
+    // Preflight before moving any directories. The actual removal checks again.
+    can_remove_control_file(&pending_path, "待迁移计划").map_err(PortableError::storage)?;
+    can_remove_control_file(&recovery_path, "恢复保护文件").map_err(PortableError::storage)?;
     let mut verified_swap_notice = None;
     if rec.state == "swap_verified" {
         let post = rec.post_swap_inventory.as_ref().ok_or_else(|| {
@@ -1998,7 +2009,7 @@ mod tests {
         let ops_ok_rb = HookedSwapOps {
             handler: |from: &Path, to: &Path| {
                 if from.file_name().and_then(|s| s.to_str()) == Some("data")
-                    && from.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()).is_some_and(|s| s.contains("migration-stage"))
+                    && from.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()).is_some_and(|s| s.contains(".stage-"))
                 {
                     return Err("模拟替换冲突".into());
                 }
@@ -2017,7 +2028,7 @@ mod tests {
         let ops_bad_rb_verify = HookedSwapOps {
             handler: |from: &Path, to: &Path| {
                 if from.file_name().and_then(|s| s.to_str()) == Some("data")
-                    && from.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()).is_some_and(|s| s.contains("migration-stage"))
+                    && from.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()).is_some_and(|s| s.contains(".stage-"))
                 {
                     return Err("模拟替换失败".into());
                 }
@@ -2492,6 +2503,17 @@ mod tests {
             let mut rw = fs::metadata(&pending_path).unwrap().permissions();
             rw.set_readonly(false);
             fs::set_permissions(&pending_path, rw).unwrap();
+
+            // A protected journal must not leave a half-cleared pair either.
+            let original = fs::metadata(&recovery_path).unwrap().permissions();
+            let mut protected = original.clone();
+            protected.set_readonly(true);
+            fs::set_permissions(&recovery_path, protected).unwrap();
+            let result = confirm_migration_recovery(&active, false);
+            fs::set_permissions(&recovery_path, original).unwrap();
+            assert!(result.unwrap_err().message.contains("恢复保护文件"));
+            assert!(pending_path.is_file());
+            assert!(recovery_path.is_file());
         }
 
         let retried = confirm_migration_recovery(&active, false).unwrap();
@@ -2546,7 +2568,7 @@ mod tests {
                     PathMode::RollbackSucceeded => {
                         if from != self.active
                             && from.file_name().and_then(|s| s.to_str()) == Some("data")
-                            && from.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()).is_some_and(|s| s.contains("migration-stage"))
+                            && from.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()).is_some_and(|s| s.contains(".stage-"))
                         {
                             return Err("模拟切入失败".into());
                         }

@@ -40,6 +40,12 @@ internal static class TextOutputPicker
         var dialog = new OpenFileName { Owner = owner, Title = mode == "overwrite" ? "选择覆盖写入的 TXT" : "选择追加写入的 TXT",
             Flags = noChangeDir | pathMustExist | noTestFileCreate | explorer | dontAddToRecent |
                     (mode == "overwrite" ? overwritePrompt : 0) };
+        if (mode == "png")
+        {
+            dialog.Title = "新建 PNG 截图（同名拒绝）";
+            dialog.DefaultExtension = "png";
+            dialog.Filter = "PNG 图片 (*.png)\0*.png\0\0";
+        }
         dialog.File = Marshal.AllocHGlobal(dialog.MaxFile * sizeof(char));
         try
         {
@@ -53,13 +59,13 @@ internal static class TextOutputPicker
             if (!GetSaveFileNameW(dialog))
             {
                 int code = CommDlgExtendedError();
-                if (code != 0) throw new InvalidOperationException($"无法选择文本文件（0x{code:X}）。");
+                if (code != 0) throw new InvalidOperationException($"无法选择输出文件（0x{code:X}）。");
                 return null;
             }
             token.ThrowIfCancellationRequested();
             string path = Marshal.PtrToStringUni(dialog.File)!;
-            if (!string.Equals(Path.GetExtension(path), ".txt", StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("请选择扩展名为 .txt 的文件。");
+            if (!string.Equals(Path.GetExtension(path), "." + dialog.DefaultExtension, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException($"请选择扩展名为 .{dialog.DefaultExtension} 的文件。");
             return path;
         }
         finally { Marshal.FreeHGlobal(dialog.File); }

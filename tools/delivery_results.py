@@ -4,6 +4,34 @@ import re
 from run_acceptance import digest, load
 
 
+TARGET_CARDS = tuple(f"{n:03}" for n in range(93, 102))
+ACTION_CARDS = tuple(f"{n:03}" for n in range(102, 111))
+SUITES = {"targets": TARGET_CARDS, "actions": ACTION_CARDS}
+SUITE_NAMES = {"targets": "多目标与相对定位", "actions": "键鼠与动作属性"}
+
+
+SUITE_TITLES = {
+    "targets": {"engine": "同帧查询、分页、条件、截图与 ORB 标定及留出集", "native": "识别结果和文件输出",
+                "assembly": "多目标与相对定位装配契约", "input": "专窗同帧目标、分页、相对点击与 PNG 保存",
+                "automation-ui": "多目标、相对定位与截图共十个表单保存重开"},
+    "actions": {"engine": "输入代理、坐标、拖拽和动作属性", "native": "键鼠派发、持有、路径与停止",
+                "assembly": "键鼠与动作属性装配契约", "input": "专窗按键、点击、拖拽、焦点与停止",
+                "automation-ui": "指针、相对移动与连续按键保存重开"},
+}
+
+
+def suite_for(cards):
+    matched = [name for name, group in SUITES.items() if set(cards).intersection(group)]
+    # Combined historical reports keep their original evidence rules.
+    return matched[0] if len(matched) == 1 else None
+
+
+def suite_title(items, name, default):
+    if name == "migration" and "migration-046" in items:
+        return "046 双宿主竞争、解锁重开与会话锁"
+    return SUITE_TITLES.get(suite_for(items) or "", {}).get(name, default)
+
+
 CARD_GROUPS = {
     **{c: "012 022 024" for c in ("046", "047", "048")},
     "049": "018 020 025", "050": "013 025", "051": "005 008 025", "052": "013 025",
@@ -13,6 +41,9 @@ CARD_GROUPS = {
     **{f"{n:03}": "027" for n in (65, 66, 67)},
     **{f"{n:03}": "027" for n in range(68, 78)},
     **{f"{n:03}": "027" for n in range(84, 89)},
+    **{f"{n:03}": "028" for n in range(93, 101)},
+    "098": "028 029", "101": "030",
+    **{f"{n:03}": "029" for n in range(102, 111)},
     "078": "029",
     "079": "028",
     "080": "028 029",
@@ -33,6 +64,7 @@ EXPECTED = {
     "migration": "所选迁移场景保持目标互斥、恢复可核实或源库不变",
     "input": "专窗接收正确，停止后无新增输入，崩溃释放持键",
     "recording": "窗口、区域、显示器三种录制均能结束、取消并返回原桌面",
+    "automation-ui": "相对识别、截图、指针、移动与连续按键步骤保存重开一致",
     "sampling-ui": "四项采样步骤可保存重开，取消不改稿，运行副本返回预期状态、稳定时长和百分比",
     "variables-ui": "五类变量步骤和遍历可保存重开，取消不改稿，保存源码在 Lua VM 返回预期值",
     "assembly-ui": "策略增改删后原源码保留，单次识别和字段比较可保存重开",
@@ -65,7 +97,11 @@ def links(items, name, groups):
         if name in groups.get(c, ())
         and (
             c in items
+            or (name == "migration" and "migration-" + c in items)
             or (name in items and (int(c) < 58 or (68 <= int(c) <= 83 and name in ("flow-ui", "stage2-window", "engine", "assembly"))))
+            or ("actions-retest" in items and (
+                (name == "native" and c == "058") or (name == "assembly" and c == "105") or
+                (name == "input" and c in ("093", "094", "095", "097", "098", "099", "102", "103", "104", "105", "106", "107", "108", "109", "110"))))
             or ("variables-retest" in items and (
                 (name == "variables-ui" and 84 <= int(c) <= 88) or
                 (name == "engine" and c in ("086", "087"))))
@@ -259,6 +295,7 @@ def observations(folder, name, cards, ui, modes):
             media = read("media.json")
             summary = f"校验 {media['files']} 个文件，{summary}，更新反馈为“{data['update_result']}”"
         return summary, None
+    suite = suite_for(cards)
     if name in ui:
         data = read("window/ui_remediation_receipt.json")
         if data["scenario"] != name:
@@ -269,6 +306,17 @@ def observations(folder, name, cards, ui, modes):
             raise ValueError("界面结果缺少终态")
         details = [str(x["detail"]) for x in data.get("steps", [])]
         missing = data.get("unobserved") or []
+        if name == "automation-ui":
+            record = data.get("checks", {}).get("automation", {})
+            if suite:
+                forms = (["batch", "priority", "positions", "page", "relative", "targetClick",
+                          "capture", "ocr", "png", "release"] if suite == "targets" else ["pointer", "move", "sequence"])
+                if suite == "targets" and record.get("forms") == ["relative", "capture"]:
+                    return "旧版回执仅包含相对识别和区域截图，其他表单待复验", "PARTIAL"
+                if record.get("suite") != suite or record.get("forms") != forms:
+                    return "装配台场景与本组清单不匹配", "FAILED"
+            if data.get("checks", {}).get("automation", {}).get("sha256") != digest(folder / "window/automation.lua"):
+                return "装配台保存稿哈希不一致", "FAILED"
         if name == "sampling-ui":
             run = read("window/sampling-run.json")
             source_hash = digest(folder / "window/sampling.lua")
@@ -353,6 +401,10 @@ def observations(folder, name, cards, ui, modes):
         bad = [r for r in rows if r["status"] != "PASS"]
         if bad:
             return f"{len(bad)}/{len(rows)} 项异常。{bad[0]['name']} {bad[0].get('error', '')[:300]}", "FAILED"
+        if name == "assembly" and suite:
+            case = "093-101/targets" if suite == "targets" else "102-110/actions"
+            if [row["name"] for row in rows] != [case]:
+                return "装配契约与本组清单不匹配", "FAILED"
         if name == "assembly" and set(cards).intersection(f"{n:03}" for n in range(84, 89)):
             run = read("assembly/variable-run.json")
             if run.get("sha256") != digest(folder / "assembly/variables.lua"):
@@ -376,6 +428,21 @@ def observations(folder, name, cards, ui, modes):
             if not passed:
                 raise ValueError("没有运行 Rust 用例")
             return f"{passed} 项通过，{ignored} 项忽略", "PARTIAL" if ignored else None
+        calibration = ""
+        if name == "engine" and "096" in cards:
+            metrics = read("orb-instances/instances.json")
+            if len(metrics["rows"]) != 24 or not metrics["calibration_only"]:
+                return "缺少 ORB 多实例标定结果", "PARTIAL"
+            calibration = (f"。ORB 多实例标定精确率 {metrics['precision']:.1%}，召回率 {metrics['recall']:.1%}，"
+                           f"p95 {metrics['p95_ms']:.1f} ms，门槛待冻结")
+            if "holdout" in metrics:
+                held = metrics["holdout"]
+                if held.get("frames") != 400:
+                    return "原 ORB 留出集未测，缺少 " + held.get("missing", "完整记录"), "PARTIAL"
+                single = held["single"]
+                calibration += (f"。400 帧留出集单例精确率 {single['precision']:.1%}、召回率 {single['recall']:.1%}，"
+                                f"多实例精确率 {held['precision']:.1%}、召回率 {held['recall']:.1%}、"
+                                f"p95 {held['p95_ms']:.1f} ms")
         text = log_tail(path)
         match = re.search(r"Ran (\d+) tests? in ", text)
         if not match or not int(match[1]):
@@ -384,7 +451,7 @@ def observations(folder, name, cards, ui, modes):
         ok = re.search(r"^OK(?: \((.+)\))?\s*$", summary, re.M)
         if not ok:
             return diagnostic(text) or "未找到成功终态", "FAILED"
-        return f"执行 {match[1]} 项" + (f"，{ok[1]}" if ok[1] else "，断言通过"), "PARTIAL" if ok[1] else None
+        return f"执行 {match[1]} 项" + (f"，{ok[1]}" if ok[1] else "，断言通过") + calibration, "PARTIAL" if ok[1] else None
     if name == "migration":
         data = read("migration.json")
         if not cards:
@@ -412,6 +479,39 @@ def observations(folder, name, cards, ui, modes):
                   None if set(states.values()) == {"PASS"} else "PARTIAL")
         return " · ".join(text), status
     if name == "input":
+        if set(cards).intersection(TARGET_CARDS + ACTION_CARDS):
+            policy = read("policy/observations.json")
+            if suite and policy.get("suite") != suite:
+                return "专窗与本组清单不匹配", "FAILED"
+            if suite == "targets":
+                case = policy.get("targets", {})
+                result = case.get("state", {}).get("result") or {}
+                if not case.get("events") or result.get("total") != 101 or result.get("last", {}).get("count") != 1:
+                    return "缺少同帧分页或相对点击记录", "PARTIAL"
+                summary = "同帧双目标、101 个位置分页、优先与相对定位、越界拒绝及点击已核对"
+                if "png" in policy:
+                    png = policy["png"]
+                    if not (png.get("cancelled") and png.get("conflict") and
+                            png.get("sha256") == digest(folder / "policy/capture.png")):
+                        return "截图输出或文件哈希与记录不符", "FAILED"
+                    summary += "。PNG 像素、取消及同名拒绝已核对（选择器替身）"
+                return summary, None
+            edges = policy.get("edges", {})
+            keys = [e[1:] for e in edges.get("events", []) if e[1] in (256, 257, 260, 261)]
+            if edges and keys != [[msg, vk] for vk in (65, 9, 13) for msg in (256, 257)]:
+                down = [vk for msg, vk in keys if msg in (256, 260)]
+                up = [vk for msg, vk in keys if msg in (257, 261)]
+                return f"专窗按键顺序异常，预期 A、Tab、Enter 各一对，实收按下 {down}，抬起 {up}", "FAILED"
+            visual_case = "drag" if suite == "actions" else "targets"
+            missing = [case for case in ("timed-click", "edges", visual_case, "cancel")
+                       if not policy.get(case, {}).get("events")]
+            if missing:
+                return "专窗缺少记录 " + "、".join(missing), "PARTIAL"
+            gaps = edges.get("keyboard", {}).get("intervals_ms", [])
+            if len(gaps) != 2:
+                return "专窗缺少两段按键间隔", "PARTIAL"
+            if min(gaps) < 60:
+                return f"专窗按键间隔过短 {gaps} ms", "FAILED"
         data = read("input/observations.json")
         return (f"停止用时 {data['stop_during_input']['terminal_ms']:.1f} ms，"
                 f"崩溃后释放用时 {data['crash_cleanup_and_restart']['release_ms']:.1f} ms"), None

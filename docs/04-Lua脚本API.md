@@ -201,3 +201,11 @@ return {hit=hit, matches=r.matches}
 - `wait_screen_change_v2{reference="initial",mode="exact",threshold=1}` 比较初始帧或 previous 上一有效帧。exact 按像素哈希判同，tolerant 支持 tolerance。data.change_percent 大于零且达到 threshold（0–100）才满足。
 - `wait_screen_stable_v2{duration=1,threshold=0,mode="tolerant",tolerance=3}` 固定稳定段首帧。超过 threshold 以当前帧重新计时。duration 为正秒数，data.stable_ms 返回连续有效毫秒。
 - `read_progress_v2{region={x=100,y=80,width=100,height=10},color={r=0,g=255,b=0},mode="right"}` 单帧读取 data.progress_percent。area 为面积，right、left、down、up 是从相反边缘开始的填充方向。比较示例 `if bar.data.progress_percent >= 37 then return true end`。
+
+## 第三阶段多目标与动作属性
+
+find_targets_v2(ids) 一次查全，priority_target_v2(ids) 首中短路。find_positions_v2(id, multi_orb) 和 next_positions_v2(next_page) 查同一快照。find_relative_v2(anchor,id,index,origin,dx,dy,width,height) 使用 center 或 top_left。drag_targets_v2(a,b,i,j,dx,dy,ex,ey,seconds) 两端序号从 1 起。click、click_at 和 click_target_v2 末尾可传 hold_ms，目标点击在按钮后依次为 hold_ms、clicks。mouse_down(button)、mouse_up(button) 只作用于本执行。save_png(image) 仅用本次授权。get_mouse_position 保持双返回值，pointer_mode() 返回 foreground 或 background。
+
+find_first_target_v2(id) 只取首项，不推断总数。wait_random(step_delay_v2()) 使用本次脚本快照内的延时范围，以秒返回两个端点，禁用时均为 0。输入仍由宿主策略延时。
+
+一次查全和等待全部逐项求值。等待任一在当轮首中后返回，未求值项只写入 data.skipped。优先尝试只查一次，首中序号 data.selected_index 从 1 开始。按条件分支时，等待看 condition_met，优先尝试看 found，分页先检查 data.complete 再比较 data.total。截图传给子脚本的 object 参数可用 `call_script(id,{image=r.data.image})`，子脚本用 `ocr_v2(args.image)`，由调用方在使用结束后释放。

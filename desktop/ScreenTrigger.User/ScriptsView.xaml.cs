@@ -586,7 +586,9 @@ public sealed partial class ScriptsView : UserControl
         if (source.Contains("--[[ScreenTrigger.v2:", StringComparison.Ordinal) ||
             source.Contains("--[[ScreenTrigger.flow:", StringComparison.Ordinal))
         {
-            FlowValidator.ValidateAll(ScriptAssembly.Read(source), Rows);
+            var parsedSteps = ScriptAssembly.Read(source);
+            AutomationOptions.ValidatePairs(parsedSteps);
+            FlowValidator.ValidateAll(parsedSteps, Rows);
             if (source != originalSource)
             {
                 var check = await session.Call("validate_script", new { source });
@@ -622,7 +624,7 @@ public sealed partial class ScriptsView : UserControl
             InitMetadataState(editing, preserveDraftHotkey: true, pendingHotkey: targetHotkey);
             documentSavedThisAttempt = true;
 
-            if (ScriptAssembly.OcrUsage(source).Export) await work.AssignOutput(outputDraft, editing.Id);
+            if (ScriptAssembly.OcrUsage(source).Export || LuaSyntax.Lex(source).Any(t => t.Text == "save_png")) await work.AssignOutput(outputDraft, editing.Id);
             else { await work.DiscardOutput(outputDraft); await work.DiscardOutput(editing.Id); }
             session.Log($"已保存脚本「{editing.Name}」（修订 {editing.Revision}）");
         }
@@ -703,6 +705,7 @@ public sealed partial class ScriptsView : UserControl
         DebugStepPanel.Visibility = Visibility.Collapsed;
         DebugInspectPanel.Visibility = Visibility.Collapsed;
         DebugFeedback.Text = "";
+        DebugTargets.Children.Clear();
         DebugCodeLines.Text = DebugVariables.Text = DebugLogs.Text = "";
         BreakpointList.ItemsSource = null;
     }
@@ -843,7 +846,7 @@ public sealed partial class ScriptsView : UserControl
             StopDebugButton.Visibility = terminal ? Visibility.Collapsed : Visibility.Visible;
             DebugStepPanel.Visibility = paused ? Visibility.Visible : Visibility.Collapsed;
             DebugInspectPanel.Visibility = paused ? Visibility.Visible : Visibility.Collapsed;
-            if (!paused) { DebugCodeLines.Text = DebugVariables.Text = ""; return; }
+            if (!paused) { DebugTargets.Children.Clear(); DebugCodeLines.Text = DebugVariables.Text = ""; return; }
 
             var stack = (await session.Call("get_stack", new { execution_id = id })).GetProperty("frames");
             if (ticket != debugRevision) return;
@@ -911,7 +914,15 @@ public sealed partial class ScriptsView : UserControl
     private void ShowDebugVariables()
     {
         var items = variableData.GetProperty("variables");
-        DebugVariables.Text = string.Join("\n", items.EnumerateArray().Skip(variablePage * 10).Take(10)
+        var page = items.EnumerateArray().Skip(variablePage * 10).Take(10).ToArray();
+        DebugTargets.Children.Clear();
+        foreach (var variable in page)
+            foreach (var (title, detail) in Status.RunFeedback.DebugTargets(variable.GetProperty("value")))
+                DebugTargets.Children.Add(new Expander {
+                    Header = $"{variable.GetProperty("name")} · {title}", HorizontalAlignment = HorizontalAlignment.Stretch,
+                    Content = new TextBlock { Text = detail.TrimEnd(), TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true }
+                });
+        DebugVariables.Text = string.Join("\n", page
             .Select(v => $"{v.GetProperty("name")} ({v.GetProperty("type")}) = " +
                 (v.TryGetProperty("result_preview", out var p)
                     ? Status.RunFeedback.DebugMetrics(v.GetProperty("value")) + p.ToString() + "\n" : "") + v.GetProperty("value"))) +

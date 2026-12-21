@@ -40,3 +40,7 @@ TASK-058 使用独立的[结果格式](recognition-v2.schema.json)与[共享向�
 TASK-086 的 preview_regex 使用通用请求和响应信封，参数与返回值见[正反向量](regex-preview.cases.json)和 [03](../docs/03-IPC协议.md)。Python 命令测试核对严格字段、类型及空值语义，Rust 仅路由，WinUI 解析 value。
 
 TASK-089 至 092 沿用 recognition-v2，新增逐帧与进度统计的正反向量，由三端现有入口读取。单位及省略规则见 [02](../docs/02-数据结构.md)。
+
+[第三阶段动作正反向量](automation-actions.cases.json) 由宿主动作解析器核对。分页和相对查询只在脚本 VM 内使用 v2 结果。
+
+TASK-093–099 同帧等待的实际求值前缀与跨帧反例沿用 [v2 向量](recognition-v2.cases.json)，翻页、优先顺序与跳过项另由脚本运行时核对。

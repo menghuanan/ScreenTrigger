@@ -28,6 +28,7 @@ public sealed partial class WorkView : UserControl
         ScopeCard.Bind(session, surface, hub);
         ScopeCard.Changed += UpdateControls;
         OutputBox.Bind(session, surface);
+        OutputBox.EnablePng();
         OutputBox.Changed += UpdateControls;
         hub.Changed += OnHubChanged;
         hub.StateUpdated += OnHubStateUpdated;
@@ -190,14 +191,8 @@ public sealed partial class WorkView : UserControl
 
     internal Task<Dictionary<string, object?>> BuildDebugContextAsync() => ScopeCard.BuildDebugContextAsync();
 
-    internal async Task<(bool Proceed, string? Token)> AcquireDebugOutputTokenAsync(string scriptId, string source)
-    {
-        var usage = ScriptAssembly.OcrUsage(source);
-        if (!OutputBox.ExplicitModeSelected && !usage.Export && OutputBox.PathFor(scriptId) == null)
-            return (true, null);
-        var token = await OutputBox.AcquireTokenAsync(scriptId, true);
-        return token == null ? (false, null) : (true, token);
-    }
+    internal Task<(bool Proceed, string? Token)> AcquireDebugOutputTokenAsync(string scriptId, string source)
+        => OutputBox.AcquireScriptTokenAsync(scriptId, source);
 
     internal Task<(Dictionary<string, object?> Context, Dictionary<string, object?>? IsolatedApp)?> RecordingContext(XamlRoot root)
         => ScopeCard.PickRecordingAsync(root);
@@ -244,14 +239,9 @@ public sealed partial class WorkView : UserControl
         request["total_timeout_ms"] = timeoutMs;
         request["client_run_id"] = clientRunId;
 
-        var usage = ScriptAssembly.OcrUsage(source);
-        bool needOutput = OutputBox.ExplicitModeSelected || usage.Export || OutputBox.PathFor(script.Id) != null;
-        if (needOutput)
-        {
-            var token = await OutputBox.AcquireTokenAsync(script.Id, true);
-            if (token == null) { RunStatus.Text = "已取消选择 TXT 文件。"; return null; }
-            request["output_token"] = token;
-        }
+        var (proceed, token) = await OutputBox.AcquireScriptTokenAsync(script.Id, source);
+        if (!proceed) { RunStatus.Text = "已取消选择输出文件。"; return null; }
+        if (token != null) request["output_token"] = token;
         if (!string.Equals(session.Host?.Events.Session, activeSession, StringComparison.Ordinal))
             throw new InvalidOperationException("引擎会话已切换，原启动准备已失效，请重新发起。");
         return new PendingLaunch

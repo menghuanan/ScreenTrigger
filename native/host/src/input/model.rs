@@ -175,7 +175,8 @@ pub enum InputAction {
     /// `{x,y,duration_ms}`。
     Move { x: i64, y: i64, duration_ms: u32 },
     /// `{x,y,button,clicks}`。
-    Click { x: i64, y: i64, button: MouseButton, clicks: u32 },
+    Click { x: i64, y: i64, button: MouseButton, clicks: u32, hold_ms: u32 },
+    MouseEdge { button: MouseButton, down: bool },
     ClickAnchor { anchor: super::anchor::AnchoredPoint, button: MouseButton, clicks: u32, hold_ms: u32 },
     DragAnchor { points: Vec<super::anchor::AnchoredPoint>, duration_ms: u32 },
     ScrollAnchor { anchor: super::anchor::AnchoredPoint, delta_raw: i16 },
@@ -199,6 +200,7 @@ impl InputAction {
             InputAction::WithPolicy { action, .. } => action.kind_str(),
             InputAction::Move { .. } => "move",
             InputAction::Click { .. } => "click",
+            InputAction::MouseEdge { down, .. } => if *down { "mouse_down" } else { "mouse_up" },
             InputAction::ClickAnchor { .. } => "click_anchor",
             InputAction::DragAnchor { .. } => "drag_anchor",
             InputAction::ScrollAnchor { .. } => "scroll_anchor",

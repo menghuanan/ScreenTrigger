@@ -73,6 +73,7 @@ class Root:
         self.sample_no = None
         self.result, self.error, self.lease = None, None, None
         self.export_enabled = False
+        self.png_enabled = False
         self.output_token = None
         self.images, self.stack, self.logs = {}, [], deque(maxlen=1000)
         self.released_images = OrderedDict()
@@ -275,9 +276,10 @@ class Root:
         try:
             self.gate.checkpoint()
             if self.output_token is not None:
-                self.controller.text_output("bind", self.id, output_token=self.output_token)
+                grant = self.controller.text_output("bind", self.id, output_token=self.output_token) or {}
                 self.output_token = None
-                self.export_enabled = True
+                self.png_enabled = grant.get("png") is True
+                self.export_enabled = not self.png_enabled
                 self.gate.checkpoint()
             if self.controller.input is not None:
                 region = self.config.region
@@ -306,7 +308,7 @@ class Root:
             reason = "timeout" if error["code"] == "WAIT_TIMEOUT" else error["code"]
         finally:
             self.counters.clear()
-            if self.export_enabled:
+            if self.export_enabled or self.png_enabled:
                 try:
                     self.controller.text_output("close", self.id)
                 except Exception as exc:
