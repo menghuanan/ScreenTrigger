@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""generation、manifest 与三 JSON 的**纯构造/序列化**（TASK-010，02 布局）。
+"""generation、manifest 与目录 JSON 的**纯构造/序列化**（TASK-010，02 布局）。
 
 无 IO 副作用（IO 经 ``catalog``/``fsops``）；集中定义 generation id、manifest
-schema（Q4 授权冻结，见 §9.1）与 generation 目录内三文件（``targets.json``、
-``groups.json``、``script_metadata.json``）的文档形态。
+schema（Q4 授权冻结，见 §9.1）与 generation 目录内三个必需文件（``targets.json``、
+``groups.json``、``script_metadata.json``）的文档形态。可选 variables.json 由 variables 模块校验。
 
 冻结的 manifest schema（Q4：02「schema、文件 hashes、计数」的**超集且不冲突**）::
 
@@ -38,6 +38,7 @@ MANIFEST_NAME: str = "manifest.json"
 TARGETS_NAME: str = "targets.json"
 GROUPS_NAME: str = "groups.json"
 SCRIPT_METADATA_NAME: str = "script_metadata.json"
+VARIABLES_NAME = "variables.json"
 GENERATION_FILES: Tuple[str, ...] = (TARGETS_NAME, GROUPS_NAME, SCRIPT_METADATA_NAME)
 MANIFEST_KEYS: Tuple[str, ...] = ("schema_version", "generation", "created_at", "files", "counts")
 COUNT_KEYS: Tuple[str, ...] = ("targets", "groups", "scripts", "next_sample_no")

@@ -39,6 +39,19 @@ internal static class RunFeedback
         }
     }
 
+    internal static string VariableReceipt(JsonElement fields)
+    {
+        if (Read(fields, "revision") is not { ValueKind: JsonValueKind.Number } revision ||
+            Read(fields, "type") is not { ValueKind: JsonValueKind.String } kind ||
+            Read(fields, "present").ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return "";
+        string label = kind.GetString() switch {
+            "string" => "文本", "boolean" => "布尔", "number" => "数值", "object" => "对象",
+            "array" => "列表", "null" => "空值", "missing" => "不存在", _ => "未知类型"
+        };
+        string request = Read(fields, "request_id") is { ValueKind: JsonValueKind.String } id ? $" · 请求 {id}" : "";
+        return $"{label} · 修订 {revision}{request}\n";
+    }
+
     internal static string DebugMetrics(JsonElement fields)
     {
         List<string> parts = [];

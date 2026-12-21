@@ -145,7 +145,9 @@ public sealed partial class SettingsPage : UserControl
             "damaged" => "当前目录损坏。恢复将保留原指针和现存文件。",
             _ => "当前数据目录尚无目标与脚本。"
         };
-        var summary = $"备份 {id}\n目标 {counts.GetProperty("targets")} 个，分组 {counts.GetProperty("groups")} 个，脚本 {counts.GetProperty("scripts")} 个。\n{protection}";
+        string impact = preview.GetProperty("includes_variables").GetBoolean()
+            ? "将整体替换持久变量，备份中没有的键会被删除。" : "旧备份未包含变量，保留当前持久变量。";
+        var summary = $"备份 {id}\n{impact}\n目标 {counts.GetProperty("targets")} 个，分组 {counts.GetProperty("groups")} 个，脚本 {counts.GetProperty("scripts")} 个。\n{protection}";
         if (!await commands.Confirm("恢复这些目标与脚本？", summary, "确认恢复"))
         { Feedback.Text = "已取消恢复。"; return; }
         var result = await BackupJob("restore_catalog_backup", new {

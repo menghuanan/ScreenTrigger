@@ -114,3 +114,6 @@ class CatalogBackupTest(unittest.TestCase):
             with self.assertRaises(StorageError) as caught:
                 self.service.preview(self.backup)
             self.assertEqual(caught.exception.code, "RESOURCE_LIMIT")
+
+    def test_explicit_empty_variable_backup(self):
+        self.assertIs(self.service.preview(self.backup)["includes_variables"], True)

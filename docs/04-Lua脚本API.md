@@ -209,3 +209,11 @@ find_targets_v2(ids) 一次查全，priority_target_v2(ids) 首中短路。find_
 find_first_target_v2(id) 只取首项，不推断总数。wait_random(step_delay_v2()) 使用本次脚本快照内的延时范围，以秒返回两个端点，禁用时均为 0。输入仍由宿主策略延时。
 
 一次查全和等待全部逐项求值。等待任一在当轮首中后返回，未求值项只写入 data.skipped。优先尝试只查一次，首中序号 data.selected_index 从 1 开始。按条件分支时，等待看 condition_met，优先尝试看 found，分页先检查 data.complete 再比较 data.total。截图传给子脚本的 object 参数可用 `call_script(id,{image=r.data.image})`，子脚本用 `ocr_v2(args.image)`，由调用方在使用结束后释放。
+
+## 数据与系统工具 111–117
+
+- wall_time_v2(zone,kind[,start,end])。zone 为 local 或 utc。kind 为 date、time、datetime（ISO，含偏移）、s 或 ms（Unix 整秒或毫秒）。between 比较当前时刻，两个端点均为 HH:MM:SS（起点较晚则跨日）或 YYYY-MM-DD（有序），两端包含。只读墙钟，不提供 os。
+- parse_json_v2(text[,path]) 返回值和存在标志。path 为 JSON 数组文本，例如 ["订单",1,"金额"]，字符串为对象键，数组下标从 1 开始。空路径取根。缺项返回 json_null,false，显式 null 返回 json_null,true。非法输入直接报错。大整数须用字符串表示。
+- variable_v2(scope,key,op[,value,expected_revision]) 返回副本 {present,value,revision,request_id,type}。scope 为 execution、session、persistent，手写调用 persistent 即显式选择当前数据根。局部沿用 Lua local。read 首读缺项修订 0，set 和 delete 必传所读修订（删除值填 json_null），add 原子加安全整数，缺项从 0 开始。删除后再建用删除后的修订。冲突先读最新修订再决定。写入结果不明按原 request_id 和修订读回核对，不自动重发。
+- execution 仅同一根的各轮与子调用可见，session 可跨根、跨脚本，随引擎换代清空。父子 VM 只传 JSON 副本。读回对象的本地修改需另行 set 才能生效。present 区分缺项和显式 json_null。冲突时 pcall 返回 false 和错误表，code 为 CONFLICT，details.revision 是冲突时的当前修订。旧值和修订不变，不自动重试。
+- 保存位置把 get_mouse_position() 与 pointer_mode() 存为本次调用的命名变量。恢复要求同模式，再走 move_to。相对移动可按直线位移除以每秒像素数，结果向上取整到毫秒，零位移跳过，超过 5 秒拒绝。

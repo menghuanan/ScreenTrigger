@@ -79,6 +79,7 @@ public sealed partial class ScriptsView : UserControl
         this.session = session; this.work = work; this.hub = hub;
         recordingTimer.Tick += PollRecording;
         Assembly.Run = session.Run;
+        Assembly.GetDataRoot = async () => (await session.Call("get_config", new { })).GetProperty("data_root").GetString();
         Assembly.PreviewRegex = async (text, pattern, group, mode) =>
             (await session.Call("preview_regex", new { text, pattern, group, mode })).GetProperty("value");
         Assembly.Filter = () => (GroupFilter.SelectedItem as CatalogItem)?.Id;
@@ -924,6 +925,7 @@ public sealed partial class ScriptsView : UserControl
                 });
         DebugVariables.Text = string.Join("\n", page
             .Select(v => $"{v.GetProperty("name")} ({v.GetProperty("type")}) = " +
+                Status.RunFeedback.VariableReceipt(v.GetProperty("value")) +
                 (v.TryGetProperty("result_preview", out var p)
                     ? Status.RunFeedback.DebugMetrics(v.GetProperty("value")) + p.ToString() + "\n" : "") + v.GetProperty("value"))) +
             (variableData.GetProperty("truncated").GetBoolean() ? "\n已达快照预算，部分变量已截断。" : "");

@@ -76,12 +76,13 @@ public sealed partial class AssemblyView
         if (op == "positions") Note("每页最多 100 项。count 是本页数量，data.complete 为真时可比较 data.total。未知原因见 data.reason。下一批使用 next_page，30 秒有效。实验 ORB 尚未通过质量验收。");
         if (op == "positions") Note("需全部位置时请选分页模式。按 data.offset + 页内序号定位。分支先检查完整性，未知总数不参与阈值判断。");
         if (op == "move") Note("终点为当前指针 X、Y 分别加偏移（物理像素）。后台使用虚拟指针。");
-        if (op == "pointer") Note("保存 data.point.x、data.point.y 和 data.mode，不移动指针。");
+        if (op == "restorePoint") Note("先保存命名位置。前后台模式须一致，恢复前重新校验当前活动范围。");
+        if (op is "pointer" or "savePoint") Note("保存 data.point.x、data.point.y 和 data.mode，不移动指针。");
         if (op is "key" or "mouse") Note("独立按下与释放须在同一分支配对，保存时检查。独立鼠标边沿仅支持前台。");
         if (op == "png") Note("在开始工作选择“新建 PNG（同名拒绝）”和保存位置。本次执行仅可新建一个文件。");
         if (op == "capture") Note("截图存在结果的 data.image，可交给 OCR 或作为子脚本参数。用完请释放。");
         Func<FlowRegion?>? region = op == "capture" ? BuildRegionEditor(panel, prior?.Region, out _) : null;
-        var input = MakeCombo(op == "key" ? "按键" : op == "page" ? "上一批结果变量" : "截图结果变量",
+        var input = MakeCombo(op == "key" ? "按键" : op == "restorePoint" ? "已保存的位置变量" : op == "page" ? "上一批结果变量" : "截图结果变量",
             op == "key" ? StepField.Keys : vars.Keys, old?.Input, "AutomationInput");
         if (op == "key" || AutomationOptions.NeedsVariable(op)) panel.Children.Add(input);
         var parameter = MakeBox("子脚本的 object 参数名", old?.ImageParameter == true ? old.Input : "image", "AutomationImageParameter");
@@ -120,9 +121,38 @@ public sealed partial class AssemblyView
         var y = Number(op == "click" ? "屏幕 Y" : "Y 偏移", old?.Y ?? 0, "Y", xy);
         var u = Number(op == "drag" ? "终点 X 偏移" : "子区宽度", old?.U ?? (op == "relative" ? 100 : 0), "U", pair);
         var v = Number(op == "drag" ? "终点 Y 偏移" : "子区高度", old?.V ?? (op == "relative" ? 100 : 0), "V", pair);
-        var ms = Number(op == "batch" ? "等待上限（ms，0 为无限）" : op is "move" or "drag" ? "移动时长（0–5000 ms）" : "按住时长（ms，0 为轻按）",
+        var ms = Number(op == "batch" ? "等待上限（ms，0 为无限）" : op is "move" or "drag" or "restorePoint" ? "移动时长（0–5000 ms）" : "按住时长（ms，0 为轻按）",
             old?.Ms ?? (op == "batch" ? 30000 : op is "move" or "drag" ? 300 : 0), "Ms",
-            op is "batch" or "move" or "drag" or "click" or "targetClick" or "key");
+            op is "restorePoint" or "batch" or "move" or "drag" or "click" or "targetClick" or "key");
+        var travel = MakeCombo("移动方式", (string[])["指定时长","指定速度"],
+            old?.PixelsPerSecond != null ? "指定速度" : "指定时长", "AutomationTravel");
+        var speed = MakeBox("平均速度（像素/秒）", (old?.PixelsPerSecond ?? 250).ToString(CultureInfo.InvariantCulture), "AutomationSpeed");
+        double Speed() => double.TryParse(speed.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double n)
+            ? n : throw new FormatException("请输入每秒像素数。");
+        if (op == "move")
+        {
+            panel.Children.Add(travel);
+            panel.Children.Add(speed);
+            var hint = new TextBlock { TextWrapping = TextWrapping.Wrap };
+            panel.Children.Add(hint);
+            void Preview()
+            {
+                bool bySpeed = travel.SelectedIndex == 1;
+                ms.Visibility = bySpeed ? Visibility.Collapsed : Visibility.Visible;
+                speed.Visibility = hint.Visibility = bySpeed ? Visibility.Visible : Visibility.Collapsed;
+                if (!bySpeed) return;
+                try
+                {
+                    int duration = AutomationOptions.TravelMilliseconds(Read(x), Read(y), Speed());
+                    hint.Text = duration == 0 ? "零位移，跳过移动。" :
+                        $"预计 {duration} ms，上限 5000 ms。按直线位移计算平均速度，曲线各点速度可变。";
+                }
+                catch (FormatException e) { hint.Text = e.Message; }
+            }
+            travel.SelectionChanged += (_, _) => Preview();
+            foreach (var box in new[] { x, y, speed }) box.TextChanged += (_, _) => Preview();
+            Preview();
+        }
         if (op is "batch" or "key")
         {
             void ShowTime() => ms.Visibility = (op == "batch" ? mode.SelectedIndex > 0 : mode.SelectedIndex == 3)
@@ -139,7 +169,7 @@ public sealed partial class AssemblyView
         Func<ActionPolicySpec>? policy = null;
         if (AutomationOptions.IsInput(op) && op != "sequence")
         {
-            var editor = ActionPolicyEditor.BuildEditorPanel(op is "drag" or "move" or "click" or "targetClick",
+            var editor = ActionPolicyEditor.BuildEditorPanel(op is "restorePoint" or "drag" or "move" or "click" or "targetClick",
                 op is "click" or "targetClick", old?.Policy, "继承脚本策略");
             policy = editor.Read;
             panel.Children.Add(new Expander { Header = "单步前置延时与路径策略", Content = editor.Panel });
@@ -151,8 +181,11 @@ public sealed partial class AssemblyView
             string value = op == "sequence" ? sequence.Text.ReplaceLineEndings("\n") :
                 AutomationOptions.UsesImage(op) && mode.SelectedIndex == 2 ? parameter.Text.Trim() :
                 op == "key" || AutomationOptions.NeedsVariable(op) ? input.SelectedItem as string ?? "" : "";
-            var options = new AutomationOptions(op, ids, value, Read(x), Read(y), Read(u), Read(v), Read(i), Read(j), Read(ms),
-                mode.SelectedItem as string ?? "", button.SelectedItem as string ?? "left", Read(clicks), policy?.Invoke());
+            if (op == "restorePoint" && value.Length == 0) throw new FormatException("请先保存鼠标位置。");
+            bool bySpeed = op == "move" && travel.SelectedIndex == 1;
+            var options = new AutomationOptions(op, ids, value, Read(x), Read(y), Read(u), Read(v), Read(i), Read(j), bySpeed ? 0 : Read(ms),
+                mode.SelectedItem as string ?? "", button.SelectedItem as string ?? "left", Read(clicks), policy?.Invoke())
+                { PixelsPerSecond = bySpeed ? Speed() : null };
             return (prior ?? new FlowStep { Kind = FlowKind.Automation, Id = FlowStep.NewId() }) with
             {
                 Automation = options, Region = region?.Invoke(), ResultAssign = assign.IsChecked == true,

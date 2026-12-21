@@ -42,7 +42,7 @@ internal sealed record VariableStep(string Name, string Display, string Operatio
     private static readonly Regex Segments = new(@"[A-Za-z_][A-Za-z0-9_]*|\[[0-9]+\]");
     private static readonly HashSet<string> Members = new(("version kind status elapsed_ms found count matches truncated frame_id geometry_revision space " +
         "target_id sample_no target_revision evidence condition_id matched skipped confidence text center bbox x y width height polygon model_id language " +
-        "condition_met attempts results dispatch dispatched action_id data rgb point r g b image image_id format sha256 origin sample_elapsed_ms change_percent stable_ms progress_percent total complete reason next_page selected_id selected_index ready mode offset algorithm multi_orb attempted anchor").Split(' '));
+        "condition_met attempts results dispatch dispatched action_id data rgb point r g b image image_id format sha256 origin sample_elapsed_ms change_percent stable_ms progress_percent total complete reason next_page selected_id selected_index ready mode offset algorithm multi_orb attempted anchor revision present request_id value type").Split(' '));
 
     internal static string Quote(string text) => text.Length == 0 ? "\"\"" : new StepField("文本", FieldKind.Text).Literal(text);
 
@@ -264,6 +264,7 @@ internal sealed record VariableStep(string Name, string Display, string Operatio
             {
                 var next = s with
                 {
+                    Data = s.Data is { Scope: "局部" } local && local.Counter == old ? local with { Counter = name } : s.Data,
                     Name = s.Name == old ? name : s.Name,
                     Input = s.Reference || s.Data?.InputType == "引用字段" ? Replace(s.Input) : s.Input,
                     Right = (s.Binary || s.Data != null) && s.RightType == "引用字段" ? Replace(s.Right) : s.Right,

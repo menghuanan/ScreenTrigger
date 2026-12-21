@@ -6,20 +6,32 @@ internal sealed record AutomationOptions(string Op, string[] Targets, string Inp
     int X = 0, int Y = 0, int U = 0, int V = 0, int I = 1, int J = 1, int Ms = 0,
     string Mode = "", string Button = "left", int Clicks = 1, ActionPolicySpec? Policy = null)
 {
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public double? PixelsPerSecond { get; init; }
+
+    internal static int TravelMilliseconds(int x, int y, double speed)
+    {
+        if (!double.IsFinite(speed) || speed <= 0) throw new FormatException("速度须为有限正数。");
+        double ms = Math.Sqrt((double)x*x + (double)y*y) * 1000 / speed;
+        if (ms > 5000) throw new FormatException("预计时长超过 5000 ms，请提高速度或缩短距离。");
+        return (int)Math.Ceiling(ms);
+    }
+
     internal static readonly Dictionary<string,string> Titles = new()
     {
         ["batch"]="同帧多目标", ["priority"]="按优先级尝试", ["positions"]="匹配位置与准确数量",
         ["page"]="读取下一批位置", ["relative"]="相对位置识别", ["targetClick"]="相对位置点击",
         ["drag"]="目标间拖拽", ["capture"]="保存区域截图引用", ["ocr"]="读取截图文字",
         ["release"]="释放截图", ["png"]="保存截图为 PNG", ["pointer"]="获取鼠标位置",
+        ["savePoint"]="保存鼠标位置", ["restorePoint"]="恢复鼠标位置",
         ["move"]="相对移动", ["key"]="按键与按住时长", ["sequence"]="连续按键序列",
         ["click"]="点击与按住时长", ["mouse"]="鼠标按下或释放"
     };
 
     internal string Title => Titles.GetValueOrDefault(Op) ?? throw new FormatException("未知步骤。");
-    internal static bool IsInput(string op) => op is "move" or "drag" or "targetClick" or "click" or "key" or "mouse" or "sequence";
-    internal static bool HasResult(string op) => op is not ("release" or "png" or "move" or "key" or "sequence" or "click" or "mouse");
-    internal static bool NeedsVariable(string op) => op is "page" or "ocr" or "release" or "png";
+    internal static bool IsInput(string op) => op is "restorePoint" or "move" or "drag" or "targetClick" or "click" or "key" or "mouse" or "sequence";
+    internal static bool HasResult(string op) => op is not ("restorePoint" or "release" or "png" or "move" or "key" or "sequence" or "click" or "mouse");
+    internal static bool NeedsVariable(string op) => op is "restorePoint" or "page" or "ocr" or "release" or "png";
     internal static bool UsesImage(string op) => op is "ocr" or "release" or "png";
     internal bool ImageParameter => UsesImage(Op) && Mode == "子脚本参数";
     internal static string[] Modes(string op) => op switch
@@ -39,7 +51,8 @@ internal sealed record AutomationOptions(string Op, string[] Targets, string Inp
         static string Seconds(int n) => (n / 1000m).ToString(CultureInfo.InvariantCulture);
         if (string.IsNullOrEmpty(Op) || Input == null || Mode == null || Targets == null || Targets.Any(string.IsNullOrWhiteSpace) || Targets.Length > 100 ||
             I < 1 || J < 1 || Ms is < 0 or > 1800000 || Clicks is < 1 or > 2 ||
-            Button is not ("left" or "middle" or "right") || (Op is "drag" or "move" && Ms > 5000) ||
+            Button is not ("left" or "middle" or "right") || (Op is "drag" or "move" or "restorePoint" && Ms > 5000) ||
+            (PixelsPerSecond.HasValue && (Op != "move" || Ms != 0)) ||
             (Modes(Op).Length > 0 && !Modes(Op).Contains(Mode) && !(UsesImage(Op) && Mode == "")))
             throw new FormatException("动作参数或模式无效。");
         if (HasResult(Op) && !FlowStep.IsValidLuaVarName(step.ResultVar) ||
@@ -64,7 +77,7 @@ internal sealed record AutomationOptions(string Op, string[] Targets, string Inp
         {
             var p = Policy ?? new();
             if (!delay) p = p with { DelayMode = PolicyMode.Disabled };
-            p.Validate(Op is "move" or "drag" or "click" or "targetClick", Op is "click" or "targetClick");
+            p.Validate(Op is "restorePoint" or "move" or "drag" or "click" or "targetClick", Op is "click" or "targetClick");
             return p.IsAllInherit ? $"{name}({args})" : $"action_with_policy({p.ToLuaTable()}, {Q(name)}, {args})";
         }
         string Key(string k) => StepField.Keys.Contains(k) ? Q(k) : throw new FormatException($"不支持按键 {k}。");
@@ -93,7 +106,7 @@ internal sealed record AutomationOptions(string Op, string[] Targets, string Inp
             if (held.Count != 0) throw new FormatException("序列结束前须释放按键。");
             return "do " + string.Join(" ", calls) + " end";
         }
-        string secs = Seconds(Ms);
+        string secs = Seconds(PixelsPerSecond is double speed ? TravelMilliseconds(X, Y, speed) : Ms);
         return Op switch
         {
             "batch" when Mode == "一次查全" => $"find_targets_v2({List()})",
@@ -110,7 +123,12 @@ internal sealed record AutomationOptions(string Op, string[] Targets, string Inp
             "ocr" => $"ocr_v2({Image()})",
             "release" => $"release_image({Image()})",
             "png" => $"save_png({Image()})",
-            "pointer" => "(function() local x,y=get_mouse_position() return {data={point={x=x,y=y},mode=pointer_mode()}} end)()",
+            "restorePoint" => $"do local p={Input} " +
+                "assert(type(p)=='table' and type(p.data)=='table' and type(p.data.point)=='table','未保存鼠标位置') " +
+                "assert(p.data.mode==pointer_mode(),'保存时的指针模式与当前不符') " +
+                Call("move_to", $"p.data.point.x,p.data.point.y,{secs}") + " end",
+            "move" when PixelsPerSecond.HasValue && X == 0 && Y == 0 => "do end",
+            "pointer" or "savePoint" => "(function() local x,y=get_mouse_position() return {data={point={x=x,y=y},mode=pointer_mode()}} end)()",
             "move" => "do local x,y=get_mouse_position() " + Call("move_to", $"x+({X}), y+({Y}), {secs}") + " end",
             "key" when Mode == "按住" && Ms > 0 => $"do {Call("key_down",Key(Input))} wait({secs}) {Call("key_up",Key(Input),false)} end",
             "key" => Call(Mode switch { "按下" => "key_down", "释放" => "key_up", _ => "press_key" }, Key(Input)),

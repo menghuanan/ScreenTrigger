@@ -148,6 +148,80 @@ class ExecutionRuntime(unittest.TestCase):
                 self.assertEqual(self.input.leases[execution]["region"], region)
                 self.assertEqual(self.input.leases[execution]["allow_exit"], allow_exit)
 
+    def test_data_tools_in_isolated_vms(self):
+        writer = self.save("""
+            local item,found=parse_json_v2('{"中":[false,0,null,[]]}','["中"]')
+            assert(found and item[3]==json_null and os==nil)
+            variable_v2("session","shared","set",item,0)
+            item[1]=true
+            return variable_v2("persistent","shared","set","saved",0).revision
+        """)
+        self.assertEqual(self.await_state(self.start(writer), "completed")["result"], 1)
+        worker = self.save("""
+            local v = variable_v2
+            local copy=v("session","shared","read").value
+            copy[1]=true
+            for i=1,100 do v("session","count","add",1) end
+            return v("execution","count","add",1).value
+        """)
+        with self.controller.changed:
+            a, b = self.start(worker), self.start(worker)
+            self.assertNotEqual(a, b)
+            self.assertEqual(set(self.controller.roots), {a, b})
+        for execution in (a, b):
+            self.assertEqual(self.await_state(execution, "completed")["result"], 1)
+        reader = self.save("""
+            local v=variable_v2
+            local ok,err=pcall(v,"session","shared","set",false,0)
+            assert(not ok and err.code=="CONFLICT" and err.details.revision==1)
+            local n=7
+            local parsed=pcall(function() n=parse_json_v2('{"k":0,"k":1}') end)
+            return {v("session","count","read").value,v("session","shared","read").value,
+                    v("persistent","shared","read").value,ok,parsed,n}
+        """)
+        self.assertEqual(self.await_state(self.start(reader), "completed")["result"],
+                         [200, [False, 0, None, []], "saved", False, False, 7])
+
+    def test_shared_variables_child_vm_and_execution_boundary(self):
+        child = self.save("""
+            assert(parentOnly == nil and privateValue == nil)
+            local state = variable_v2("execution","record","read")
+            assert(state.value.nested[1] == false)
+            state.value.nested[1] = true
+            local ok,err = pcall(variable_v2,"session","resource","set",{ref={lease_id="x"}},0)
+            assert(not ok and err.code == "INVALID_PARAMS")
+            return variable_v2("execution","count","add",1).value
+        """)
+        parent = self.save("""
+            local privateValue = 7
+            parentOnly = "parent"
+            local v = variable_v2
+            local item = {nested={false,0,json_null}}
+            local saved = v("execution","record","set",item,0)
+            item.nested[1] = true
+            saved.value.nested[1] = true
+            assert(call_script("%s") == 1)
+            assert(v("execution","record","read").value.nested[1] == false)
+            assert(not v("session","resource","read").present)
+            return {privateValue,v("execution","count","add",1).value,
+                    execution_counter_v2("count","add",1,false)}
+        """ % child)
+        for _ in range(2):
+            self.assertEqual(self.await_state(self.start(parent), "completed")["result"], [7, 2, 1])
+
+    def test_wall_clock_changes_do_not_drive_wait(self):
+        script = self.save("""
+            local t=get_time()
+            local a=wall_time_v2("utc","s")
+            wait(0.05)
+            return {wall_time_v2("utc","s")-a,get_time()-t}
+        """)
+        with patch("backend.script.api.data_tools.time", time_ns=Mock(side_effect=[10**12, 0])):
+            delta, elapsed = self.await_state(self.start(script), "completed")["result"]
+        self.assertEqual(delta, -1000)
+        self.assertGreaterEqual(elapsed, .04)
+        self.assertLess(elapsed, 2)
+
     def test_variable_counters_by_root_iteration_and_child(self):
         child = self.save('return {execution_counter_v2("runs","add",1,false),'
                           'execution_counter_v2("children","add",1,true)}')

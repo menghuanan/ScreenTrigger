@@ -1,0 +1,30 @@
+{
+  "restore": [{"includes_variables":true,"effect":"replace"},{"includes_variables":false,"effect":"keep"}],
+  "session": [
+    {"args":["item","read"],"result":[false,null,0,"missing"]},
+    {"args":["item","set",{"nested":[false,0,null,[]]},0],"result":[true,{"nested":[false,0,null,[]]},1,"object"]},
+    {"args":["item","set",false,0],"error":"CONFLICT"},
+    {"args":["item","delete",null,0],"error":"CONFLICT"},
+    {"args":["item","add",1],"error":"INVALID_PARAMS"},
+    {"args":["item","read"],"result":[true,{"nested":[false,0,null,[]]},1,"object"]},
+    {"args":["item","delete",null,1],"result":[false,null,2,"missing"]},
+    {"args":["item","set",true,0],"error":"CONFLICT"},
+    {"args":["item","set",null,2],"result":[true,null,3,"null"]},
+    {"args":["item","set",{"payload":[{"Image_ID":"x"}]},3],"error":"INVALID_PARAMS"},
+    {"args":["item","set",false,9007199254740992],"error":"INVALID_PARAMS"},
+    {"args":["item","read"],"result":[true,null,3,"null"]},
+    {"args":["total","add",9007199254740991],"result":[true,9007199254740991,1,"number"]},
+    {"args":["total","add",1],"error":"RESOURCE_LIMIT"},
+    {"args":["total","add",-1],"result":[true,9007199254740990,2,"number"]}
+  ],
+  "parse": [
+    {"text":"{\"中\":[false,0,null,[]]}","path":"[\"中\",3]","result":[null,true]},
+    {"text":"{}","path":"[\"missing\"]","result":[null,false]},
+    {"text":"[false]","path":"[1]","result":[false,true]},
+    {"text":"[]","path":"[]","result":[[],true]},
+    {"text":"{\"a\":0,\"a\":1}","error":"SERIALIZATION_ERROR"},
+    {"text":"1e999","error":"SERIALIZATION_ERROR"},
+    {"text":"9007199254740992","error":"SERIALIZATION_ERROR"},
+    {"text":"[1]","path":"[0]","error":"INVALID_PARAMS"}
+  ]
+}

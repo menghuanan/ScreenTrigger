@@ -79,7 +79,7 @@ internal static class Program
                     or "capture" or "ocr" or "release" or "png";
                 if (visual != targets) continue;
                 string input = op switch { "key" => "a", "sequence" => "0 a\n50 tab\n100 enter",
-                    "page" => "vpositions", "ocr" or "png" or "release" => "vcapture", _ => "" };
+                    "restorePoint" => "vsavePoint", "page" => "vpositions", "ocr" or "png" or "release" => "vcapture", _ => "" };
                 string mode = op switch { "key" => "按住", "positions" => "全部（分页）", _ => AutomationOptions.Modes(op).FirstOrDefault() ?? "" };
                 rows.Add(new FlowStep { Kind = FlowKind.Automation, Id = FlowStep.NewId(),
                     ResultVar = AutomationOptions.HasResult(op) ? "v" + op : null,
@@ -130,6 +130,44 @@ internal static class Program
 
     private static async Task AssemblyCases()
     {
+        await Check("111-117/data-tools", () =>
+        {
+            var steps = new VariableStep[] {
+                new("textValue", "输入", "文本", "{\"中\":[false]}"),
+                new("item", "解析", "提取 JSON 值", "textValue", "[\"中\",1]") { Data = new() },
+                new("seen", "存在", "JSON 路径存在", "textValue", "[\"中\",1]") { Data = new() },
+                new("night", "跨日", "区间判断", "23:00:00", Right: "01:00:00", RightType: "文本")
+                    { Data = new("文本") { Scope = "UTC" } },
+                new("first", "读取", "读取变量") { Data = new("文本", Counter: "a") { Scope = "持久化" } },
+                new("saved", "保存", "写入变量", "item", Right: "first.revision", RightType: "引用字段")
+                    { Data = new(Counter: "a") { Scope = "持久化" } },
+                new("total", "累加", "原子累加", "1") { Data = new("数值", Counter: "n") { Scope = "会话共享" } }
+            };
+            var rows = steps.Select(v => v.Row() with { Prefix = "\n" }).ToList();
+            string source = ScriptAssembly.Write(rows, "");
+            var parsed = ScriptAssembly.Read(source, out var tail);
+            FlowValidator.ValidateAll(parsed);
+            Require(parsed.Count == rows.Count && parsed.All(s => s.Variable != null) &&
+                ScriptAssembly.Write(parsed, tail) == source && source.Contains("parse_json_v2") &&
+                source.Contains("wall_time_v2") && source.Contains("variable_v2('persistent'"), "数据步骤回读不一致");
+            var move = new AutomationOptions("move", [], X: 300, Y: -400) { PixelsPerSecond = 250 };
+            Require(move.Render(new()).Contains("y+(-400), 2)") && (move with { X = 0, Y = 0 }).Render(new()) == "do end",
+                "速度换算或零位移错误");
+            foreach (double speed in new[] { 0, -1, 99, double.NaN })
+            {
+                try { (move with { PixelsPerSecond = speed }).Render(new()); throw new Exception("接受了非法速度"); }
+                catch (FormatException) { }
+            }
+            string Save(string name) => new AutomationOptions("savePoint", []).Render(new() { ResultVar = name });
+            string Restore(string name) => new AutomationOptions("restorePoint", [], name).Render(new());
+            string script = source + "\nlocal firstPoint=" + Save("firstPoint") +
+                "\nlocal secondPoint=" + Save("secondPoint") + "\n" + move.Render(new()) +
+                "\n" + Restore("secondPoint") + "\n" + Restore("firstPoint") +
+                "\nreturn {seen,item,saved.value,saved.revision,total.value}";
+            File.WriteAllText(Path.Combine(output, "data-tools.lua"), script);
+            File.WriteAllText(Path.Combine(output, "reject-point.lua"), Restore("missingPoint"));
+            return Task.FromResult<object?>(script);
+        });
         await Check("089-092/sampling", () =>
         {
             var region = new FlowRegion(-120, 0, 100, 10);

@@ -6,9 +6,9 @@
 ```
 S0 获取数据根级单写锁（storage.lock；跨进程第二写者被拒）
 S1 读 current.json → 比对 expected_generation / expected_revision（不符 → CONFLICT）
-S2 序列化新快照（三 JSON）+ 新 generation id
+S2 序列化新快照（含可选持久变量）+ 新 generation id
 S3 写新资产（内容寻址、不可变）
-S4/S5 写 generation 目录三 JSON 与 manifest
+S4/S5 写 generation 目录 JSON 与 manifest
 S6 flush/fsync（fsops 内）
 S7 校验外键/哈希/计数/编号
 S8/S9 同卷临时写 current 指针 → 原子替换（Windows 占用有限重试）
@@ -29,6 +29,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 from backend.image.store import SessionImageStore
@@ -50,6 +51,7 @@ from ..storage.generation import (
 from ..storage.imagestore import AssetWrite, ImageStore
 from ..storage.lock import DataRootLock
 from ..storage.paths import DataRoot
+from ..storage.variables import validate as validate_variables
 
 Logger = Callable[[str], None]
 
@@ -101,6 +103,7 @@ class CatalogChange:
     assets: Tuple[AssetWrite, ...] = ()
     next_sample_no: Optional[int] = None
     expected_revisions: Mapping[str, int] = field(default_factory=dict)
+    variables: Optional[Mapping[str, Any]] = None
 
     @classmethod
     def build(
@@ -188,6 +191,16 @@ class Repository:
         self._snapshot = self._catalog.load_snapshot()
         return self._snapshot
 
+    def variable_snapshot(self) -> CatalogSnapshot:
+        """Never replace the cache with an empty snapshot after losing a pointer."""
+        snapshot = self._catalog.load_snapshot()
+        if snapshot.is_empty:
+            folder = Path(self._root.generations_dir())
+            if (self._snapshot and not self._snapshot.is_empty) or (folder.exists() and any(folder.iterdir())):
+                raise data_corrupt("已有目录缺少 current 指针，请先恢复")
+        self._snapshot = snapshot
+        return snapshot
+
     def recover(self) -> CatalogSnapshot:
         """坏 current 且备份可用 → 恢复；否则原样 DATA_CORRUPT（不建空库）。"""
         self._snapshot = self._catalog.recover()
@@ -223,7 +236,9 @@ class Repository:
             # S1：读 current + 冲突校验（实体 revision 先于 generation，Q5）
             current = self._catalog.read_current()
             current_gen = current["generation"] if current else None
-            snapshot = self._snapshot if self._snapshot is not None else self._catalog.load_snapshot()
+            snapshot = self._catalog.load_snapshot()
+            if current is None and self._snapshot is not None and not self._snapshot.is_empty:
+                raise data_corrupt("已有目录缺少 current 指针")
             if change.expected_revisions:
                 check_expected_revisions(snapshot, change.expected_revisions)
             if expected_generation != current_gen:
@@ -233,7 +248,7 @@ class Repository:
                     field="expected_generation",
                 )
 
-            # S2：序列化新快照（三 JSON）+ 新 generation id
+            # S2：序列化新快照+ 新 generation id
             targets = [dict(item) for item in change.targets]
             groups = [dict(item) for item in change.groups]
             next_sample_no = self._resolve_next_sample_no(snapshot, change, targets)
@@ -263,27 +278,13 @@ class Repository:
                 "scripts": len(script_doc.get("scripts", [])),
                 "next_sample_no": next_sample_no,
             }
-            manifest = generation.build_manifest(
-                new_generation,
-                (
-                    (TARGETS_NAME, raw_targets),
-                    (GROUPS_NAME, raw_groups),
-                    (SCRIPT_METADATA_NAME, raw_script),
-                ),
-                counts,
-                self._clock(),
-            )
+            variables = change.variables if change.variables is not None else snapshot.variables
+            documents = {TARGETS_NAME: raw_targets, GROUPS_NAME: raw_groups, SCRIPT_METADATA_NAME: raw_script}
+            if variables is not None:
+                documents[generation.VARIABLES_NAME] = generation.encode_json(validate_variables(variables))
+            manifest = generation.build_manifest(new_generation, list(documents.items()), counts, self._clock())
             manifest_bytes = generation.encode_manifest(manifest)
-
-            # S4/S5/S6：写 generation 目录（原子写 + fsync）
-            self._catalog.write_generation(
-                new_generation,
-                {
-                    TARGETS_NAME: raw_targets,
-                    GROUPS_NAME: raw_groups,
-                    SCRIPT_METADATA_NAME: raw_script,
-                },
-            )
+            self._catalog.write_generation(new_generation, documents)
             self._catalog.write_manifest(new_generation, manifest_bytes)
 
             # S7b：回读校验文件 hash/字节与 manifest 一致
@@ -304,6 +305,7 @@ class Repository:
                 targets=tuple(targets),
                 groups=tuple(groups),
                 script_metadata=script_doc,
+                variables=variables,
                 next_sample_no=next_sample_no,
             )
             self._log("generation 已提交: %s" % new_generation)

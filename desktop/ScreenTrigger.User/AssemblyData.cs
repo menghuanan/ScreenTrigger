@@ -11,6 +11,11 @@ public sealed partial class AssemblyView
 
     private async Task ConfigureData(string group, int index = -1)
     {
+        if (group is "JSON 解析" or "日期与时间" or "共享与持久变量")
+        {
+            await ConfigureDataTool(group, index);
+            return;
+        }
         var old = index < 0 ? null : steps[index].Variable;
         var options = old?.Data;
         var plan = index < 0 ? ResolveInsertion() : default;

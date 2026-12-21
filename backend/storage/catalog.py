@@ -2,7 +2,7 @@
 """current.json 与 generation 目录的读写、快照加载与备份恢复（TASK-010）。
 
 02「磁盘布局与一致提交」：``catalog/current.json = {generation, manifest_sha256}``，
-generation 目录含 ``manifest.json`` + 三 JSON（targets/groups/script_metadata）。
+generation 目录含 ``manifest.json`` + 三个基础 JSON 和可选 variables.json。
 
 - ``CatalogSnapshot``：**不可变**一致快照（frozen dataclass；内部 tuple）。
 - ``Catalog``：只认 ``current.json`` 与 ``catalog/generations/<generation>``；
@@ -22,6 +22,7 @@ from backend.types.conditions import validate_group_fields, validate_target
 
 from . import fsops, generation
 from .errors import StorageError, data_corrupt, invalid_params, resource_limit, schema_unsupported
+from . import variables as variable_store
 from .generation import (
     GENERATION_FILES,
     GROUPS_NAME,
@@ -116,6 +117,7 @@ class CatalogSnapshot:
     groups: Tuple[Mapping[str, Any], ...]
     script_metadata: Optional[Mapping[str, Any]]
     next_sample_no: Optional[int]
+    variables: Optional[Mapping[str, Any]] = None
 
     @classmethod
     def empty(cls) -> "CatalogSnapshot":
@@ -231,11 +233,13 @@ class Catalog:
         documents: Dict[str, bytes] = {}
         for entry in manifest["files"]:
             name = entry["path"]
-            if name not in GENERATION_FILES:
+            if name in documents or name not in (*GENERATION_FILES, generation.VARIABLES_NAME):
                 raise data_corrupt("manifest 引用了非 generation 文件: %s" % name)
-            path = os.path.join(gen_dir, name)
+            path = self._root.resolve(f"catalog/generations/{generation_id}/{name}")
             if not os.path.isfile(path):
                 raise data_corrupt("generation 文件缺失: %s" % name)
+            if name == generation.VARIABLES_NAME and os.path.getsize(path) > variable_store.MAX_BYTES:
+                raise data_corrupt("变量文件过大")
             raw = fsops.read_bytes(path)
             if generation.sha256_hex(raw) != entry["sha256"] or len(raw) != entry["bytes"]:
                 raise data_corrupt("generation 文件 hash/字节数不符: %s" % name)
@@ -243,6 +247,8 @@ class Catalog:
         for name in GENERATION_FILES:
             if name not in documents:
                 raise data_corrupt("manifest 缺少 generation 文件: %s" % name)
+        if generation.VARIABLES_NAME not in documents and os.path.lexists(os.path.join(gen_dir, generation.VARIABLES_NAME)):
+            raise data_corrupt("变量文件未登记到清单")
         return documents
 
     def load_snapshot(self) -> CatalogSnapshot:
@@ -256,8 +262,17 @@ class Catalog:
             return CatalogSnapshot.empty()
         generation_id = current["generation"]
         manifest = self._read_manifest(generation_id, current["manifest_sha256"])
+        if manifest["generation"] != generation_id:
+            raise data_corrupt("manifest 与 current 的 generation 不一致")
         documents = self._read_generation_documents(generation_id, manifest)
 
+        variables = None
+        if generation.VARIABLES_NAME in documents:
+            try:
+                variables = variable_store.validate(generation.decode_json(
+                    documents[generation.VARIABLES_NAME], what=generation.VARIABLES_NAME))
+            except RecursionError as exc:
+                raise data_corrupt("变量文件嵌套过深") from exc
         targets_doc = generation.decode_json(documents[TARGETS_NAME], what="targets.json")
         targets = _targets_from_document(targets_doc)
         groups_doc = generation.decode_json(documents[GROUPS_NAME], what="groups.json")
@@ -282,16 +297,18 @@ class Catalog:
             targets=tuple(targets),
             groups=tuple(groups),
             script_metadata=script_metadata,
+            variables=variables,
             next_sample_no=next_sample_no,
         )
 
     # -- 写入 ----------------------------------------------------------------
 
     def write_generation(self, generation_id: str, documents: Mapping[str, bytes]) -> None:
-        """把三 JSON 原子写入 generation 目录（同卷 tmp + fsync + 替换）。"""
+        """把目录文档原子写入 generation 目录（同卷 tmp + fsync + 替换）。"""
         gen_dir = self.generation_dir(generation_id)
         os.makedirs(gen_dir, exist_ok=True)
-        for name in GENERATION_FILES:
+        names = (*GENERATION_FILES, generation.VARIABLES_NAME) if generation.VARIABLES_NAME in documents else GENERATION_FILES
+        for name in names:
             path = os.path.join(gen_dir, name)
             fsops.write_atomic_bytes(
                 path,
@@ -354,7 +371,9 @@ class Catalog:
             return False
         try:
             manifest = self._read_manifest(document["generation"], document["manifest_sha256"])
-            self._read_generation_documents(document["generation"], manifest)
+            documents = self._read_generation_documents(document["generation"], manifest)
+            if generation.VARIABLES_NAME in documents:
+                variable_store.validate(generation.decode_json(documents[generation.VARIABLES_NAME]))
         except StorageError:
             return False
         raw = fsops.read_bytes(backup)

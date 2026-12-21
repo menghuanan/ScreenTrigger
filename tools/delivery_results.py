@@ -44,6 +44,8 @@ CARD_GROUPS = {
     **{f"{n:03}": "028" for n in range(93, 101)},
     "098": "028 029", "101": "030",
     **{f"{n:03}": "029" for n in range(102, 111)},
+    "113": "029", "114": "029",
+    **{str(n): "030" for n in (111, 112, 115, 116, 117)},
     "078": "029",
     "079": "028",
     "080": "028 029",
@@ -405,6 +407,11 @@ def observations(folder, name, cards, ui, modes):
             case = "093-101/targets" if suite == "targets" else "102-110/actions"
             if [row["name"] for row in rows] != [case]:
                 return "装配契约与本组清单不匹配", "FAILED"
+        if name == "assembly" and not suite and set(cards).intersection(str(n) for n in range(111, 118)):
+            run = read("assembly/data-tools-run.json")
+            if (run.get("verified") is not True or run.get("sha256") != digest(folder / "assembly/data-tools.lua")
+                    or len(run.get("actions", [])) != 3 or len(run.get("rejections", [])) != 2):
+                return "缺少生成脚本回读、移动或拒绝证据", "PARTIAL"
         if name == "assembly" and set(cards).intersection(f"{n:03}" for n in range(84, 89)):
             run = read("assembly/variable-run.json")
             if run.get("sha256") != digest(folder / "assembly/variables.lua"):

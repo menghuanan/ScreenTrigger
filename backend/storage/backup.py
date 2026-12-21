@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from backend.image.formats import FORMAT_EXTENSIONS
 from backend.scripts.domain import source_relative_path
-from backend.storage import fsops, generation
+from backend.storage import fsops, generation, variables
 from backend.storage.catalog import Catalog, CatalogSnapshot, _targets_from_document
 from backend.storage.errors import (StorageError, conflict, data_corrupt, invalid_params,
                                     resource_limit, storage_error)
@@ -80,13 +80,16 @@ def verify_contents(root: DataRoot) -> Contents:
     prefix = f"catalog/generations/{gen}/"
     files = {CURRENT: pointer}
     total = pointer.stat().st_size
-    for name in (*generation.GENERATION_FILES, generation.MANIFEST_NAME):
+    names = [*generation.GENERATION_FILES, generation.MANIFEST_NAME]
+    if _file(root, prefix + generation.VARIABLES_NAME).exists():
+        names.append(generation.VARIABLES_NAME)
+    for name in names:
         path = _file(root, prefix + name)
         total += _size(path, MAX_DOCUMENT)
         files[prefix + name] = path
     snapshot = catalog.load_snapshot()
     manifest = snapshot.manifest
-    if (manifest["generation"] != gen or len(manifest["files"]) != len(generation.GENERATION_FILES)
+    if (manifest["generation"] != gen or len(manifest["files"]) != len(names) - 1
             or set(snapshot.script_metadata) != {"schema_version", "scripts"}):
         raise data_corrupt("generation 与 manifest 或脚本索引不一致")
     scripts = snapshot.script_metadata["scripts"]
@@ -171,6 +174,21 @@ class BackupService:
             verified = verify_contents(DataRoot(str(staged)))
             if verified.pointer != contents.pointer:
                 raise conflict("备份期间目录发生变化")
+            # Materialise an explicit empty store even when backing up a legacy root.
+            # Only the unpublished copy changes. Never upgrade the live root on read.
+            if verified.snapshot.variables is None:
+                gen = verified.snapshot.generation
+                folder = staged / "catalog/generations" / gen
+                docs = [(name, (folder / name).read_bytes()) for name in generation.GENERATION_FILES]
+                raw = generation.encode_json(variables.empty())
+                docs.append((generation.VARIABLES_NAME, raw))
+                fsops.write_atomic_bytes(str(folder / generation.VARIABLES_NAME), raw)
+                manifest = generation.build_manifest(gen, docs, verified.counts, generation_time())
+                raw = generation.encode_manifest(manifest)
+                fsops.write_atomic_bytes(str(folder / generation.MANIFEST_NAME), raw)
+                pointer = dict(generation=gen, manifest_sha256=generation.sha256_hex(raw))
+                fsops.write_atomic_bytes(str(staged / CURRENT), generation.encode_json(pointer))
+                verify_contents(DataRoot(str(staged)))
             os.rename(staged, dst)
         return ident
 
@@ -235,6 +253,7 @@ class BackupService:
         with DataRootLock(self.root.root):
             current, state, _ = self._current()
         return dict(backup_id=backup_id, generation=backup.snapshot.generation, counts=backup.counts,
+                    includes_variables=backup.snapshot.variables is not None,
                     expected_backup=backup.pointer, expected_current=current, current_state=state)
 
     @_io
@@ -244,6 +263,11 @@ class BackupService:
             current, state, old = self._current()
             if (current, backup.pointer) != (expected_current, expected_backup):
                 raise conflict("目录或备份已更改，请重新预览")
+            store = backup.snapshot.variables
+            if store is None:
+                if state == "damaged":
+                    raise data_corrupt("旧备份不含变量，当前目录损坏，无法安全保留变量。请恢复到新的空目录。")
+                store = old.snapshot.variables if old else None
             watermark = backup.snapshot.next_sample_no
             if old:
                 watermark = max(watermark, old.snapshot.next_sample_no)
@@ -277,6 +301,8 @@ class BackupService:
                 generation.GROUPS_NAME: generation.encode_json(generation.groups_document(src.groups)),
                 generation.SCRIPT_METADATA_NAME: generation.encode_json(src.script_metadata),
             }
+            if store is not None:
+                docs[generation.VARIABLES_NAME] = generation.encode_json(store)
             counts = dict(backup.counts, next_sample_no=watermark)
             manifest = generation.build_manifest(gen, list(docs.items()), counts, generation_time())
             catalog = Catalog(self.root)

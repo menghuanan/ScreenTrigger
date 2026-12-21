@@ -44,3 +44,7 @@ TASK-089 至 092 沿用 recognition-v2，新增逐帧与进度统计的正反向
 [第三阶段动作正反向量](automation-actions.cases.json) 由宿主动作解析器核对。分页和相对查询只在脚本 VM 内使用 v2 结果。
 
 TASK-093–099 同帧等待的实际求值前缀与跨帧反例沿用 [v2 向量](recognition-v2.cases.json)，翻页、优先顺序与跳过项另由脚本运行时核对。
+
+## 数据工具
+
+备份预览沿用作业结果 JSON，新增 includes_variables 布尔值，见 [IPC](../docs/03-IPC协议.md)。[正反例](variable-cases.json)覆盖恢复策略、JSON 路径及同一会话按顺序执行的变量操作。variables.json 是引擎私有 generation 文件，见 [数据结构](../docs/02-数据结构.md)。既有命令及 Rust 透明转发不变。

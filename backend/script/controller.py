@@ -18,6 +18,8 @@ from ..monitor.scheduler import DEFAULT_MONITOR, run_monitor, validate_reference
 from ..types.runtime import MonitorConfig, validate_monitor_config, validate_run_config
 from ..vision.text_export import format_snapshot
 from .api import ScriptApi
+from .variable_service import VariableService
+from ..storage.variables import empty as empty_variables
 from .cancel import CancelFlag, CheckpointCancelled, ExecutionGate
 from .call_stack import arguments, call
 
@@ -77,6 +79,7 @@ class Root:
         self.output_token = None
         self.images, self.stack, self.logs = {}, [], deque(maxlen=1000)
         self.released_images = OrderedDict()
+        self.variables = empty_variables()
         self.counters: dict[str, int] = {}
         self.trace_stage2 = bool(config.binding_id and os.environ.get("ST_STAGE2_TRACE") == "isolated-window")
         self.api = ScriptApi(self)
@@ -307,6 +310,7 @@ class Root:
             error = error_data(exc)
             reason = "timeout" if error["code"] == "WAIT_TIMEOUT" else error["code"]
         finally:
+            self.variables = empty_variables()
             self.counters.clear()
             if self.export_enabled or self.png_enabled:
                 try:
@@ -358,6 +362,7 @@ class ExecutionController:
         self.breakpoints = Breakpoints(self)
         self.archive = archive
         self.text_output = text_output
+        self.variable_service = VariableService()
         self.catalog_maintenance = False
 
     @contextmanager

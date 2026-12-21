@@ -195,7 +195,7 @@ Breakpoint=`{id,script_id,source_hash,line,enabled}`，line 为 ≥1 的可执�
 | reset_config | {expected_revision:int} | {config:Config}；不删除目标/脚本 |
 | list_catalog_backups | {} | {backups:[备份编号]}，只列完整发布的备份目录 |
 | create_catalog_backup | {} | {job_id}；完成后 result 含 backup_id、generation、counts |
-| preview_catalog_restore | {backup_id} | {job_id}；result 含 backup_id、generation、counts、expected_current、expected_backup、current_state |
+| preview_catalog_restore | {backup_id} | {job_id}；result 含 backup_id、generation、counts、expected_current、expected_backup、current_state、includes_variables（布尔，真为整体替换持久变量，假为保留） |
 | restore_catalog_backup | {backup_id,expected_current,expected_backup} | {job_id}；result 含 generation、protection。成功后发送 catalog_changed |
 
 P3 新增上述四条备份命令（当时公开目录 69 条），自动化扩展阶段后续补入图像裁剪、模型管理、录制控制等命令（详见 `native/host/src/ipc/types.rs` 静态路由表，加入正则预览后共 87 条，含 19 条宿主命令与 68 条引擎命令；内部通道命令如 `stop_active_executions`、`binding_state_changed`、`register_host_frame` 不入公开 UI 路由表）。长操作用 get_job 查询。用户在确认恢复前可以取消对话框。存储写作业开始后 cancel_job 返回 cancelled=false，终态按实际指针提交结果记录。预览后当前指针或备份指纹改变返回 CONFLICT，客户端重新预览。CLI 复用相同的数据根锁、预览指纹和恢复实现。

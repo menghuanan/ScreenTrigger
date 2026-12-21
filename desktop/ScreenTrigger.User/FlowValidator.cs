@@ -874,7 +874,7 @@ internal static class FlowValidator
                             if (ResolveStrict(lineNo, a.Input) is not ("image" or "任意"))
                                 Reject("请选择保存了 data.image 的截图引用变量。");
                         }
-                        else ResolveStrict(lineNo, a.Input + (a.Op == "page" ? ".next_page" : ".data.image"));
+                        else ResolveStrict(lineNo, a.Input + (a.Op == "page" ? ".next_page" : a.Op == "restorePoint" ? ".data.point" : ".data.image"));
                     }
                     ValidateFlowStep(lineNo, i, f, scope, ResolveStrict, ValidateCondition, switchCasesByPair, labelsById, loopAnchors, scripts);
                     if (op == "for" && f.Kind == FlowKind.For)

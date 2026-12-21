@@ -31,7 +31,10 @@ SAMPLING_CARDS = tuple(f"{n:03}" for n in range(89, 93))
 AUTOMATION_CARDS = TARGET_CARDS + ACTION_CARDS
 VARIABLE_CARDS = tuple(f"{n:03}" for n in range(84, 89))
 MODES = ("assembly", "execution", "config", "protocol", "types", "faults", "points", "updates")
+DATA_CARDS = tuple(str(n) for n in range(111, 118))
 ENGINE_MODULES = {
+    **{card: ("data_tools", "catalog_backup", "targets_repository", "execution_runtime", "input_proxy")
+       for card in DATA_CARDS},
     **{card: ("execution_runtime","vision_condition_evaluator","input_proxy","recognition_v2","flow_phase2","text_export","vision_providers_color","vision_providers_contour")
        for card in AUTOMATION_CARDS},
     "058": ("recognition_v2", "vision_contract", "ipc_contract"),
@@ -102,6 +105,7 @@ JOBS = {
     "reuse": Job("真实 HWND 复用及失效拒绝", "约 10 分钟", 900, True, FIRST),
 }
 GROUPS = {
+    **{card: ["engine", "assembly"] for card in DATA_CARDS},
     "quick": ["storage", "engine", "quick-rates"], "contracts": list(MODES),
     "046": ["storage", "native", "migration"],
     "047": ["storage", "native", "migration"],
@@ -288,6 +292,8 @@ def commands(name, out, work, archive=None, installed=None, display=None, items=
     elif name in MODES:
         mode = f"assembly-{suite}" if name == "assembly" and suite else name
         yield ["dotnet", CONTRACT, mode, out / name]
+        if name == "assembly" and set(items).intersection(DATA_CARDS) and not suite:
+            yield [*PY, REPAIR / "verify_data_tools.py", out / name]
         if name == "assembly" and set(items).intersection(VARIABLE_CARDS):
             yield [*PY, REPAIR / "verify_variables.py", out / name]
     elif name in ("quick-rates", "rates"):

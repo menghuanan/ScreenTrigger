@@ -11,6 +11,7 @@ from ...types.action_policy import effective_policy, validate_policy
 from ..cancel import CheckpointCancelled
 from .vision import Resample, ScreenApi, fail
 from .variables import execution_counter, regex_extract
+from .data_tools import parse_json, wall_time
 from .sampling import SamplingApi
 from .targets import TargetApi
 
@@ -444,6 +445,9 @@ class ScriptApi:
             "wait_screen_change_v2": sampling.wait_change,
             "wait_screen_stable_v2": sampling.wait_stable,
             "read_progress_v2": sampling.progress,
+            "wall_time_v2": wall_time,
+            "parse_json_v2": parse_json,
+            "variable_v2": lambda *args: self.root.controller.variable_service.access(self.root, *args),
             "regex_extract_v2": lambda *args: regex_extract(self.root.gate, *args),
             "execution_counter_v2": lambda *args: execution_counter(self.root, *args),
             "find_target_v2": s.find_target_v2, "find_text_v2": s.find_text_v2,

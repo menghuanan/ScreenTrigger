@@ -17,9 +17,11 @@ public sealed partial class AssemblyView
         var details = row switch
         {
             { Flow.Automation.Op: "sequence" } => ("编排按键", "可插入、排序、调整间隔并检查配对。"),
-            { Flow.Automation.Op: "pointer", Flow.ResultVar: { } name } =>
+            { Flow.Automation.Op: "pointer" or "savePoint", Flow.ResultVar: { } name } =>
                 ("前置间隔", $"{name}.data.point.x / y 和 {name}.data.mode"),
-            { Flow.Automation.Op: "move" or "drag" } =>
+            { Flow.Automation: { Op: "move", PixelsPerSecond: double speed } move } =>
+                ("路径与间隔", $"{speed} 像素/秒 · {AutomationOptions.TravelMilliseconds(move.X, move.Y, speed)} ms · {DescribePath(policy)}"),
+            { Flow.Automation.Op: "move" or "drag" or "restorePoint" } =>
                 ("路径与间隔", $"{action!.Ms} ms · {DescribePath(policy)} · {DescribeDelay(policy)}"),
             { Flow.Automation: { Op: "mouse" or "key", Mode: "按下" or "释放" } edge } =>
                 ("动作属性", PairHint(SelectedVisual!.StepIndex, edge)),
